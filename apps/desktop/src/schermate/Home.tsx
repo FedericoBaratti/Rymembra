@@ -49,9 +49,10 @@
 import { useContext } from "react";
 
 import { ConAltro } from "../parti/ConAltro";
+import { GrigliaRecenti } from "../parti/GrigliaRecenti";
 import { Copertina } from "../Copertina";
 import { artistaNoto, brani_, durata, nomeArtista, titoloAlbum } from "../formato";
-import type { Album, Brano, Casa, Raccolta } from "../ipc";
+import type { Album, Brano, Casa, Contesto, Raccolta } from "../ipc";
 import { t } from "../lingue";
 import { Icona } from "../parti/Icone";
 import { conIndice, suonoAlbum, suonoBrano, useQuelCheSuona } from "../segnali";
@@ -460,6 +461,7 @@ export function Home({
   onApriAlbum,
   onMenuAlbum,
   onAggiungiCartella,
+  onApriContesto,
 }: {
   casa: Casa | null;
   /**
@@ -494,6 +496,11 @@ export function Home({
   onMenuAlbum: (e: React.MouseEvent, album: Album) => void;
   /** Apre «Aggiungi cartella», per lo stato vuoto. */
   onAggiungiCartella: () => void;
+  /**
+   * Apre un contesto della griglia dei recenti (`GrigliaRecenti`). Solo sul
+   * telefono, dov'è la griglia: senza, la griglia non c'è.
+   */
+  onApriContesto?: ((contesto: Contesto) => void) | undefined;
 }) {
   const ora = useQuelCheSuona();
   // Una prima lettura fallita non è un caricamento senza fine: lo scheletro
@@ -534,6 +541,9 @@ export function Home({
 
   return (
     <div className="casa">
+      {onApriContesto !== undefined && (
+        <GrigliaRecenti contesti={casa.contesti} onApri={onApriContesto} />
+      )}
       <RipianoSettimana raccolte={settimana} onApri={onApriRaccolta} />
 
       {casa.riprendi !== null && (

@@ -785,6 +785,15 @@ export interface Playlist {
   tracks: number;
   durationMs: number;
   updatedAt: number;
+  /** Quando è stata creata: l'ordine «Aggiunti di recente» della libreria. */
+  createdAt: number;
+  /** La copertina scelta per lei, se ne ha una: vince sul mosaico. */
+  coverArtHash: string | null;
+  /**
+   * La chiave della cartella di playlist in cui sta. Una chiave che non porta a
+   * una cartella viva vale la radice.
+   */
+  cartella: string | null;
 }
 
 /**
@@ -903,7 +912,8 @@ export type VistaBrani =
   | { tipo: "preferiti" }
   | { tipo: "ricerca"; query: string }
   | { tipo: "artista"; nome: string; ordine: OrdineArtista }
-  | { tipo: "partecipazioni"; nome: string; specie: SpecieDiPartecipazione };
+  | { tipo: "partecipazioni"; nome: string; specie: SpecieDiPartecipazione }
+  | { tipo: "genere"; nome: string };
 
 /**
  * Da dove si guarda la libreria, detto al nucleo (`rymembra_app::specchio::Origine`).
@@ -979,6 +989,11 @@ export interface Casa {
   aggiunti: Album[];
   /** Quel che non si ascolta da mesi. */
   trascurati: Brano[];
+  /**
+   * I contesti da cui si è ascoltato di recente, dal più recente: la griglia in
+   * cima alla Home del telefono.
+   */
+  contesti: Contesto[];
 }
 
 /**
@@ -1072,6 +1087,28 @@ export interface FormatoFile {
   outputRate: number | null;
 }
 
+/** Da dove viene la coda: «Prossimi da: Kind of Blue». */
+export interface ContestoCoda {
+  tipo: TipoContesto | "radio";
+  /** Chi è, nel suo tipo: la chiave dell'album, l'id della playlist, il nome. */
+  chiave: string;
+  /** Il nome da mostrare. Vuoto per «Brani preferiti», che si traduce qui. */
+  nome: string;
+}
+
+/**
+ * Le parti della coda (`PartiDellaCoda` nel nucleo): quanti brani, subito dopo
+ * il corrente, sono «In coda»; dove stanno i proposti di Smart Shuffle e le
+ * scelte dell'autoplay; da dove viene il resto. Vedi `partiCoda.ts`.
+ */
+export interface PartiDellaCoda {
+  inCoda: number;
+  consigliati: number[];
+  autoplay: number[];
+  /** `null` senza un contesto con un nome, e in sessione. */
+  contesto: ContestoCoda | null;
+}
+
 /**
  * Lo stato della riproduzione.
  *
@@ -1086,6 +1123,10 @@ export interface StatoRiproduzione {
   posizioneMs: number;
   durataMs: number;
   shuffle: boolean;
+  /** Il mono: tutti i canali uguali, la loro media. Di questo dispositivo. */
+  mono: boolean;
+  /** Smart Shuffle: lo shuffle, con dei brani proposti in mezzo. Con `shuffle`, sempre. */
+  smart: boolean;
   ripeti: Ripetizione;
   volume: number;
   muto: boolean;
@@ -1102,6 +1143,8 @@ export interface StatoRiproduzione {
    */
   versioneCoda: number;
   posizioneCoda: number | null;
+  /** Le parti della coda: vedi `PartiDellaCoda`. */
+  parti: PartiDellaCoda;
   eqAttivo: boolean;
   eqGuadagni: number[];
   /** A che livello normalizza il volume. Di serie `normale`. */
@@ -1115,6 +1158,13 @@ export interface StatoRiproduzione {
   spegnimentoMs: number | null;
   /** A coda finita si continua da soli. Di serie no. */
   autoplay: boolean;
+  /**
+   * A coda finita si continua da soli **adesso**: la preferenza, meno una
+   * sessione di «Ascolta insieme» o il timer «alla fine di questo brano». Lo
+   * legge la notifica di Android per decidere se sull'ultimo brano c'è
+   * «Avanti».
+   */
+  continuaDaSolo: boolean;
   /**
    * Quanto si sovrappongono due brani, in secondi. `0` è spenta.
    *
@@ -1236,6 +1286,22 @@ export interface BandeSpettro {
 export type QualitaSpettro = "auto" | "alta" | "bassa";
 
 /**
+ * Quanta musica si tiene in memoria davanti al cursore per i brani che
+ * arrivano dalla rete e sono di chi ascolta: quelli di un altro suo
+ * dispositivo e delle sue cartelle cloud. I nomi sono quelli che arrivano sul
+ * filo (`playback::TamponeRete`).
+ *
+ * Come la qualità dello spettro, **non** viaggia nel profilo: dipende dalla
+ * linea di questa macchina, non dal gusto di chi ascolta.
+ */
+export type TamponeRete = {
+  /** Si adatta alla rete; spento, tiene sempre il massimo. */
+  automatico: boolean;
+  /** Quanti secondi di musica tenere davanti, al più. */
+  massimoS: number;
+};
+
+/**
  * Il dispositivo audio non c'è, o non si è mai aperto.
  *
  * Prima di esistere, un dispositivo perso era indistinguibile da un brano che
@@ -1352,4 +1418,100 @@ export interface VocePreset {
   guadagni: number[];
   /** Viene con l'applicazione: non si può cancellare. */
   diSerie: boolean;
+}
+
+// ── la libreria a lista unica del telefono ──────────────────────────────────
+
+/** Che cosa si può fissare in cima alla libreria (`raccolta_fissati.tipo`). */
+export type TipoFissato = "playlist" | "cartella_playlist" | "album" | "artista" | "preferiti";
+
+/**
+ * Una voce fissata. `chiave` è quella che resta uguale su ogni dispositivo: la
+ * `key` della playlist, la chiave della cartella, la chiave dell'album, il nome
+ * dell'artista, la stringa vuota per «Brani preferiti».
+ */
+export interface Fissato {
+  tipo: TipoFissato;
+  chiave: string;
+  /** Quando è stata fissata: la più recente sta più in alto. */
+  atMs: number;
+}
+
+/** Una cartella di playlist. Piatta: contiene playlist, non altre cartelle. */
+export interface CartellaDiPlaylist {
+  /** Casuale, e non cambia rinominandola. */
+  chiave: string;
+  nome: string;
+  /** Quante playlist ci stanno. */
+  playlist: number;
+  atMs: number;
+}
+
+/** Da dove è partita la musica (`contesti_ascoltati.tipo`). */
+export type TipoContesto = "album" | "playlist" | "artista" | "preferiti" | "cartella" | "genere";
+
+/**
+ * Un contesto ascoltato. `titolo`, `sottotitolo` e `copertina` li sa il nucleo
+ * per album e playlist (e la copertina per gli artisti); gli altri li compone
+ * la finestra dalla chiave.
+ */
+export interface Contesto {
+  tipo: TipoContesto;
+  /** L'`albumKey`, l'`id` della playlist in lettere, il nome dell'artista o del
+   * genere, il percorso della cartella, la stringa vuota per i preferiti. */
+  chiave: string;
+  ultimoMs: number;
+  titolo: string | null;
+  sottotitolo: string | null;
+  copertina: string | null;
+}
+
+/**
+ * Quel che la libreria a lista unica mette insieme ad album e artisti
+ * (`rymembra_app::raccolta::Raccolta`). Il nome non è `Raccolta`: quella è la
+ * raccolta del lunedì.
+ */
+export interface RaccoltaLibreria {
+  playlist: Playlist[];
+  cartelle: CartellaDiPlaylist[];
+  /** Solo quelle che qui portano a qualcosa, al più venti, dalla più recente. */
+  fissati: Fissato[];
+  /** Dal più recente: l'ordine «Recenti». */
+  contesti: Contesto[];
+  /** Quando è entrato il primo brano di ogni album, per chiave: «Aggiunti di recente». */
+  albumAggiunti: Record<string, number>;
+  /** Lo stesso per gli artisti, per nome. */
+  artistiAggiunti: Record<string, number>;
+}
+
+/** Un artista trovato dalla ricerca a gruppi. */
+export interface ArtistaTrovato {
+  nome: string;
+  /** Quanti suoi brani rispondono alla ricerca. */
+  brani: number;
+  copertina: string | null;
+}
+
+/** Il «Risultato principale» della ricerca: la cosa cercata, con ogni probabilità. */
+export type Principale =
+  | { tipo: "artista"; nome: string }
+  | { tipo: "album"; chiave: string }
+  | { tipo: "playlist"; id: number }
+  | { tipo: "brano"; id: number };
+
+/** La ricerca a gruppi del telefono (`library::RicercaRaggruppata`). */
+export interface RicercaRaggruppata {
+  principale: Principale | null;
+  brani: Brano[];
+  artisti: ArtistaTrovato[];
+  album: Album[];
+  playlist: Playlist[];
+}
+
+/** Un genere della libreria, per i riquadri di Cerca. */
+export interface Genere {
+  /** La grafia più frequente fra quelle che si somigliano. */
+  nome: string;
+  brani: number;
+  copertina: string | null;
 }

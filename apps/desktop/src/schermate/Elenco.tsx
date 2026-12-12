@@ -18,9 +18,11 @@ import type { Brano } from "../ipc";
 import { t, useLingua } from "../lingue";
 import { useVersione } from "../pagine";
 import { Icona } from "../parti/Icone";
+import { Salva } from "../parti/Salva";
 import type { SorgenteRada } from "../rada";
 import type { GestoModificato } from "../selezioneVista";
 import { usePresaPerRiordino } from "../riordino";
+import { useStrisciaADestra } from "../striscia";
 import { conIndice, statoSuono } from "../segnali";
 import { Stelle } from "../Stelle";
 import { eLaLettera } from "../tasti";
@@ -104,6 +106,8 @@ const RigaBrano = memo(function RigaBrano({
   sopra,
   inSelezione = false,
   onAlterna,
+  maniglia = false,
+  onStriscia,
 }: {
   brano: Brano;
   indice: number;
@@ -173,6 +177,18 @@ const RigaBrano = memo(function RigaBrano({
   onPresaPuntatore?:
     | ((e: React.PointerEvent<HTMLElement>, indice: number) => void)
     | undefined;
+  /**
+   * Sul telefono, al posto del ⋮: la maniglia da cui il dito trascina la riga
+   * («Riordina» in una playlist a mano). Col tatto il riordino parte solo da
+   * lì: altrove trascinare vuol dire scorrere. Vedi `riordino.ts`.
+   */
+  maniglia?: boolean | undefined;
+  /**
+   * Sul telefono, la riga strisciata verso destra: mette il brano in coda,
+   * come su Spotify (`ContestoScorrimento` in `collegati.tsx`). Spento in
+   * Riordina, dove il dito trascina la maniglia.
+   */
+  onStriscia?: ((brano: Brano) => void) | undefined;
   /** Il rilascio cadrebbe **su questa riga**: disegna il segno. */
   sopra?: boolean | undefined;
   /**
@@ -232,6 +248,10 @@ const RigaBrano = memo(function RigaBrano({
 
   // Quando è arrivato l'ultimo tocco lungo: vedi `DOPO_LA_TENUTA_MS`.
   const tenuta = useRef(0);
+  const striscia = useStrisciaADestra<HTMLDivElement>(
+    () => onStriscia?.(brano),
+    !MOBILE || onStriscia === undefined || maniglia,
+  );
   const suono = statoSuono(attivo, inPausa);
   // Il numero che la riga mostra, e che il nome del suo tasto deve contenere
   // (WCAG 2.5.3): una costante sola, perché due espressioni da tenere
@@ -239,6 +259,7 @@ const RigaBrano = memo(function RigaBrano({
   const numero = numeroTraccia ? (brano.trackNumber ?? indice + 1) : indice + 1;
   return (
     <div
+      ref={striscia.ref}
       className="riga list-row"
       {...suono}
       style={conIndice(indice)}
@@ -276,9 +297,10 @@ const RigaBrano = memo(function RigaBrano({
          rilascia mai: vedi `riordino.ts`. L'attributo è anche il modo in cui
          il gesto riconosce la riga d'arrivo. */
       data-riordino={onRiordina !== undefined ? indice : undefined}
-      onPointerDown={
-        onRiordina && onPresaPuntatore && ((e) => onPresaPuntatore(e, indice))
-      }
+      onPointerDown={(e) => {
+        if (onRiordina && onPresaPuntatore) onPresaPuntatore(e, indice);
+        striscia.onPointerDown(e);
+      }}
       /* Sul contenitore e non sul tasto dell'indice: così l'`Alt+↑↓` funziona
          da qualunque comando della riga abbia il fuoco — l'indice, le stelle,
          il cuore — invece che da uno solo, che per giunta è spento quando non
@@ -319,6 +341,12 @@ const RigaBrano = memo(function RigaBrano({
         onSeleziona(e, indice);
       }}
       onContextMenu={(e) => {
+        // Il dito fermo sulla maniglia prima di trascinare non sceglie la
+        // riga: la maniglia è solo del riordino.
+        if (MOBILE && (e.target as Element).closest("[data-maniglia]") !== null) {
+          e.preventDefault();
+          return;
+        }
         // Il tocco lungo del telefono sceglie la riga, e vibra: lo fa
         // l'ascoltatore di `vibra.ts`, che sente ogni `contextmenu` preso.
         if (MOBILE && onAlterna !== undefined) {
@@ -439,20 +467,34 @@ const RigaBrano = memo(function RigaBrano({
         {durata(brano.durationMs)}
       </div>
       <div role="gridcell" className="cella-comando">
-        <button
-          type="button"
-          className="cuore icon-btn"
-          tabIndex={-1}
-          /* Un nome fisso e lo stato in `aria-pressed`, come il cuore del
-             lettore: col nome che cambiava lo stato si diceva due volte, e le
-             due cose si contraddicevano — «Togli dai preferiti, premuto»
-             (R16-11). */
-          aria-pressed={brano.liked}
-          aria-label={t("track.favorite")}
-          onClick={() => onPreferito(brano)}
-        >
-          <Icona nome={brano.liked ? "i-heart-f" : "i-heart"} dim={15} />
-        </button>
+        {MOBILE ? (
+          // Sul telefono il «+» di Spotify: vuoto salva nei preferiti, pieno
+          // apre «Salvato in» (`parti/Salva.tsx`).
+          <Salva
+            salvato={brano.liked}
+            titolo={brano.title}
+            dim={20}
+            classe="tasto-altro salva-riga"
+            tabIndex={-1}
+            onSalva={() => onPreferito(brano)}
+          />
+        ) : (
+          <button
+            type="button"
+            className="cuore icon-btn"
+            tabIndex={-1}
+            /* Un nome fisso e lo stato in `aria-pressed`, come il cuore del
+               lettore: col nome che cambiava lo stato si diceva due volte, e le
+               due cose si contraddicevano — «Togli dai preferiti, premuto»
+               (R16-11). Pieno apre «Salvato in»: lo dice `aria-haspopup`. */
+            aria-pressed={brano.liked}
+            aria-label={t("track.favorite")}
+            aria-haspopup={brano.liked ? "dialog" : undefined}
+            onClick={() => onPreferito(brano)}
+          >
+            <Icona nome={brano.liked ? "i-heart-f" : "i-heart"} dim={15} />
+          </button>
+        )}
       </div>
       {onTogli && (
         <div role="gridcell" className="cella-comando">
@@ -479,15 +521,21 @@ const RigaBrano = memo(function RigaBrano({
           le colonne tornino. */}
       {MOBILE && (
         <div role="gridcell" className="cella-comando">
-          <button
-            type="button"
-            className="tasto-altro"
-            tabIndex={-1}
-            aria-label={t("row.more.aria", { titolo: brano.title })}
-            onClick={(e) => onMenu(e, [brano.id])}
-          >
-            <Icona nome="i-dots-v" dim={20} />
-          </button>
+          {maniglia ? (
+            <span className="maniglia-riga" data-maniglia aria-hidden="true">
+              <Icona nome="i-grip" dim={20} />
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="tasto-altro"
+              tabIndex={-1}
+              aria-label={t("row.more.aria", { titolo: brano.title })}
+              onClick={(e) => onMenu(e, [brano.id])}
+            >
+              <Icona nome="i-dots-v" dim={20} />
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -826,6 +874,8 @@ export function ElencoBrani({
   mirata,
   trascinata,
   inSelezione,
+  maniglia,
+  onStriscia,
 }: {
   /** Le righe, quando l'elenco è tutto in mano. Vedi «Piena o rada». */
   righe?: readonly Brano[] | undefined;
@@ -890,6 +940,10 @@ export function ElencoBrani({
   mirata?: number | null | undefined;
   /** Quale riga si sta trascinando. */
   trascinata?: number | null | undefined;
+  /** Sul telefono, la maniglia al posto del ⋮: vedi `RigaBrano`. */
+  maniglia?: boolean | undefined;
+  /** Sul telefono, la riga strisciata a destra: vedi `RigaBrano`. */
+  onStriscia?: ((brano: Brano) => void) | undefined;
   /**
    * Sul telefono: c'è una selezione aperta, e il tocco sulle righe sceglie.
    * Vedi `onAlterna` in `RigaBrano`.
@@ -1038,6 +1092,8 @@ export function ElencoBrani({
         sopra={mirata === i && trascinata !== i}
         inSelezione={inSelezione}
         onAlterna={MOBILE ? onAlternaSelezione : undefined}
+        maniglia={maniglia}
+        onStriscia={onStriscia}
       />
     );
   };
@@ -1092,6 +1148,7 @@ export function ElencoBrani({
          anche la griglia del foglio, altrimenti l'ottavo figlio della riga
          finisce a capo invece che in fondo. */
       data-con-togli={conTogli || undefined}
+      data-riordinando={maniglia || undefined}
       data-scorso={finestra.scorso || undefined}
     >
       {figli}

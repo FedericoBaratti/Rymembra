@@ -13,7 +13,7 @@ use rymembra_domain::errors::{AppError, ErrorCode};
 use super::SFUMATURA_DB;
 use super::{
     Annuncio, BranoAperto, CAUSA_FILO_CADUTO, Comando, Contatori, Contesto, Evento, Intese,
-    Posizione, RifiutoAvvio, Voce, filo_sorvegliato, istantanea, istante_d_avvio,
+    Posizione, RifiutoAvvio, Spedito, Voce, filo_sorvegliato, istantanea, istante_d_avvio,
 };
 use crate::Condiviso;
 use crate::ancora::{Ancora, Mappa};
@@ -26,7 +26,7 @@ use crate::uscita::{FormatoUscita, RISERVA_MS, Uscita};
 /// aspettando il disco o la scheda audio, perché tutti vengono chiamati dal
 /// filo che serve i comandi dell'interfaccia.
 pub struct Motore {
-    comandi: Sender<Comando>,
+    comandi: Sender<Spedito>,
     condiviso: Arc<Condiviso>,
     posizione: Arc<std::sync::Mutex<Posizione>>,
     /// I segni del filo della decodifica, per tradurre le ancore: vedi
@@ -158,6 +158,53 @@ impl Motore {
         osservatore: impl Fn(Annuncio) + Send + 'static,
         voluto: Option<String>,
     ) -> Result<Self, AppError> {
+        Self::avvia_su(
+            osservatore,
+            move |anello, coefficienti, spettro, condiviso| {
+                crate::uscita::apri(anello, coefficienti, spettro, condiviso, voluto)
+            },
+        )
+    }
+
+    /// Un motore senza scheda audio, alla forma chiesta: il banco di prova.
+    ///
+    /// Tutto è quello vero — il filo della decodifica, l'anello, la callback —
+    /// tranne chi chiama la callback: un filo col suo metronomo al posto del
+    /// dispositivo (vedi `uscita/finta.rs`). Serve a misurare da fuori, con
+    /// l'API di tutti i giorni, quanti campioni escono a vuoto e quanto ci
+    /// mette un comando, su una rete finta e senza far suonare niente.
+    ///
+    /// # Errori
+    ///
+    /// `playback.engineUnavailable` se non parte uno dei fili.
+    #[cfg(feature = "banco")]
+    pub fn avvia_senza_scheda(
+        osservatore: impl Fn(Evento) + Send + 'static,
+        formato: FormatoUscita,
+    ) -> Result<Self, AppError> {
+        Self::avvia_su(
+            move |annuncio: Annuncio| {
+                if annuncio.ha_voce() {
+                    osservatore(annuncio.evento);
+                }
+            },
+            move |anello, coefficienti, spettro, condiviso| {
+                crate::uscita::apri_finta(anello, coefficienti, spettro, condiviso, formato)
+            },
+        )
+    }
+
+    /// Il corpo di [`Motore::avvia_con_annunci`], con l'uscita aperta da chi
+    /// chiama: il dispositivo vero, o il metronomo del banco di prova.
+    fn avvia_su(
+        osservatore: impl Fn(Annuncio) + Send + 'static,
+        apri_uscita: impl FnOnce(
+            rtrb::Consumer<f32>,
+            rtrb::Consumer<Coefficienti>,
+            rtrb::Producer<f32>,
+            Arc<Condiviso>,
+        ) -> Result<Uscita, AppError>,
+    ) -> Result<Self, AppError> {
         // Il filo degli eventi **prima** del dispositivo: se non parte, non
         // resta aperto un flusso audio che nessuno chiuderà.
         let voce = voce_su_filo(Box::new(osservatore))?;
@@ -195,12 +242,11 @@ impl Motore {
         // callback, cioè l'unica cosa che il tempo reale vieta.
         let (manda_spettro, ricevi_spettro) = rtrb::RingBuffer::<f32>::new(32_768);
 
-        let uscita = crate::uscita::apri(
+        let uscita = apri_uscita(
             consumatore,
             ricevi_coefficienti,
             manda_spettro,
             Arc::clone(&condiviso),
-            voluto,
         )?;
         let formato = uscita.formato;
         let dispositivo = uscita.dispositivo.clone();
@@ -681,6 +727,12 @@ impl Motore {
         self.manda(Comando::Volume { volume, muto });
     }
 
+    /// Accende o spegne il mono: tutti i canali uguali, la loro media. Vale
+    /// dal prossimo blocco decodificato. Vedi `anello::in_mono`.
+    pub fn mono(&self, acceso: bool) {
+        self.manda(Comando::Mono { acceso });
+    }
+
     /// Accende o spegne la correzione ReplayGain.
     pub fn replaygain(&self, attivo: bool, bersaglio_db: f32) {
         self.manda(Comando::ReplayGain {
@@ -866,6 +918,19 @@ impl Motore {
         self.condiviso.vuoti.load(Ordering::Relaxed)
     }
 
+    /// Quanta musica questo motore ha consegnato in tutta la sua vita, in
+    /// millisecondi: pause, attese e buchi esclusi. La differenza fra due
+    /// letture è quel che si è suonato nel mezzo. Vedi `Condiviso::suonati`.
+    #[must_use]
+    pub fn suonati_ms(&self) -> u64 {
+        crate::ancora::us_da_fotogrammi(
+            self.condiviso.suonati.load(Ordering::Relaxed),
+            self.formato.frequenza,
+        )
+        .checked_div(1000)
+        .unwrap_or(0)
+    }
+
     /// I contatori di quel che è andato storto o è stato corretto.
     #[must_use]
     pub fn contatori(&self) -> Contatori {
@@ -874,6 +939,17 @@ impl Motore {
             xrun: self.condiviso.xrun.load(Ordering::Relaxed),
             gradini_fatti: self.condiviso.gradini_fatti.load(Ordering::Relaxed),
         }
+    }
+
+    /// I tempi del filo dei comandi dall'ultima volta che qualcuno li ha
+    /// ritirati: quanto ha aspettato un comando, quanto è durato il giro più
+    /// lungo, quanto la lettura più lunga. Vedi [`crate::TempiDelFilo`].
+    ///
+    /// Ritirarli azzera i massimi: chi scrive un riassunto per brano li
+    /// ritira a ogni brano, e ogni riassunto parla solo del suo.
+    #[must_use]
+    pub fn ritira_i_tempi(&self) -> crate::Tempi {
+        self.condiviso.tempi.ritira()
     }
 
     /// Quale fotogramma di quale brano arriva all'orecchio, e quando.
@@ -960,7 +1036,10 @@ impl Motore {
         // riempirebbe la finestra di avvisi identici per un guasto già
         // raccontato una volta, e il pulsante che non si può premere sarebbe
         // l'ultimo posto in cui raccontarlo.
-        let _ = self.comandi.send(comando);
+        let _ = self.comandi.send(Spedito {
+            comando,
+            quando_ns: crate::tempo::adesso_ns(),
+        });
     }
 }
 

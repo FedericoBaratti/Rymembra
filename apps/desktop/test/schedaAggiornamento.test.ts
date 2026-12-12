@@ -1,6 +1,6 @@
 /**
- * La scheda dell'aggiornamento sta nella pila delle notifiche, e racconta i
- * passi: qui si guarda che il cablaggio sia quello (i test della logica sono in
+ * La scheda dell'aggiornamento sta in Attività, e racconta i passi; nella riga
+ * degli avvisi c'è solo la riga breve «C'è Rymembra 3.4 — Vedi»: qui si guarda che il cablaggio sia quello (i test della logica sono in
  * `avanzamentoAggiornamento.test.ts`; il resto si vede dal vivo).
  */
 import { test } from "node:test";
@@ -13,14 +13,19 @@ const scheda = leggi("../src/parti/Aggiornamenti.tsx");
 const it = JSON.parse(leggi("../src/lingue/it.json")) as Record<string, string>;
 const en = JSON.parse(leggi("../src/lingue/en.json")) as Record<string, string>;
 
-test("la scheda sta una volta sola, dentro la pila delle notifiche e non nel flusso della pagina", () => {
-  const montaggi = app.match(/<AvvisoAggiornamento\b/g) ?? [];
-  assert.equal(montaggi.length, 1, "la scheda è montata in più posti, o in nessuno");
-  const apre = app.indexOf("<PilaToast");
+test("la scheda sta una volta sola, in Attività, e nella riga degli avvisi c'è la riga breve", () => {
+  // Nella pila restava lì per minuti sopra l'elenco; nel flusso spingeva giù la
+  // pagina (R18-17). In Attività non copre niente, e il segno dice che c'è.
+  assert.equal((app.match(/<AvvisoAggiornamento\b/g) ?? []).length, 0, "la scheda è tornata in App");
+  const attivita = leggi("../src/parti/Attivita.tsx");
+  assert.equal((attivita.match(/<AvvisoAggiornamento\b/g) ?? []).length, 1, "la scheda non è in Attività, o ci sta due volte");
+  const apre = app.indexOf("<PilaToast>");
   const chiude = app.indexOf("</PilaToast>");
-  const scheda_ = app.indexOf("<AvvisoAggiornamento");
-  assert.ok(apre >= 0 && chiude > apre, "la pila non si trova");
-  assert.ok(scheda_ > apre && scheda_ < chiude, "la scheda non è dentro la pila");
+  assert.ok(apre >= 0 && chiude > apre, "la riga degli avvisi non si trova");
+  assert.match(app.slice(apre, chiude), /<AvvisoAggiornamentoBreve onVedi=\{apriAttivita\}/);
+  // Il pallino e la riga breve guardano lo stesso stato, letto una volta.
+  assert.match(scheda, /const STATO_AGGIORNAMENTI = creaArchivio</);
+  assert.match(attivita, /useAggiornamentoDaVedere\(onErrore\)/);
 });
 
 test("la scheda è una toast-card con la sua presenza, come la scansione", () => {

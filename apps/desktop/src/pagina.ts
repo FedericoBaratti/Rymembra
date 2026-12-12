@@ -22,20 +22,21 @@
  * dov'è. Le pagine di servizio — Esplora, importazioni, impostazioni — restano
  * in cima perché là non c'è niente da cercare in libreria e niente da aprire.
  */
-import type { Album, Artista, Playlist } from "./ipc";
+import type { Album, Artista, Genere, Playlist } from "./ipc";
 import type { Vista } from "./parti/Navigazione";
 
 /**
  * Le pagine di servizio: non cercano in libreria e non aprono niente.
  *
- * `altro` è del telefono (`schedeTelefono.ts`), ed è di servizio come le
- * Impostazioni: un elenco di porte, non un posto in cui si cerca.
+ * `cronologia` è del telefono: si apre dal pannello laterale come le
+ * Impostazioni, ed è di servizio come loro — un elenco di ascolti, non un posto
+ * in cui si cerca.
  */
 export type PaginaDiServizio =
   | "esplora"
   | "importazioni"
   | "impostazioni"
-  | "altro";
+  | "cronologia";
 
 /** Le viste della libreria, quando niente è aperto sopra di loro. */
 export type VistaLibreria = Exclude<Vista, PaginaDiServizio | "home" | "cerca">;
@@ -46,11 +47,15 @@ export type Pagina =
   | { tipo: "esplora" }
   | { tipo: "importazioni" }
   | { tipo: "impostazioni" }
-  | { tipo: "altro" }
+  | { tipo: "cronologia" }
   | { tipo: "ricerca" }
   | { tipo: "playlist"; playlist: Playlist }
   | { tipo: "album"; album: Album }
   | { tipo: "artista"; artista: Artista }
+  // La pagina di un genere, che si apre dai riquadri di Cerca e dalla griglia
+  // dei recenti del telefono. Sotto l'album e l'artista: «Vai all'album» da una
+  // sua riga apre il disco sopra di lei, e chiudendolo ci si ritorna.
+  | { tipo: "genere"; genere: Genere }
   | { tipo: "home" }
   // La scheda Cerca del telefono col campo vuoto. Sotto la ricerca, perché
   // appena si scrive la pagina è quella dei risultati; e sotto l'album e
@@ -67,14 +72,16 @@ export interface StatoPagina {
   playlist: Playlist | null;
   album: Album | null;
   artista: Artista | null;
+  /** Il genere aperto: solo il telefono ne apre. */
+  genere?: Genere | null | undefined;
 }
 
-function diServizio(vista: Vista): vista is PaginaDiServizio {
+export function diServizio(vista: Vista): vista is PaginaDiServizio {
   return (
     vista === "esplora" ||
     vista === "importazioni" ||
     vista === "impostazioni" ||
-    vista === "altro"
+    vista === "cronologia"
   );
 }
 
@@ -85,6 +92,7 @@ export function paginaCorrente(stato: StatoPagina): Pagina {
   if (stato.playlist !== null) return { tipo: "playlist", playlist: stato.playlist };
   if (stato.album !== null) return { tipo: "album", album: stato.album };
   if (stato.artista !== null) return { tipo: "artista", artista: stato.artista };
+  if (stato.genere != null) return { tipo: "genere", genere: stato.genere };
   if (stato.vista === "home") return { tipo: "home" };
   if (stato.vista === "cerca") return { tipo: "cerca" };
   return { tipo: "libreria", vista: stato.vista };
@@ -106,6 +114,8 @@ export function chiaveDiPagina(pagina: Pagina): string {
       return `album:${pagina.album.albumKey}`;
     case "artista":
       return `artista:${pagina.artista.name}`;
+    case "genere":
+      return `genere:${pagina.genere.nome}`;
     case "libreria":
       return `libreria:${pagina.vista}`;
     default:

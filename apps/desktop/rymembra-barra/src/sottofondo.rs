@@ -25,8 +25,9 @@
 //! chiedono, e non devono. La guardia non attraversa i fili (non è `Send`): la
 //! modalità si toglie sul filo che l'ha messa, come Windows pretende.
 //!
-//! Fuori da Windows non fa niente, e la batteria non si sa: sul telefono la
-//! passata non c'è, e altrove non c'è una piattaforma che la usi.
+//! Fuori da Windows non fa niente, e la batteria non si sa. Sul telefono la
+//! domanda la fa l'analisi al ponte di Android (`BatteryManager`), e la passata
+//! lì gira solo in carica; altrove non c'è una piattaforma che la usi.
 
 use std::marker::PhantomData;
 

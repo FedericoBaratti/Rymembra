@@ -54,6 +54,12 @@ pub struct Fuso {
     pub skin_attiva: Option<Scelta>,
     /// I dispositivi che hanno contribuito, in ordine.
     pub dispositivi: Vec<String>,
+    /// Le cartelle di playlist, vive e tolte.
+    pub cartelle_playlist: BTreeMap<String, crate::raccolta::CartellaDiPlaylist>,
+    /// Le voci fissate, accese e spente.
+    pub fissati: BTreeMap<String, Interruttore>,
+    /// Le copertine delle playlist: impronta → JPEG in esadecimale.
+    pub copertine: BTreeMap<String, String>,
 }
 
 impl Fuso {
@@ -135,6 +141,9 @@ pub fn fondi(documenti: &[Documento]) -> Fuso {
     fuso.skin_attiva = contenuto_comune.skin_attiva;
     fuso.lapidi = contenuto_comune.lapidi;
     fuso.dispositivi = visti.into_iter().collect();
+    fuso.cartelle_playlist = contenuto_comune.cartelle_playlist;
+    fuso.fissati = contenuto_comune.fissati;
+    fuso.copertine = contenuto_comune.copertine;
 
     fuso.playlist = contenuto_comune
         .playlist

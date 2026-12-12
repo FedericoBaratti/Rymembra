@@ -54,7 +54,7 @@
  * cioè stringere la barra laterale è la via per riavere il cursore, che è il
  * gesto che il commento del foglio descrive già.
  */
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 
 /**
  * Sotto questa larghezza di finestra la barra laterale si stringe da sé.
@@ -71,8 +71,9 @@ const LARGHEZZA_NAV_LARGA = 1000;
 import { useArchivio } from "../archivio";
 import { useDati } from "../dati";
 import { numero } from "../formato";
-import type { OrigineLibreria, Playlist } from "../ipc";
+import type { CartellaDiPlaylist, OrigineLibreria, Playlist, RaccoltaLibreria } from "../ipc";
 import { TUTTI, dispositiviDiLibreria } from "../origine";
+import { righeDellaBarra } from "../raccolta";
 import { Icona, type NomeIcona } from "./Icone";
 import { t, useLingua } from "../lingue";
 import { archivioLontano } from "../lontano";
@@ -99,20 +100,22 @@ export type Vista =
   // niente da vedere, e una voce che non risponde è una voce che si impara a
   // saltare. Ci si arriva dal toast, dalle impostazioni e dalla tastiera.
   | "importazioni"
-  // Tre destinazioni che ha soltanto il telefono, e che il computer non mette
-  // mai: le schede in basso sono Home, Libreria, Cerca e Altro
-  // (`schedeTelefono.ts`), e tre di quelle pagine sul computer non esistono.
-  // Sono viste e non uno stato a parte perché la pagina la decide una funzione
-  // sola, `paginaCorrente`, e due fonti per la stessa domanda sono quel che
+  // Tre destinazioni che ha soltanto il telefono, e che il computer non
+  // mette mai: le schede in basso sono Home, Cerca e Libreria
+  // (`schedeTelefono.ts`), e queste pagine sul computer non esistono. Sono viste
+  // e non uno stato a parte perché la pagina la decide una funzione sola,
+  // `paginaCorrente`, e due fonti per la stessa domanda sono quel che
   // `pagina.ts` esiste per evitare.
   //
-  // - `playlist`: la pillola Playlist della Libreria, l'elenco delle playlist
-  //   — che sul computer sta nella barra laterale;
   // - `cerca`: la scheda Cerca col campo ancora vuoto;
-  // - `altro`: la pagina Altro, con quel che non sta nelle altre tre.
-  | "playlist"
+  // - `raccolta`: la Libreria a lista unica, come quella di Spotify —
+  //   playlist, cartelle di playlist, album e artisti insieme, con in cima le
+  //   voci fissate (`schermate/Raccolta.tsx`);
+  // - `cronologia`: gli ascolti dal più recente, che si apre dal pannello
+  //   laterale («Recenti»).
   | "cerca"
-  | "altro";
+  | "raccolta"
+  | "cronologia";
 
 /**
  * Le destinazioni della libreria, nell'ordine in cui si guardano.
@@ -161,8 +164,11 @@ export const Navigazione = memo(function Navigazione({
   onNuovaSmart,
   onImportaFile,
   onDona,
+  attivita,
   origine = TUTTI,
   onDispositivo,
+  raccolta,
+  onMenuCartella,
 }: {
   vista: Vista;
   playlistAperta: number | null;
@@ -189,10 +195,27 @@ export const Navigazione = memo(function Navigazione({
   onImportaFile: () => void;
   /** Apre la pagina delle donazioni nel browser di sistema. */
   onDona: () => void;
+  /**
+   * La voce «Attività», sopra «Dona»: i lavori lunghi, l'aggiornamento e gli
+   * avvisi (`Attivita.tsx`). La disegna chi la apre, che sa leggerne il segno;
+   * lo Studio non la passa.
+   */
+  attivita?: ((stretta: boolean) => ReactNode) | undefined;
   /** Il filtro per dispositivo della libreria: il dispositivo scelto è la voce accesa. */
   origine?: OrigineLibreria | undefined;
   /** Apre la libreria filtrata per un dispositivo collegato. */
   onDispositivo?: ((chiave: string) => void) | undefined;
+  /**
+   * Le cartelle di playlist e le voci fissate (`righeDellaBarra`): le playlist
+   * fissate salgono in cima, quelle in una cartella ci stanno dentro, col
+   * segno se sono fissate. Assenti
+   * nello Studio, dove l'elenco resta piatto.
+   */
+  raccolta?: Pick<RaccoltaLibreria, "cartelle" | "fissati"> | undefined;
+  /** Il menù di una cartella: fissarla, rinominarla, eliminarla. */
+  onMenuCartella?:
+    | ((e: React.MouseEvent, cartella: CartellaDiPlaylist, fissata: boolean) => void)
+    | undefined;
 }) {
   // Sotto `memo` (vedi «I widget sotto `memo`» in `Impaginazione.tsx`): si
   // ridisegna per le sue prop, e per la lingua, che non è una prop — senza
@@ -205,6 +228,62 @@ export const Navigazione = memo(function Navigazione({
   const [stretta, setStretta] = useState(
     () => !larga || misura().larghezza < LARGHEZZA_NAV_LARGA,
   );
+  const righe = useMemo(
+    () => righeDellaBarra(playlist, raccolta?.cartelle ?? [], raccolta?.fissati ?? []),
+    [playlist, raccolta],
+  );
+  /** Le cartelle aperte: si chiudono tutte a ogni avvio, come le altre scelte di vista. */
+  const [aperte, setAperte] = useState<ReadonlySet<string>>(() => new Set());
+  const alternaCartella = (chiave: string) =>
+    setAperte((prima) => {
+      const dopo = new Set(prima);
+      if (!dopo.delete(chiave)) dopo.add(chiave);
+      return dopo;
+    });
+  const segnoFissata = (
+    <span className="segno-fissata" role="img" aria-label={t("library.pinned")}>
+      <Icona nome="i-mark" dim={11} />
+    </span>
+  );
+  const vocePlaylist = (p: Playlist, fissata: boolean, dentro: boolean) => {
+    const qui = playlistAperta === p.id && inLibreria;
+    return (
+      <button
+        key={p.id}
+        type="button"
+        className="voce nav-pill playlist"
+        aria-current={qui ? "page" : undefined}
+        data-active={qui || undefined}
+        data-dentro={dentro || undefined}
+        title={
+          p.isSmart
+            ? t("playlist.smart.title", { nome: p.name })
+            : p.name
+        }
+        onClick={() => onPlaylist(p)}
+        onContextMenu={(e) => onMenuPlaylist(e, p)}
+      >
+        {/* L'ingranaggio era un glifo che su alcuni caratteri di sistema
+            non esisteva e si vedeva come un rettangolo vuoto. */}
+        <Icona nome={p.isSmart ? "i-settings" : "i-list"} dim={16} />
+        {/* L'iniziale, al posto dell'icona quando la barra è stretta.
+            Sette playlist erano sette icone identiche incolonnate, e
+            per trovare quella giusta bisognava passarci sopra una per
+            una e leggere il suggerimento. Il foglio decide quale delle
+            due si vede; la lettera è `aria-hidden` perché il nome
+            intero sta già nell'etichetta. */}
+        <span className="iniziale" aria-hidden="true">
+          {[...p.name.trim()][0]?.toLocaleUpperCase() ?? "·"}
+        </span>
+        {/* `dir="auto"`: il nome di una playlist può essere scritto da destra. */}
+        <span className="etichetta" dir="auto">
+          {p.name}
+        </span>
+        {fissata && segnoFissata}
+        <span className="conteggio nav-count">{numero(p.tracks)}</span>
+      </button>
+    );
+  };
 
   // Vedi la nota del modulo: si stringe da sé, non si riallarga da sé. Non
   // nell'anteprima dello Studio, dove la finestra che si ridimensiona non è
@@ -325,44 +404,40 @@ export const Navigazione = memo(function Navigazione({
             <Icona nome="i-plus" dim={14} />
           </button>
         </div>
-        {playlist.length === 0 ? (
+        {righe.length === 0 ? (
           <p className="niente">{t("playlist.none")}</p>
         ) : (
-          playlist.map((p) => {
-            const qui = playlistAperta === p.id && inLibreria;
+          righe.map((riga) => {
+            if (riga.tipo === "playlist") return vocePlaylist(riga.playlist, riga.fissata, false);
+            const { cartella } = riga;
+            // Aperta anche quando dentro c'è la playlist che si sta guardando:
+            // la voce accesa non resta nascosta in una cartella chiusa.
+            const aperta =
+              aperte.has(cartella.chiave) ||
+              (inLibreria && riga.playlist.some((p) => p.id === playlistAperta));
             return (
-              <button
-                key={p.id}
-                type="button"
-                className="voce nav-pill playlist"
-                aria-current={qui ? "page" : undefined}
-                data-active={qui || undefined}
-                title={
-                  p.isSmart
-                    ? t("playlist.smart.title", { nome: p.name })
-                    : p.name
-                }
-                onClick={() => onPlaylist(p)}
-                onContextMenu={(e) => onMenuPlaylist(e, p)}
-              >
-                {/* L'ingranaggio era un glifo che su alcuni caratteri di sistema
-                    non esisteva e si vedeva come un rettangolo vuoto. */}
-                <Icona nome={p.isSmart ? "i-settings" : "i-list"} dim={16} />
-                {/* L'iniziale, al posto dell'icona quando la barra è stretta.
-                    Sette playlist erano sette icone identiche incolonnate, e
-                    per trovare quella giusta bisognava passarci sopra una per
-                    una e leggere il suggerimento. Il foglio decide quale delle
-                    due si vede; la lettera è `aria-hidden` perché il nome
-                    intero sta già nell'etichetta. */}
-                <span className="iniziale" aria-hidden="true">
-                  {[...p.name.trim()][0]?.toLocaleUpperCase() ?? "·"}
-                </span>
-                {/* `dir="auto"`: il nome di una playlist può essere scritto da destra. */}
-                <span className="etichetta" dir="auto">
-                  {p.name}
-                </span>
-                <span className="conteggio nav-count">{numero(p.tracks)}</span>
-              </button>
+              <div key={`cartella:${cartella.chiave}`} className="cartella-barra" role="group" aria-label={cartella.nome}>
+                <button
+                  type="button"
+                  className="voce nav-pill playlist"
+                  aria-expanded={aperta}
+                  title={cartella.nome}
+                  onClick={() => alternaCartella(cartella.chiave)}
+                  onContextMenu={(e) => onMenuCartella?.(e, cartella, riga.fissata)}
+                >
+                  <Icona nome="i-folder" dim={16} />
+                  <span className="iniziale" aria-hidden="true">
+                    {[...cartella.nome.trim()][0]?.toLocaleUpperCase() ?? "·"}
+                  </span>
+                  <span className="etichetta" dir="auto">
+                    {cartella.nome}
+                  </span>
+                  {riga.fissata && segnoFissata}
+                  <span className="conteggio nav-count">{numero(riga.playlist.length)}</span>
+                </button>
+                {aperta &&
+                  riga.playlist.map((p) => vocePlaylist(p, riga.fissate.has(p.key), true))}
+              </div>
             );
           })
         )}
@@ -381,6 +456,9 @@ export const Navigazione = memo(function Navigazione({
       <div className="spinta" hidden={inFondo} />
 
       <div className="fondo">
+        {/* Anche in fondo, sola icona col suo segno: una skin senza barra
+            laterale non aveva altro modo di aprire Attività. */}
+        {attivita?.(stretta || inFondo)}
         {/* Sopra Impostazioni e non sotto: è l'ordine in cui si guardano — chi
             scende fin qui sta cercando l'ingranaggio, e una voce *dopo* quella
             che si stava cercando è una voce che non si legge mai. Niente

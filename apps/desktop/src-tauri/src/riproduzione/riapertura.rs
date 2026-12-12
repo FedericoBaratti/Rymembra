@@ -555,7 +555,11 @@ fn riapri_davvero(
             if let Some(ascolto) = lettore.ascolto.as_mut() {
                 ascolto.pause(crate::stato::adesso_ms());
             }
-            lettore.motore = motore;
+            // Il riassunto del brano in rete che suona tiene quel che il motore
+            // vecchio aveva contato: il nuovo conta da zero.
+            let vecchio = std::mem::replace(&mut lettore.motore, motore);
+            super::misure::motore_rifatto(&vecchio, &lettore.motore);
+            drop(vecchio);
             // Il motore nuovo non ha niente in canna.
             lettore.in_canna = None;
             lettore.non_aperto = None;
@@ -566,6 +570,7 @@ fn riapri_davvero(
             lettore
                 .motore
                 .equalizzatore(&lettore.eq.guadagni, lettore.eq.attivo);
+            lettore.motore.mono(lettore.mono);
             lettore.motore.replaygain(
                 lettore.normalizzazione.attivo,
                 lettore.normalizzazione.bersaglio_db,
@@ -634,10 +639,14 @@ fn riapri_davvero(
                 // partenza che `rimetti_il_salvato`, due righe più giù,
                 // rimpiazza con quel che c'è scritto in `settings`.
                 autoplay: false,
+                mono: false,
                 dissolvenza_s: 0,
                 latenza_ms: 0,
                 motivo_prossimo: None,
+                autoplay_a_vuoto: None,
                 coda_di_prima: None,
+                // Lo rimette `rimetti_il_salvato`, con la coda.
+                contesto: None,
                 coda_curata: false,
                 coda_del_giro: None,
                 pausa_chiesta: (0, false),
@@ -1406,9 +1415,170 @@ pub fn riprova_corrente_ora(app: Nucleo, stato: StatoLettore) -> Esito<()> {
     Ok(())
 }
 
+// ── la ripresa da sola, dopo un buco di rete ────────────────────────────────
+
+/// Per quanto si riprova da soli dopo che la rete ha fermato un brano che
+/// suonava: dieci minuti, come Spotify. Poi resta «Riprova» nella fascia, che
+/// c'era anche prima.
+const RIPRESA_DA_SOLA: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// L'attesa più lunga fra due tentativi.
+const ATTESA_MASSIMA: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ogni quanto il filo che aspetta guarda se qualcuno l'ha svegliato.
+const FETTA_DI_ATTESA: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// C'è già un filo che riprova: ne basta uno.
+static RIPRENDE_DA_SOLA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// La rete è cambiata: chi aspetta per riprovare riprova adesso. Vedi
+/// [`sveglia_la_ripresa`].
+static SVEGLIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// C'è un filo che riprova da solo: lo stato lo dice alla sessione di Android.
+pub(super) fn riprende_da_sola() -> bool {
+    RIPRENDE_DA_SOLA.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Rimanda lo stato, perché la sessione di Android veda cominciare o finire
+/// l'attesa. Dal filo della ripresa, che non tiene niente in mano. Solo alla
+/// finestra e alla sessione: per «Ascolta insieme» non è cambiato niente.
+fn ridisegna(app: &Nucleo) {
+    if let Some(stato) = app.try_state::<StatoLettore>() {
+        let _ = con_lettore(&stato, |lettore| {
+            super::manda_stato_alla_finestra(app, lettore);
+            Ok(())
+        });
+    }
+}
+
+/// Quanto si aspetta prima del tentativo numero `tentativo`, da zero: 2, 4,
+/// 8, 16 secondi, poi ogni [`ATTESA_MASSIMA`]. Pura, per provarla.
+pub(super) fn attesa_prima_del(tentativo: u32) -> std::time::Duration {
+    let secondi = 2_u64.saturating_pow(tentativo.saturating_add(1).min(6));
+    std::time::Duration::from_secs(secondi).min(ATTESA_MASSIMA)
+}
+
+/// La rete del sistema è cambiata — il Wi-Fi tornato, il 5G arrivato: se un
+/// brano aspetta di riprendere, il prossimo tentativo è adesso e non fra
+/// mezzo minuto. La chiama `lontano::cambio_di_rete`.
+pub fn sveglia_la_ripresa() {
+    SVEGLIA.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Dopo che la rete ha fermato un brano che suonava: riprova da sola, come
+/// Spotify, invece di lasciare la musica ferma finché qualcuno non preme
+/// «Riprova».
+///
+/// Un filo suo, che riprova con [`riprova_corrente_ora`] — la stessa strada
+/// del tasto — a 2, 4, 8, 16 secondi e poi ogni trenta, per
+/// [`RIPRESA_DA_SOLA`]. Smette appena non c'è più niente da riprendere: il
+/// brano è ripartito, l'utente ha messo pausa o fatto partire altro, si è
+/// entrati in una sessione da ospite. Vedi [`da_riprendere`].
+///
+/// Nel diario solo il numero dei tentativi.
+pub(super) fn riprendi_da_sola(app: &Nucleo) {
+    if RIPRENDE_DA_SOLA.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    SVEGLIA.store(false, std::sync::atomic::Ordering::Release);
+    let mano = app.clone();
+    let partito = std::thread::Builder::new()
+        .name("rymembra-ripresa".to_owned())
+        .spawn(move || {
+            ridisegna(&mano);
+            tenta_finche_serve(&mano);
+            RIPRENDE_DA_SOLA.store(false, std::sync::atomic::Ordering::Release);
+            ridisegna(&mano);
+        });
+    if partito.is_err() {
+        RIPRENDE_DA_SOLA.store(false, std::sync::atomic::Ordering::Release);
+        nota!("[riproduzione] il filo della ripresa da sola non è partito");
+    }
+}
+
+/// Il corpo di [`riprendi_da_sola`].
+fn tenta_finche_serve(app: &Nucleo) {
+    let inizio = std::time::Instant::now();
+    let mut tentativo = 0_u32;
+    loop {
+        let fine = std::time::Instant::now() + attesa_prima_del(tentativo);
+        while std::time::Instant::now() < fine {
+            if SVEGLIA.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                break;
+            }
+            std::thread::sleep(FETTA_DI_ATTESA);
+        }
+        tentativo = tentativo.saturating_add(1);
+        let Some(stato) = app.try_state::<StatoLettore>() else {
+            return;
+        };
+        if !da_riprendere(&stato) {
+            return;
+        }
+        if inizio.elapsed() > RIPRESA_DA_SOLA {
+            nota!("[riproduzione] ripresa da sola lasciata tentativi={tentativo}");
+            // La musica resta ferma a metà brano: un timer «alla fine di questo
+            // brano» che la caduta aveva lasciato acceso (vedi `fermato`) ha
+            // finito il suo lavoro, e acceso fermerebbe domani la prima canzone.
+            super::spegni_il_timer_di_fine_brano(&stato);
+            return;
+        }
+        let _ = riprova_corrente_ora(app.clone(), stato.clone());
+        let ripartito = stato
+            .ripresa
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none();
+        if ripartito {
+            nota!("[riproduzione] ripresa da sola tentativi={tentativo}");
+            return;
+        }
+    }
+}
+
+/// C'è ancora da riprendere: il segno è di una rete caduta mentre la musica
+/// andava, il brano è ancora il corrente e non suona, e da allora nessuno ha
+/// chiesto pausa o ripresa (`Ripresa::gesti`). Chi segue una sessione non
+/// riprende da sé: lo fa il regolatore.
+fn da_riprendere(stato: &StatoLettore) -> bool {
+    let annotato = *stato
+        .ripresa
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ripresa) = annotato else {
+        return false;
+    };
+    if ripresa.causa != super::CausaRipresa::Rete || !ripresa.suonava {
+        return false;
+    }
+    con_lettore(stato, |lettore| {
+        Ok(lettore.pausa_chiesta.0 == ripresa.gesti
+            && lettore.coda.current() == Some(ripresa.track_id)
+            && lettore.motore.posizione().track_id.is_none()
+            && !super::insieme::segue(lettore))
+    })
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod prove {
     use super::*;
+
+    #[test]
+    fn la_ripresa_da_sola_aspetta_due_quattro_otto_sedici_poi_trenta() {
+        let attese: Vec<u64> = (0..7).map(|n| attesa_prima_del(n).as_secs()).collect();
+        assert_eq!(attese, [2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(attesa_prima_del(u32::MAX).as_secs(), 30);
+        // Dieci minuti sono una ventina di tentativi, non centinaia.
+        let mut fatti = 0_u64;
+        let mut passato = 0_u64;
+        while passato <= RIPRESA_DA_SOLA.as_secs() {
+            passato += attesa_prima_del(u32::try_from(fatti).unwrap_or(u32::MAX)).as_secs();
+            fatti += 1;
+        }
+        assert!((20..=24).contains(&fatti), "{fatti}");
+    }
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Un'apertura che fallisce con `primo` e poi riesce (o fallisce con `secondo`),

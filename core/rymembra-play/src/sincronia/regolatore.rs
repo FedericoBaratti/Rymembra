@@ -259,8 +259,15 @@ pub struct Taratura {
     pub avvio_integratore_ns: u64,
     /// Per quanto si tollera un brano diverso da quello dell'ospite: 1 s.
     pub etichetta_diversa_ns: u64,
-    /// Quanto avanti si programma una riapertura o un avvio: 250 ms.
+    /// Quanto avanti si programma un avvio — e una riapertura, se non dice
+    /// altro `anticipo_riapertura_ns`: 250 ms.
     pub anticipo_ns: u64,
+    /// Quanto avanti si programma una riapertura prima di averne misurata
+    /// una: 250 ms, come un avvio. Via internet di più: lì aprire una voce
+    /// vuol dire leggerla in rete. Vedi [`Regolatore::apertura_misurata`].
+    pub anticipo_riapertura_ns: u64,
+    /// Il tetto dell'anticipo di una riapertura: 6 s.
+    pub anticipo_riapertura_massimo_ns: u64,
     /// Quanta musica in più del salto deve esserci nell'anello: 20 ms.
     pub margine_riserva_ns: u64,
     /// Quanto si aspetta al massimo che una mossa finisca: 2 s.
@@ -282,6 +289,8 @@ impl Default for Taratura {
             avvio_integratore_ns: 10_000_000_000,
             etichetta_diversa_ns: 1_000_000_000,
             anticipo_ns: 250_000_000,
+            anticipo_riapertura_ns: 250_000_000,
+            anticipo_riapertura_massimo_ns: 6_000_000_000,
             margine_riserva_ns: 20_000_000,
             attesa_massima_ns: 2_000_000_000,
         }
@@ -416,6 +425,9 @@ pub struct Regolatore {
     /// L'ultimo punto (voce, µs) chiesto con [`Mossa::Posiziona`]: vedi
     /// `posiziona`. Si dimentica appena l'ospite riparte.
     posizionata: Option<(u64, u64)>,
+    /// Quanto avanti programmare la prossima riapertura: vedi
+    /// [`Regolatore::apertura_misurata`].
+    anticipo_riapertura_ns: u64,
 }
 
 impl Regolatore {
@@ -439,7 +451,48 @@ impl Regolatore {
             ospite_prima: None,
             diversa_dal: None,
             posizionata: None,
+            anticipo_riapertura_ns: t.anticipo_riapertura_ns,
         }
+    }
+
+    /// Una voce si è aperta in `aperta_ns`: la prossima riapertura si
+    /// programma tanto avanti quanto serve ad aprirla, più un quarto e cento
+    /// millisecondi, fra [`Taratura::anticipo_ns`] e
+    /// [`Taratura::anticipo_riapertura_massimo_ns`]. Sale subito, e scende
+    /// piano: un'apertura svelta ogni tanto non deve far arrivare tardi quella
+    /// dopo.
+    ///
+    /// Prima la riapertura si programmava 400 ms avanti anche attraverso un
+    /// relay, dove la voce si apre in un secondo e mezzo o tre: arrivava tardi
+    /// ogni volta, e chi l'apriva doveva saltare avanti nel file appena
+    /// aperto — un'altra lettura in rete, che spesso arrivava tardi a sua
+    /// volta.
+    pub fn apertura_misurata(&mut self, aperta_ns: u64) {
+        let voluto = aperta_ns
+            .saturating_add(aperta_ns.checked_div(4).unwrap_or(0))
+            .saturating_add(100_000_000);
+        let attuale = self.anticipo_riapertura_ns;
+        let nuovo = if voluto >= attuale {
+            voluto
+        } else {
+            attuale
+                .saturating_mul(3)
+                .saturating_add(voluto)
+                .checked_div(4)
+                .unwrap_or(voluto)
+        };
+        self.anticipo_riapertura_ns = nuovo.clamp(
+            self.t.anticipo_ns,
+            self.t
+                .anticipo_riapertura_massimo_ns
+                .max(self.t.anticipo_ns),
+        );
+    }
+
+    /// Quanto avanti si programmerebbe adesso una riapertura.
+    #[must_use]
+    pub const fn anticipo_riapertura_ns(&self) -> u64 {
+        self.anticipo_riapertura_ns
     }
 
     /// La mossa appena chiesta non si è potuta fare (la voce non si è aperta,
@@ -453,10 +506,39 @@ impl Regolatore {
         self.ricomincia_a_misurare();
     }
 
+    /// La mossa in corso — un avvio o una riapertura — partirà a `quando_ns`, e
+    /// non all'istante che il regolatore aveva chiesto: chi ha aperto la voce
+    /// ci ha messo più dell'anticipo, e ha spostato l'avvio in avanti
+    /// (`riproduzione::insieme::riapri` nel desktop). Si aspetta il nuovo
+    /// istante, con la stessa scadenza dopo di lui. Un istante prima di quello
+    /// già atteso non sposta niente.
+    ///
+    /// Senza, l'attesa scadeva [`Taratura::attesa_massima_ns`] dopo l'istante
+    /// vecchio — via internet spesso prima ancora che l'apertura finisse —, il
+    /// regolatore vedeva questo PC fermo e avanti dell'host di secondi — oltre
+    /// la soglia della riapertura — e chiedeva un'altra riapertura: un'altra
+    /// apertura lunga e un altro avvio spostato. Il 4 dicembre, sul telefono
+    /// attraverso il relay, sei riaperture in venticinque secondi.
+    pub fn avvio_spostato(&mut self, quando_ns: u64) {
+        let attesa = self.t.attesa_massima_ns;
+        if let Fase::Avvio { quando, scadenza }
+        | Fase::Riapertura {
+            quando, scadenza, ..
+        } = &mut self.fase
+            && quando_ns > *quando
+        {
+            *quando = quando_ns;
+            *scadenza = quando_ns.saturating_add(attesa);
+        }
+    }
+
     /// Da capo, integratore compreso: va chiamato quando cambia il
     /// dispositivo d'uscita, perché la deriva imparata era di quello.
     pub fn azzera(&mut self) {
+        // Quanto costa aprire una voce è della rete, non della scheda: resta.
+        let anticipo_riapertura_ns = self.anticipo_riapertura_ns;
         *self = Self::nuovo(self.t);
+        self.anticipo_riapertura_ns = anticipo_riapertura_ns;
     }
 
     /// Lo stato interno, per chi lo vuole scrivere da qualche parte.
@@ -826,9 +908,10 @@ impl Regolatore {
         }
     }
 
-    /// Si riapre il brano dell'ospite dove sarà fra `anticipo_ns`.
+    /// Si riapre il brano dell'ospite dove sarà quando la voce sarà aperta:
+    /// vedi [`Regolatore::apertura_misurata`].
     fn riapri(&mut self, adesso: u64, ospite: &Ospite) -> Mossa {
-        let quando = adesso.saturating_add(self.t.anticipo_ns);
+        let quando = adesso.saturating_add(self.anticipo_riapertura_ns);
         let posizione_ns = ospite.posizione_ns_a(quando).max(0);
         let posizione_us = u64::try_from(dividi(posizione_ns, 1000)).unwrap_or(u64::MAX);
         let etichetta = ospite.ancora.etichetta;
@@ -1391,6 +1474,94 @@ mod prove {
     }
 
     #[test]
+    fn una_riapertura_spostata_in_avanti_si_aspetta_invece_di_riaprire() {
+        // Il telefono attraverso il relay: la voce si apre in tre secondi, e
+        // chi la apre sposta l'avvio sei secondi più in là. Il regolatore
+        // aspettava l'istante vecchio più due secondi, poi vedeva il membro
+        // fermo e chiedeva di nuovo: un giro senza fine.
+        let giro = |detto: bool| {
+            let mut b = Banco::nuovo(0.0, 0.0);
+            b.avanti(5 * SECONDO);
+            b.cambia_ospite(|o| o.contenuto += 30e9);
+            while b.riaperture() == 0 {
+                b.avanti(10 * MS);
+            }
+            let spostato = b.t + 6 * SECONDO;
+            let punto = b.ospite.contenuto + (spostato - b.t) as f64;
+            b.membro.in_corso = false;
+            b.membro.avvio = None;
+            b.membro.apertura = Some((b.t + 3 * SECONDO, 1, punto, spostato));
+            if detto {
+                b.regolatore.avvio_spostato(spostato);
+            }
+            b.avanti(10 * SECONDO);
+            b
+        };
+        let b = giro(true);
+        assert_eq!(b.riaperture(), 1, "{:?}", b.mosse);
+        assert!(b.errore().abs() < 1e6, "{} ms", b.errore() / 1e6);
+        // Senza dirglielo, il regolatore chiede ancora: è il difetto.
+        let senza = giro(false);
+        assert!(
+            senza.mosse.len() > b.mosse.len(),
+            "senza: {:?}",
+            senza.mosse
+        );
+    }
+
+    #[test]
+    fn la_riapertura_si_programma_quanto_serve_ad_aprire_la_voce() {
+        let mut r = Regolatore::nuovo(Taratura::default());
+        assert_eq!(r.anticipo_riapertura_ns(), 250 * MS);
+        // Un secondo e mezzo: più un quarto e cento millisecondi.
+        r.apertura_misurata(1500 * MS);
+        assert_eq!(r.anticipo_riapertura_ns(), 1975 * MS);
+        // Una svelta: scende di un quarto della differenza, non di colpo.
+        r.apertura_misurata(100 * MS);
+        // (3 · 1975 + 225) / 4 = 1537,5 ms.
+        assert_eq!(r.anticipo_riapertura_ns(), 1_537_500_000);
+        // Una lunghissima: il tetto.
+        r.apertura_misurata(60 * SECONDO);
+        assert_eq!(r.anticipo_riapertura_ns(), 6 * SECONDO);
+        // Le aperture sveltissime della rete di casa: mai sotto l'anticipo.
+        for _ in 0..100 {
+            r.apertura_misurata(MS);
+        }
+        assert_eq!(r.anticipo_riapertura_ns(), 250 * MS);
+        // Un'altra scheda d'uscita non cambia la rete.
+        r.apertura_misurata(2 * SECONDO);
+        let prima = r.anticipo_riapertura_ns();
+        r.azzera();
+        assert_eq!(r.anticipo_riapertura_ns(), prima);
+    }
+
+    #[test]
+    fn dopo_un_apertura_lunga_la_riapertura_arriva_in_tempo() {
+        // La voce si apre in un secondo e mezzo: la riapertura che segue la
+        // misura si programma oltre, e il membro parte allineato senza altre
+        // mosse grosse.
+        let mut b = Banco::nuovo(0.0, 0.0);
+        b.regolatore.apertura_misurata(1500 * MS);
+        b.avanti(5 * SECONDO);
+        b.cambia_ospite(|o| o.contenuto += 30e9);
+        while b.riaperture() == 0 {
+            b.avanti(10 * MS);
+        }
+        let &(t, mossa) = b.mosse.last().unwrap();
+        let Mossa::Riapri { quando_ns, .. } = mossa else {
+            panic!("attesa una riapertura, non {mossa:?}");
+        };
+        assert_eq!(quando_ns, t + 1975 * MS);
+        // L'apertura del banco dura un secondo e mezzo, e arriva prima.
+        if let Some(apertura) = b.membro.apertura.as_mut() {
+            apertura.0 = t + 1500 * MS;
+        }
+        b.avanti(6 * SECONDO);
+        assert_eq!(b.riaperture(), 1, "{:?}", b.mosse);
+        assert!(b.errore().abs() < 1e6, "{} ms", b.errore() / 1e6);
+    }
+
+    #[test]
     fn riapre_se_il_brano_resta_diverso_per_piu_di_un_secondo() {
         let mut b = Banco::nuovo(0.0, 0.0);
         b.avanti(5 * SECONDO);
@@ -1703,6 +1874,7 @@ mod prove {
             scarto_ns: 7_000_000_000,
             deriva_ppb: 0,
             incertezza_ns: 100_000,
+            rumore_ns: 100_000,
             punti: 30,
         });
         b.avanti(SECONDO);
@@ -1732,6 +1904,7 @@ mod prove {
             scarto_ns: i64::MAX,
             deriva_ppb: 0,
             incertezza_ns: 0,
+            rumore_ns: 0,
             punti: 9,
         };
         assert_eq!(

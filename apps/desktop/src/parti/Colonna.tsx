@@ -31,6 +31,7 @@ import { Copertina, Sfocata } from "../Copertina";
 import { RigheCoda, useRigheCoda } from "../Coda";
 import { ipc, type Brano, type StatoRiproduzione } from "../ipc";
 import { AvvisoAudio } from "./AvvisoAudio";
+import { BottoneConnect } from "./Connect";
 import { Cronologia } from "./Cronologia";
 import { Giudizio } from "./Giudizio";
 import { Icona } from "./Icone";
@@ -44,6 +45,7 @@ import { nomeArtista, titoloAlbum } from "../formato";
 import { branoDaMostrare, gestoPermesso } from "../insieme";
 import { statoSuono, useCambio } from "../segnali";
 import { Presenza } from "../presenza";
+import { MOBILE } from "../piattaforma";
 
 export const Colonna = memo(function Colonna({
   stato,
@@ -103,9 +105,19 @@ export const Colonna = memo(function Colonna({
 
         <header className="testa column-header">
           <span className="occhiello hero-eyebrow">{t("column.aria")}</span>
-          {/* Con la colonna aperta la barra non c'è, e con lei il tasto di
-              «Ascolta insieme»: questo apre lo stesso pannello come
-              finestrella. Anche a funzione spenta — vedi `TastoInsieme`. */}
+          {/* Con la colonna aperta la barra non c'è, e con lei i tasti di
+              Connect e di «Ascolta insieme»: tornano qui, nello stesso ordine.
+              Senza, da 1100 pixel in su — la finestra di serie — Connect non
+              stava da nessuna parte. «Ascolta insieme» apre lo stesso
+              pannello come finestrella, anche a funzione spenta: vedi
+              `TastoInsieme`. Connect durante una sessione non c'è. */}
+          <BottoneConnect
+            insieme={stato.insieme}
+            suonaQui={stato.brano !== null}
+            classe="tasto icon-btn"
+            dim={15}
+            onErrore={onErrore}
+          />
           <TastoInsieme />
           {/* `data-apri-grande`: chi chiude «In riproduzione» ritrova questo
               tasto anche se la colonna, smontata dallo schermo intero, è
@@ -121,15 +133,19 @@ export const Colonna = memo(function Colonna({
           >
             <Icona nome="i-expand" dim={15} />
           </button>
-          <button
-            type="button"
-            className="tasto icon-btn"
-            aria-label={t("column.close")}
-            title={t("common.close")}
-            onClick={onChiudi}
-          >
-            <Icona nome="i-x" dim={15} />
-          </button>
+          {/* Sul tablet la colonna la decide la larghezza: chiusa a mano, il
+              mini lettore non avrebbe un tasto per riaprirla. */}
+          {!MOBILE && (
+            <button
+              type="button"
+              className="tasto icon-btn"
+              aria-label={t("column.close")}
+              title={t("common.close")}
+              onClick={onChiudi}
+            >
+              <Icona nome="i-x" dim={15} />
+            </button>
+          )}
         </header>
 
         {/* Sopra tutto il resto, copertina compresa: è la risposta alla domanda
@@ -186,7 +202,8 @@ export const Colonna = memo(function Colonna({
                     stesso della schermata intera, e dalla colonna — che resta
                     accanto alla pagina — Indietro è quello di sempre, come per
                     «Vai all'artista» del menù. */}
-                <NomeArtista brano={brano} onApri={onArtista} /> · <bdi>{titoloAlbum(brano.album)}</bdi>
+                <NomeArtista brano={brano} onApri={onArtista} /> ·{" "}
+                <bdi>{titoloAlbum(brano.album)}</bdi>
               </div>
               <SegnoInsieme insieme={stato.insieme} dove="colonna" />
             </div>
@@ -244,7 +261,7 @@ export const Colonna = memo(function Colonna({
           {scheda === "coda" ? (
             <RigheCoda stato={stato} righe={righe} onErrore={onErrore} compatta />
           ) : (
-            <Cronologia stato={stato} onErrore={onErrore} />
+            <Cronologia onErrore={onErrore} />
           )}
         </div>
       </aside>

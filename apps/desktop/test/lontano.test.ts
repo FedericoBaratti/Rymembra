@@ -1,7 +1,7 @@
 /**
  * Il collegamento via internet nella finestra (`src/lontano.ts`): il QR
  * disegnato dalla matrice, il link pescato da un testo incollato, l'ordine dei
- * dispositivi, e il gesto che sui dati mobili aspetta un sì invece di fallire.
+ * dispositivi.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,18 +16,13 @@ import type {
   StatoLontano,
 } from "../src/ipc";
 import {
-  archivioDatiMobili,
   archivioLontano,
   archivioSpecchio,
   chiediLaFotografiaDelloSpecchio,
-  chiedeIDatiMobili,
-  conIlSiDeiDatiMobili,
   eventoDelloSpecchio,
-  gestoLontano,
   annullatoDaQui,
   annunciDelloSpecchio,
   causeDiRilettura,
-  chiaveDelTestoErrore,
   frasiDelDimentica,
   inErrore,
   linkDa,
@@ -70,7 +65,7 @@ function stato(campi: Partial<StatoLontano> = {}): StatoLontano {
     chiave: null,
     impronta: null,
     relay: null,
-    datiMobili: "chiedi",
+    datiMobili: "no",
     errore: null,
     dispositivi: [],
     invito: null,
@@ -121,39 +116,6 @@ test("i dispositivi: online prima, poi per nome, i revocati in fondo", () => {
     ordinati.map((d) => d.nome),
     ["Gamma", "Alfa", "Beta", "Zeta"],
   );
-});
-
-test("la rete a consumo chiede solo con «Chiedi»", () => {
-  const errore = { code: "lontano.reteAConsumo", serviceText: null };
-  assert.equal(chiedeIDatiMobili(errore, stato()), true);
-  assert.equal(chiedeIDatiMobili(errore, stato({ datiMobili: "no" })), false);
-  assert.equal(chiedeIDatiMobili({ code: "lontano.spento" }, stato()), false);
-  assert.equal(chiedeIDatiMobili("lontano.reteAConsumo", stato()), false);
-  assert.equal(chiedeIDatiMobili(errore, null), false);
-});
-
-test("un gesto sui dati mobili si mette da parte invece di fallire", async () => {
-  archivioLontano.scrivi(stato());
-  archivioDatiMobili.scrivi(null);
-  const errori: unknown[] = [];
-  let tentativi = 0;
-  const fai = () => {
-    tentativi += 1;
-    return Promise.reject({ code: "lontano.reteAConsumo", serviceText: null });
-  };
-  await gestoLontano(fai, (e) => errori.push(e));
-  assert.equal(errori.length, 0);
-  assert.equal(tentativi, 1);
-  const messo = archivioDatiMobili.leggi();
-  assert.ok(messo !== null, "il gesto aspetta la risposta");
-
-  // Con «No» l'errore passa, e dice perché.
-  archivioDatiMobili.scrivi(null);
-  archivioLontano.scrivi(stato({ datiMobili: "no" }));
-  await gestoLontano(fai, (e) => errori.push(e));
-  assert.equal(errori.length, 1);
-  assert.equal(archivioDatiMobili.leggi(), null);
-  archivioLontano.scrivi(null);
 });
 
 function scarico(campi: Partial<ScaricoLontano> = {}): ScaricoLontano {
@@ -327,46 +289,6 @@ test("un collegamento annullato da qui non è un errore da dire", () => {
   assert.equal(annullatoDaQui(null), false);
 });
 
-
-test("sui dati mobili con «Chiedi» il gesto aspetta il sì invece di fallire; gli altri errori salgono", async () => {
-  const prima = archivioLontano.leggi();
-  archivioLontano.scrivi(stato({ datiMobili: "chiedi" }));
-  try {
-    let chiamate = 0;
-    const gesto = async () => {
-      chiamate += 1;
-      if (chiamate === 1) throw { code: "lontano.reteAConsumo", params: {} };
-    };
-    await conIlSiDeiDatiMobili(gesto);
-    assert.equal(chiamate, 1);
-    const rifai = archivioDatiMobili.leggi();
-    assert.notEqual(rifai, null, "il gesto è in attesa del sì");
-    await rifai?.();
-    assert.equal(chiamate, 2, "dopo il sì si rifà lo stesso gesto");
-    archivioDatiMobili.scrivi(null);
-
-    // Un altro guasto non è una domanda: sale a chi ha chiamato.
-    await assert.rejects(
-      conIlSiDeiDatiMobili(async () => {
-        throw { code: "lontano.irraggiungibile", params: {} };
-      }),
-    );
-    assert.equal(archivioDatiMobili.leggi(), null);
-
-    // Con «No» l'errore dei dati mobili sale e dice perché.
-    archivioLontano.scrivi(stato({ datiMobili: "no" }));
-    await assert.rejects(
-      conIlSiDeiDatiMobili(async () => {
-        throw { code: "lontano.reteAConsumo", params: {} };
-      }),
-    );
-    assert.equal(archivioDatiMobili.leggi(), null);
-  } finally {
-    archivioLontano.scrivi(prima);
-    archivioDatiMobili.scrivi(null);
-  }
-});
-
 // ── S9-3: le cause di una raffica di riletture ─────────────────────────────
 
 test("S9-3: le riletture accorpate dicono se qualcuna riguarda il filtro", () => {
@@ -388,58 +310,22 @@ test("S9-3: le riletture accorpate dicono se qualcuna riguarda il filtro", () =>
   assert.equal(cause.preleva(), false);
 });
 
-// ── S11-4: «Chiedi» si chiede da ogni gesto, e l'errore non mente ───────────
+// ── La frase dei dati mobili ────────────────────────────────────────────────
 
-test("S11-4: dopo il sì si rifà quel che si dice, non per forza lo stesso gesto", async () => {
-  // «Avanti» ha già spostato la coda sul brano che non si apre: rifare «avanti»
-  // dopo il sì lo salterebbe. Chi chiama dice cosa rifare (`riprendi`).
-  const prima = archivioLontano.leggi();
-  archivioLontano.scrivi(stato({ datiMobili: "chiedi" }));
-  try {
-    const fatti: string[] = [];
-    await conIlSiDeiDatiMobili(
-      async () => {
-        fatti.push("avanti");
-        throw { code: "lontano.reteAConsumo", params: {} };
-      },
-      async () => {
-        fatti.push("riprendi");
-      },
-    );
-    assert.deepEqual(fatti, ["avanti"], "il gesto è in attesa del sì");
-    await archivioDatiMobili.leggi()?.();
-    assert.deepEqual(fatti, ["avanti", "riprendi"], "dopo il sì parte `riprendi`, non un secondo «avanti»");
-  } finally {
-    archivioLontano.scrivi(prima);
-    archivioDatiMobili.scrivi(null);
-  }
-});
-
-test("S11-4: con «Chiedi» la frase dell'errore non dice «Solo Wi-Fi è attivo»", () => {
+test("la frase dei dati mobili dice l'interruttore che lascia passare gli scaricamenti", () => {
   const chiave = "errors.lontano.reteAConsumo";
-  // «Chiedi»: la frase che dice che serve il sì e dove darlo.
-  assert.equal(chiaveDelTestoErrore(chiave, stato({ datiMobili: "chiedi" })), `${chiave}.chiedi`);
-  // «No» è la frase di sempre; senza lo stato non si indovina.
-  assert.equal(chiaveDelTestoErrore(chiave, stato({ datiMobili: "no" })), chiave);
-  assert.equal(chiaveDelTestoErrore(chiave, null), chiave);
-  // Gli altri errori restano com'erano.
-  assert.equal(
-    chiaveDelTestoErrore("errors.lontano.spento", stato({ datiMobili: "chiedi" })),
-    "errors.lontano.spento",
-  );
   for (const lingua of ["it", "en"]) {
     const testi = JSON.parse(
       readFileSync(new URL(`../src/lingue/${lingua}.json`, import.meta.url), "utf8"),
     ) as Record<string, string>;
-    const chiedi = testi[`${chiave}.chiedi`];
-    assert.ok(chiedi, `${lingua}: manca la frase per «Chiedi»`);
-    assert.doesNotMatch(chiedi, /Solo Wi-Fi|Wi-Fi only/, `${lingua}: dice un'impostazione che non è quella`);
-    assert.match(testi[chiave] ?? "", /Solo Wi-Fi|Wi-Fi only/, `${lingua}: «No» dice ancora il suo nome`);
-    // La frase si legge **dentro** Rymembra (fascia, avviso del brano saltato):
-    // l'azione che dice è quella di qui — premere play, che adesso chiede il sì —
-    // e non «apri Rymembra» o «da qui», che sono falsi dove si legge.
-    assert.doesNotMatch(chiedi, /apri Rymembra|open Rymembra|da qui|from here/i, `${lingua}: manda fuori dall'app`);
-    assert.match(chiedi, /play/i, `${lingua}: dice di premere play`);
+    // Dalla 3.3.1 ci arrivano solo gli scaricamenti: la frase dice l'interruttore
+    // che li lascia passare sui dati mobili, con il nome che ha nelle impostazioni.
+    const interruttore = testi["settings.devices.mobileData"] ?? "";
+    assert.ok(interruttore !== "", `${lingua}: l'interruttore ha un nome`);
+    assert.ok(
+      (testi[chiave] ?? "").includes(interruttore),
+      `${lingua}: «No» dice il nome dell'interruttore`,
+    );
   }
 });
 
@@ -584,14 +470,16 @@ test("S9-12: i dispositivi la cui lettura si è interrotta si riconoscono", () =
 test("S9-12: la striscia e il vuoto del filtro dicono che la lettura si è interrotta, con «Riprova adesso»", () => {
   const striscia = readFileSync(new URL("../src/parti/StrisciaSpecchio.tsx", import.meta.url), "utf8");
   assert.match(striscia, /inErrore\(avanzamenti\)/);
-  assert.match(striscia, /t\("devices\.mirror\.failed", \{ nome \}\)/);
+  assert.match(striscia, /t\("devices\.mirror\.failed", \{ nome: nomi\.get\(a\.dispositivo\) \?\? "" \}\)/);
   assert.match(striscia, /ipc\.lontanoSpecchioOra\(a\.dispositivo\)\.catch\(onErrore\)/);
   // Solo per un dispositivo acceso: se il PC si spegne a metà lettura la sua ultima
-  // fase resta `errore` finché non torna, e la scheda «riprovo fra poco» resterebbe
-  // nella pila per giorni. Le sue righe grigie dicono già che non risponde, come il
-  // vuoto del filtro (che ha il ramo `online`).
-  assert.match(striscia, /const inLinea = new Set\(/);
-  assert.match(striscia, /inErrore\(avanzamenti\)\.filter\(\(a\) => inLinea\.has\(a\.dispositivo\)\)/);
+  // fase resta `errore` finché non torna, e lo stato «riprovo fra poco» resterebbe
+  // nella riga degli avvisi per giorni. Le sue righe grigie dicono già che non
+  // risponde, come il vuoto del filtro (che ha il ramo `online`).
+  assert.match(striscia, /inLinea: new Set\(/);
+  assert.match(striscia, /inErrore\(avanzamenti\)\s*\.filter\(\(a\) => inLinea\.has\(a\.dispositivo\)\)/);
+  // Uno stato della riga, uno per dispositivo: scorso via resta in Attività.
+  assert.match(striscia, /chiave=\{`specchio:\$\{a\.dispositivo\}`\}/);
   assert.match(striscia, /<AnnuncioSpecchio avanzamenti=\{avanzamenti\} nomi=\{nomi\} inLinea=\{inLinea\} \/>/);
   const vuoto = readFileSync(new URL("../src/parti/VuotoDelFiltro.tsx", import.meta.url), "utf8");
   const ramo = vuoto.slice(vuoto.indexOf('avanzamento?.fase === "errore"'));

@@ -1,11 +1,15 @@
 /**
- * La pila delle notifiche, in basso a destra.
+ * La riga degli avvisi in basso, e la scheda della scansione.
  *
- * Una pila e non due riquadri fissi. Finché il toast era uno, «in basso a
- * destra» bastava a dire dove. Adesso sono due e possono stare in piedi
- * insieme — una scansione parte da sé quando la coda ha finito di scaricare —
- * e due elementi fissi allo stesso angolo si coprono a vicenda. La pila li
- * impila, e ognuno entra ed esce da sé: vedi `Presenza`.
+ * Era una pila: ogni avviso in piedi accanto agli altri, la scansione, i
+ * download, l'aggiornamento, gli errori. Sul telefono copriva mezzo elenco.
+ * Adesso dentro ci sono solo righe degli avvisi (`RigaAvviso`), e se ne vede
+ * una alla volta (`avvisi.ts`); i lavori lunghi — la scansione per prima —
+ * stanno in Attività (`Attivita.tsx`), con un anellino che dice che girano.
+ *
+ * Il contenitore resta `pila-toast toast-stack`: è la parte che le skin
+ * spostano e vestono, e lo Studio la disegna con una scheda della scansione
+ * finta dentro.
  */
 import type { ReactNode } from "react";
 
@@ -40,13 +44,23 @@ function cosaDice(scansione: Avanzamento): string {
   }
 }
 
-export function PilaToast({
+export function PilaToast({ children }: { children?: ReactNode }) {
+  return <div className="pila-toast toast-stack">{children}</div>;
+}
+
+/**
+ * La scansione in corso: in Attività, e nella pila finta dello Studio.
+ *
+ * Senza `role="status"`: il conteggio qui dentro cambia quattro volte al
+ * secondo, e una regione viva lo rileggeva tutto a chi ascolta lo schermo.
+ * L'inizio e la fine li dice `AnnuncioScansione`; il punto a cui si è arrivati
+ * lo dice la barra, a chi la interroga.
+ */
+export function SchedaScansione({
   scansione,
   onApriScansione,
   onAnnullaScansione,
-  children,
 }: {
-  /** La scansione in corso, o `null` quando non c'è o non va mostrata qui. */
   scansione: Avanzamento | null;
   onApriScansione: () => void;
   /**
@@ -54,21 +68,9 @@ export function PilaToast({
    * in Impostazioni › Cartelle e scansione, l'unico posto col suo «Annulla».
    */
   onAnnullaScansione: () => void;
-  /** Gli altri toast, che sanno da sé quando disegnarsi. */
-  children?: ReactNode;
 }) {
   return (
-    <div className="pila-toast toast-stack">
-      {/* La scansione segue chi se ne va.
-          Dura venti secondi la prima volta, e nessuno resta a guardare una
-          barra per venti secondi: si torna alla libreria, e l'avanzamento va
-          in basso a destra invece di sparire. Sparire farebbe credere che sia
-          finita — o peggio, che sia stata annullata dal cambio di schermata.
-
-          Senza `role="status"`: il conteggio qui dentro cambia quattro volte al
-          secondo, e una regione viva lo rileggeva tutto a chi ascolta lo
-          schermo. L'inizio e la fine li dice `AnnuncioScansione`; il punto a cui
-          si è arrivati lo dice la barra, a chi la interroga. */}
+    <>
       {scansione !== null && (
         <Presenza parte="toast-card">
           <div className="toast toast-card">
@@ -122,8 +124,6 @@ export function PilaToast({
           </div>
         </Presenza>
       )}
-
-      {children}
-    </div>
+    </>
   );
 }

@@ -22,11 +22,13 @@
  * che salta in un angolo dello schermo è sfarfallio. Non dice **quanto manca in
  * minuti**: su tre fili e una rete che non conosciamo sarebbe una promessa.
  */
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { StatoScarico } from "../ipc";
 import { Annuncio } from "./Annuncio";
+import { durataDi } from "../avvisi";
 import { Icona } from "./Icone";
+import { RigaAvviso } from "./RigaAvviso";
 import type { Rientro } from "./Importazioni";
 import { numero } from "../formato";
 import { t } from "../lingue";
@@ -37,6 +39,7 @@ export function ToastImportazioni({
   giaLì,
   onApri,
   onChiudiRientro,
+  dove = "riga",
 }: {
   stato: StatoScarico | null;
   rientro: Rientro | null;
@@ -44,6 +47,11 @@ export function ToastImportazioni({
   giaLì: boolean;
   onApri: () => void;
   onChiudiRientro: () => void;
+  /**
+   * Nella riga in basso: chi ascolta lo schermo, il rientro e la fine della
+   * coda. In Attività: l'avanzamento, che è un lavoro lungo e non un avviso.
+   */
+  dove?: "riga" | "attivita";
 }) {
   const inAttesa = stato?.conteggi.attesa ?? 0;
   const fatti = stato?.fatti ?? 0;
@@ -88,43 +96,78 @@ export function ToastImportazioni({
               : t("toast.imports.paused", { n: inAttesa }),
     };
   }
+  /*
+   * La fine della coda, con una riga breve: l'avanzamento sta in Attività, e
+   * chi se n'è andato a far altro deve sapere che è finita. Non col rientro,
+   * che è già lui la notizia, e non sulla pagina delle importazioni, che la
+   * fine la scrive da sé. E solo se l'ultimo passo ha fatto scendere qualcosa:
+   * una coda svuotata a mano va a zero senza che niente sia finito.
+   */
+  const [finite, setFinite] = useState<number | null>(null);
+  const prima = useRef({ inAttesa, fatti });
+  useEffect(() => {
+    const era = prima.current;
+    if (
+      dove === "riga" &&
+      era.inAttesa > 0 &&
+      inAttesa === 0 &&
+      fatti > era.fatti &&
+      rientrate === 0 &&
+      !giaLì
+    ) {
+      setFinite((n) => (n ?? 0) + 1);
+    }
+    prima.current = { inAttesa, fatti };
+  }, [dove, inAttesa, fatti, rientrate, giaLì]);
+
   /** Il riquadro che si vede, o niente. */
   const riquadro = () => {
     // Sulla pagina stessa il toast è di troppo: ripeterebbe il riquadro di
     // testa a quattro centimetri di distanza.
     if (giaLì) return null;
 
-    // Il rientro vince sulla barra: arriva quando la coda è già a zero, ed è la
-    // notizia — non un avanzamento.
-    if (rientrate > 0) {
+    if (dove === "riga") {
+      // Il rientro vince sulla fine: arriva quando la coda è già a zero, ed è
+      // la notizia — non un avanzamento.
+      if (rientrate > 0) {
+        return (
+          <RigaAvviso
+            chiave="importazioni-rientro"
+            identita={rientrate}
+            tono="fatto"
+            icona="i-repeat"
+            testo={t("toast.back", { n: rientrate })}
+            durata={durataDi({ tono: "fatto", conGesto: true })}
+            onVia={onChiudiRientro}
+            dati={{ "data-livello": "esito" }}
+            azioni={
+              <button type="button" className="bottone minuto btn-ghost" onClick={onApri}>
+                {t("toast.open")}
+              </button>
+            }
+          />
+        );
+      }
+      if (finite === null) return null;
       return (
-        <div className="toast toast-card" data-livello="esito">
-          <Icona nome="i-repeat" dim={16} />
-          <div className="dentro">
-            <div className="cosa">{t("toast.back", { n: rientrate })}</div>
-          </div>
-          <button
-            type="button"
-            className="bottone minuto btn-ghost"
-            onClick={onApri}
-          >
-            {t("toast.open")}
-          </button>
-          <button
-            type="button"
-            className="tasto icon-btn"
-            aria-label={t("common.close")}
-            onClick={onChiudiRientro}
-          >
-            <Icona nome="i-x" dim={12} />
-          </button>
-        </div>
+        <RigaAvviso
+          chiave="importazioni-finite"
+          identita={finite}
+          tono="fatto"
+          icona="i-check"
+          testo={t("toast.imports.done")}
+          durata={durataDi({ tono: "fatto", conGesto: true })}
+          onVia={() => setFinite(null)}
+          azioni={
+            <button type="button" className="bottone minuto btn-ghost" onClick={onApri}>
+              {t("toast.open")}
+            </button>
+          }
+        />
       );
     }
 
-    // Niente coda, niente toast. Non si mostra «concluse»: la fine di una coda
-    // non è una notizia da inseguire chi se n'è andato — il rientro sì, ed è
-    // quello di sopra.
+    // In Attività: niente coda, niente scheda.
     if (inAttesa === 0) return null;
 
     return (
@@ -164,10 +207,11 @@ export function ToastImportazioni({
 
   // Un frammento solo, con la regione sempre al primo posto: cambiare forma
   // fra un ramo e l'altro la smonterebbe e la rimonterebbe, che è proprio il
-  // «nasce già piena» che la regione esiste per evitare.
+  // «nasce già piena» che la regione esiste per evitare. Solo nella riga, che
+  // è montata sempre: Attività si apre e si chiude.
   return (
     <>
-      <Annuncio testo={passaggio.current.frase} />
+      {dove === "riga" && <Annuncio testo={passaggio.current.frase} />}
       {riquadro()}
     </>
   );

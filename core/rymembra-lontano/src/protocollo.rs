@@ -223,6 +223,25 @@ pub enum Domanda {
         da: u64,
         /// Quanti byte, al più [`MASSIMO_PEZZO`].
         quanti: u64,
+        /// Si vorrebbe la versione leggera del brano: vedi
+        /// [`Risposta::Byte::leggera`].
+        ///
+        /// Assente quando è falso, così una lettura dell'originale resta al
+        /// byte quella di prima. Un dispositivo che non conosce il campo lo
+        /// ignora e manda l'originale, che la sua testa dichiara tale: chi
+        /// chiede guarda la testa, non la domanda.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leggera: bool,
+        /// A quanti kbit/s si vorrebbe la versione leggera: i livelli di
+        /// qualità di chi ascolta (dalla 3.3.1). Ha senso solo con `leggera`.
+        ///
+        /// Assente, 160: quella di prima. Un dispositivo che non conosce il
+        /// campo lo ignora e fa la copia a 160; chi la fa al bitrate chiesto lo
+        /// scrive nella `versione` della risposta, e chi chiede fissa quella
+        /// (vedi `sfoglia::Fissata`): una copia a un altro bitrate è un altro
+        /// file, e non si cuce con questa.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kbps: Option<u32>,
     },
     /// Un ascolto fatto qui di un brano dell'altro: lo conta lui.
     Ascoltato {
@@ -309,6 +328,39 @@ pub enum Domanda {
         #[serde(default)]
         quando_ms: i64,
     },
+    /// Connect: cosa suona l'altro, a che punto, e la sua coda da lì in avanti.
+    /// Risponde [`Risposta::Dati`], nella forma che l'app sceglie. Dietro
+    /// [`CAPACITA_CONNECT`].
+    ConnectStato,
+    /// Connect: un tasto del lettore dell'altro. Risponde [`Risposta::Fatto`].
+    /// Dietro [`CAPACITA_CONNECT`], con il suo tetto al minuto
+    /// ([`Domanda::e_un_comando_connect`]).
+    ConnectComando {
+        /// Il tasto.
+        comando: ComandoConnect,
+        /// Il brano che suonava quando lo si è premuto, come lo vedeva chi
+        /// preme. «Avanti» e «Indietro» valgono solo se suona ancora quello:
+        /// un tasto rimandato dopo una risposta persa non salta un brano in
+        /// più. Gli altri tasti dicono come deve restare il lettore, e
+        /// ripeterli non cambia niente.
+        #[serde(default)]
+        visto: Option<BranoConnect>,
+    },
+    /// Connect, «Sposta qui la musica»: suona questi brani, dal primo, da
+    /// `ms` dentro il primo. Chi risponde li cerca nella sua libreria
+    /// ([`BranoConnect`]) e lascia quelli che non ha. Risponde
+    /// [`Risposta::Dati`] con quanti ne ha tenuti, appena la coda è sua: non
+    /// aspetta il motore audio. Dietro [`CAPACITA_CONNECT`], con il tetto dei
+    /// comandi.
+    ConnectSposta {
+        /// La coda da lì in avanti, nell'ordine in cui suona: al più
+        /// [`MASSIMA_FINESTRA_CONNECT`].
+        brani: Vec<BranoConnect>,
+        /// Dove si era arrivati nel primo brano.
+        ms: u64,
+        /// Se deve suonare subito, o restare in pausa lì.
+        suona: bool,
+    },
     /// Dimentica questo dispositivo.
     Dimenticami,
     /// Una domanda di una versione più nuova.
@@ -379,6 +431,9 @@ impl Domanda {
                 Some(CAPACITA_CATALOGO)
             }
             Self::Testo { .. } | Self::TestoScrivi { .. } => Some(CAPACITA_TESTI),
+            Self::ConnectStato | Self::ConnectComando { .. } | Self::ConnectSposta { .. } => {
+                Some(CAPACITA_CONNECT)
+            }
             _ => None,
         }
     }
@@ -389,6 +444,17 @@ impl Domanda {
     #[must_use]
     pub const fn e_una_scrittura(&self) -> bool {
         matches!(self, Self::Valuta { .. } | Self::TestoScrivi { .. })
+    }
+
+    /// Comanda il lettore di chi risponde: chi risponde ne ammette al più
+    /// [`COMANDI_CONNECT_AL_MINUTO`] da ogni dispositivo. Lo stato no: è una
+    /// lettura, e chi ha il telecomando aperto lo chiede ogni pochi secondi.
+    #[must_use]
+    pub const fn e_un_comando_connect(&self) -> bool {
+        matches!(
+            self,
+            Self::ConnectComando { .. } | Self::ConnectSposta { .. }
+        )
     }
 
     /// Quanti byte, al più, può avere la risposta di byte a questa domanda: quelli
@@ -429,10 +495,20 @@ impl Domanda {
                 da,
                 quanti: pagina(quanti),
             },
-            Self::Leggi { brano, da, quanti } => Self::Leggi {
+            Self::Leggi {
+                brano,
+                da,
+                quanti,
+                leggera,
+                kbps,
+            } => Self::Leggi {
                 brano,
                 da,
                 quanti: quanti.min(MASSIMO_PEZZO),
+                leggera,
+                // Un numero e basta: chi risponde lo porta al livello più
+                // vicino che sa fare.
+                kbps: kbps.map(|kbps| kbps.clamp(KBPS_MINIMI, KBPS_MASSIMI)),
             },
             Self::Annuncio(presenza) => Self::Annuncio(presenza.nei_tetti()),
             Self::TestoScrivi {
@@ -445,6 +521,16 @@ impl Domanda {
                 // Un orologio negativo non è un istante: vale «senza orologio».
                 quando_ms: quando_ms.max(0),
             },
+            // Una coda più lunga si taglia in fondo: sono i brani che
+            // suonerebbero per ultimi, e il primo resta quello di prima.
+            Self::ConnectSposta {
+                mut brani,
+                ms,
+                suona,
+            } => {
+                brani.truncate(MASSIMA_FINESTRA_CONNECT);
+                Self::ConnectSposta { brani, ms, suona }
+            }
             altra => altra,
         }
     }
@@ -498,6 +584,36 @@ pub const CAPACITA_CATALOGO: &str = "catalogo";
 /// toccare le altre.
 pub const CAPACITA_TESTI: &str = "testi";
 
+/// La capacità di accogliere **più flussi** di «Ascolta insieme» sulla stessa
+/// connessione ([`ALPN_INSIEME`]), e di vedersene tagliare uno senza perdere
+/// gli altri.
+///
+/// Fino alla 3.3.0 ogni flusso aveva una connessione sua, e chi accoglie ne
+/// prendeva il primo bi-stream e basta: a un dispositivo di prima un secondo
+/// flusso sulla stessa connessione resterebbe ad aspettare qualcuno che non lo
+/// accetta. Per questo chi apre lo fa solo verso chi dichiara questa sigla, e
+/// verso gli altri resta alla connessione per flusso. Non è una domanda: è un
+/// modo di usare il trasporto, e per questo non sta in
+/// [`Domanda::capacita_richiesta`].
+pub const CAPACITA_INSIEME_FLUSSI: &str = "insieme-flussi";
+
+/// La capacità di rispondere, in una sessione di «Ascolta insieme» dove si
+/// segue, alla richiesta di chi ospita di offrire alcuni brani propri
+/// (`RichiestaBrani` del protocollo di `rymembra-insieme`).
+///
+/// La richiesta viaggia sulla sessione e non qui, ma è qui che chi ospita può
+/// sapere **prima** se l'altro la capisce: una versione di prima la riceve come
+/// un messaggio sconosciuto e tace, e chi ospita aspetterebbe per niente. Non
+/// è una domanda di questo protocollo, e per questo non sta in
+/// [`Domanda::capacita_richiesta`].
+pub const CAPACITA_INSIEME_OFFERTE: &str = "insieme-offerte";
+
+/// Il bitrate più basso che si può chiedere a una versione leggera, in kbit/s.
+pub const KBPS_MINIMI: u32 = 32;
+
+/// Il bitrate più alto che si può chiedere a una versione leggera, in kbit/s.
+pub const KBPS_MASSIMI: u32 = 512;
+
 /// Quante capacità, al più, si ricordano di un altro dispositivo.
 pub const MASSIME_CAPACITA: usize = 8;
 
@@ -509,6 +625,67 @@ pub const MASSIMA_CAPACITA: usize = 24;
 /// torna dopo ore senza rete se ne sente fermare le ultime e le rimanda al
 /// giro dopo.
 pub const SCRITTURE_AL_MINUTO: usize = 60;
+
+/// La capacità di Connect: vedere cosa suona su un altro dispositivo,
+/// comandarne il lettore e spostargli la musica. Le domande
+/// [`Domanda::ConnectStato`], [`Domanda::ConnectComando`] e
+/// [`Domanda::ConnectSposta`].
+///
+/// Una famiglia sua, come [`CAPACITA_TESTI`]: si spegne da sola, e una build
+/// che non la dichiara non vede le domande, che le arriverebbero come
+/// `Sconosciuta`.
+pub const CAPACITA_CONNECT: &str = "connect";
+
+/// Quanti brani, al più, porta [`Domanda::ConnectSposta`], e quanti ne dice lo
+/// stato di Connect: duecento descrittori stanno in una ventina di kilobyte,
+/// ben dentro [`MASSIMA_DOMANDA`].
+pub const MASSIMA_FINESTRA_CONNECT: usize = 200;
+
+/// Comandi di Connect ([`Domanda::e_un_comando_connect`]) serviti al minuto per
+/// ogni dispositivo: due al secondo, più di quanti ne prema una mano.
+pub const COMANDI_CONNECT_AL_MINUTO: usize = 120;
+
+/// Un brano per Connect: di quale dispositivo è, e il suo id nella libreria di
+/// quel dispositivo.
+///
+/// Chi lo manda lo scrive così per i brani suoi (la sua chiave, l'id di qui) e
+/// per quelli di un altro (la chiave di quello, l'id nella sua libreria): è la
+/// stessa coppia delle righe specchio. Chi lo riceve trova la riga sua, o la
+/// specchio, e lascia quel che non ha.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranoConnect {
+    /// La chiave del dispositivo che ha il file.
+    pub dispositivo: String,
+    /// L'id del brano nella sua libreria.
+    pub id: i64,
+}
+
+/// Un tasto del lettore, per [`Domanda::ConnectComando`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "tipo",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ComandoConnect {
+    /// Riprendi.
+    Riprendi,
+    /// Pausa.
+    Pausa,
+    /// Il brano dopo.
+    Prossimo,
+    /// Il brano prima, o da capo.
+    Precedente,
+    /// A questo millisecondo del brano.
+    VaiA {
+        /// Millisecondi.
+        ms: u64,
+    },
+    /// Un tasto di una versione più nuova: non si preme niente.
+    #[serde(other)]
+    Sconosciuto,
+}
 
 /// Quanti caratteri, al più, ha ogni testo di una [`Presenza`] che arriva da
 /// un altro dispositivo: quanti ne ha il nome che l'associazione scrive.
@@ -633,6 +810,11 @@ pub enum Risposta {
         /// Cambia se il file cambia (dimensione e data): chi legge un brano a
         /// pezzi se ne accorge fra un pezzo e l'altro.
         versione: String,
+        /// I byte sono della versione leggera del brano — un Ogg Opus fatto
+        /// da chi risponde per una linea lenta —, non del file. Ha la sua
+        /// `versione` e il suo `totale`: chi legge a pezzi la sceglie alla
+        /// prima risposta e la tiene fino in fondo.
+        leggera: bool,
     },
     /// Fatto, e non c'è altro da dire.
     Fatto,
@@ -660,6 +842,11 @@ pub(crate) enum Testa {
         lunghezza: u64,
         totale: u64,
         versione: String,
+        /// Assente quando è falso: la testa di un originale resta al byte
+        /// quella di prima, e un dispositivo che non conosce il campo lo
+        /// ignora.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leggera: bool,
     },
     Fatto,
     /// Un rifiuto: solo il codice (vedi `errori`).
@@ -845,6 +1032,8 @@ struct CampiByte {
     lunghezza: u64,
     totale: u64,
     versione: String,
+    #[serde(default)]
+    leggera: bool,
 }
 
 #[derive(Deserialize)]
@@ -946,10 +1135,12 @@ pub(crate) fn testa_entro(corpo: &[u8], compressa: bool, tetto: usize) -> Result
                      lunghezza,
                      totale,
                      versione,
+                     leggera,
                  }| Testa::Byte {
                     lunghezza,
                     totale,
                     versione,
+                    leggera,
                 },
             )
             .map_err(protocollo),
@@ -1001,6 +1192,8 @@ mod prove {
                 brano: 3,
                 da: 1 << 20,
                 quanti: 256 * 1024,
+                leggera: false,
+                kbps: None,
             },
             Domanda::Ascoltato {
                 brano: 3,
@@ -1186,6 +1379,26 @@ mod prove {
                 "{testo:?}"
             );
         }
+        // E Connect: una build che ha catalogo e testi ma non Connect non
+        // riceve né lo stato né i tasti.
+        for connect in [
+            Domanda::ConnectStato,
+            Domanda::ConnectComando {
+                comando: ComandoConnect::Pausa,
+                visto: None,
+            },
+            Domanda::ConnectSposta {
+                brani: Vec::new(),
+                ms: 0,
+                suona: true,
+            },
+        ] {
+            assert_eq!(
+                connect.capacita_richiesta(),
+                Some(CAPACITA_CONNECT),
+                "{connect:?}"
+            );
+        }
         for vecchia in [
             Domanda::Presenza,
             Domanda::Album { da: 0, quanti: 1 },
@@ -1201,6 +1414,8 @@ mod prove {
                 brano: 1,
                 da: 0,
                 quanti: 1,
+                leggera: false,
+                kbps: None,
             },
             Domanda::Ascoltato {
                 brano: 1,
@@ -1212,6 +1427,106 @@ mod prove {
             Domanda::Sconosciuta,
         ] {
             assert_eq!(vecchia.capacita_richiesta(), None, "{vecchia:?}");
+        }
+    }
+
+    #[test]
+    fn i_tasti_e_lo_spostamento_di_connect_hanno_un_tetto_e_lo_stato_no() {
+        let brano = BranoConnect {
+            dispositivo: "pc".to_owned(),
+            id: 7,
+        };
+        for comando in [
+            Domanda::ConnectComando {
+                comando: ComandoConnect::Prossimo,
+                visto: Some(brano.clone()),
+            },
+            Domanda::ConnectSposta {
+                brani: vec![brano.clone()],
+                ms: 1_000,
+                suona: true,
+            },
+        ] {
+            assert!(comando.e_un_comando_connect(), "{comando:?}");
+            assert!(!comando.e_una_scrittura(), "{comando:?}");
+        }
+        assert!(!Domanda::ConnectStato.e_un_comando_connect());
+        assert!(!Domanda::Presenza.e_un_comando_connect());
+    }
+
+    #[test]
+    fn le_domande_di_connect_viaggiano_e_un_tasto_nuovo_non_preme_niente() {
+        let tasto = Domanda::ConnectComando {
+            comando: ComandoConnect::VaiA { ms: 61_000 },
+            visto: Some(BranoConnect {
+                dispositivo: "telefono".to_owned(),
+                id: 3,
+            }),
+        };
+        let json = serde_json::to_string(&tasto).unwrap();
+        assert_eq!(
+            json,
+            r#"{"tipo":"connectComando","comando":{"tipo":"vaiA","ms":61000},"visto":{"dispositivo":"telefono","id":3}}"#
+        );
+        assert_eq!(serde_json::from_str::<Domanda>(&json).unwrap(), tasto);
+        // Senza il brano visto, vale lo stesso: il campo è facoltativo.
+        let senza: Domanda =
+            serde_json::from_str(r#"{"tipo":"connectComando","comando":{"tipo":"pausa"}}"#)
+                .unwrap();
+        assert_eq!(
+            senza,
+            Domanda::ConnectComando {
+                comando: ComandoConnect::Pausa,
+                visto: None
+            }
+        );
+        // Un tasto di una versione più nuova si legge, e non è nessuno di questi.
+        let nuovo: Domanda = serde_json::from_str(
+            r#"{"tipo":"connectComando","comando":{"tipo":"volume","livello":3}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            nuovo,
+            Domanda::ConnectComando {
+                comando: ComandoConnect::Sconosciuto,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn lo_spostamento_di_connect_porta_al_piu_la_sua_finestra() {
+        let brani: Vec<BranoConnect> = (0..1_000)
+            .map(|id| BranoConnect {
+                dispositivo: "pc".to_owned(),
+                id,
+            })
+            .collect();
+        let lunga = Domanda::ConnectSposta {
+            brani,
+            ms: 5,
+            suona: false,
+        };
+        // La finestra intera sta nel tetto di una domanda, anche aperta.
+        let finestra = Domanda::ConnectSposta {
+            brani: (0..MASSIMA_FINESTRA_CONNECT)
+                .map(|n| BranoConnect {
+                    dispositivo: "x".repeat(64),
+                    id: i64::MAX - i64::try_from(n).unwrap(),
+                })
+                .collect(),
+            ms: u64::MAX,
+            suona: true,
+        };
+        assert!(serde_json::to_vec(&finestra).unwrap().len() < MASSIMA_DOMANDA);
+        match lunga.nei_tetti() {
+            Domanda::ConnectSposta { brani, ms, suona } => {
+                assert_eq!(brani.len(), MASSIMA_FINESTRA_CONNECT);
+                // Si taglia in fondo: il primo resta quello che suonava.
+                assert_eq!(brani[0].id, 0);
+                assert_eq!((ms, suona), (5, false));
+            }
+            altra => panic!("{altra:?}"),
         }
     }
 
@@ -1793,8 +2108,18 @@ mod prove {
                     lunghezza: 10,
                     totale: 1000,
                     versione: "v1".to_owned(),
+                    leggera: false,
                 },
                 r#"{"tipo":"byte","lunghezza":10,"totale":1000,"versione":"v1"}"#,
+            ),
+            (
+                Testa::Byte {
+                    lunghezza: 10,
+                    totale: 400,
+                    versione: "leggera-v1".to_owned(),
+                    leggera: true,
+                },
+                r#"{"tipo":"byte","lunghezza":10,"totale":400,"versione":"leggera-v1","leggera":true}"#,
             ),
             (Testa::Fatto, r#"{"tipo":"fatto"}"#),
             (
@@ -1990,14 +2315,88 @@ mod prove {
             Domanda::Leggi {
                 brano: 1,
                 da: 0,
-                quanti: u64::MAX
+                quanti: u64::MAX,
+                leggera: false,
+                kbps: None,
             }
             .nei_tetti(),
             Domanda::Leggi {
                 brano: 1,
                 da: 0,
-                quanti: MASSIMO_PEZZO
+                quanti: MASSIMO_PEZZO,
+                leggera: false,
+                kbps: None,
             }
         );
+    }
+    /// La versione leggera fra versioni diverse: chi non la chiede scrive la
+    /// lettura di prima al byte, chi non la conosce la ignora, e chi la
+    /// riceve da un dispositivo di prima la legge come un originale.
+    #[test]
+    fn la_versione_leggera_passa_fra_versioni_diverse() {
+        let originale = Domanda::Leggi {
+            brano: 3,
+            da: 0,
+            quanti: 1,
+            leggera: false,
+            kbps: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&originale).unwrap(),
+            r#"{"tipo":"leggi","brano":3,"da":0,"quanti":1}"#
+        );
+        let leggera: Domanda =
+            serde_json::from_str(r#"{"tipo":"leggi","brano":3,"da":0,"quanti":1,"leggera":true}"#)
+                .unwrap();
+        assert_eq!(
+            leggera,
+            Domanda::Leggi {
+                brano: 3,
+                da: 0,
+                quanti: 1,
+                leggera: true,
+                kbps: None,
+            }
+        );
+        let di_prima: Domanda =
+            serde_json::from_str(r#"{"tipo":"leggi","brano":3,"da":0,"quanti":1}"#).unwrap();
+        assert_eq!(di_prima, originale);
+        // I tetti non la perdono per strada.
+        assert_eq!(leggera.clone().nei_tetti(), leggera);
+    }
+
+    /// I livelli di qualità (3.3.1): `kbps` c'è solo quando lo si chiede, chi
+    /// non lo conosce lo ignora, e i tetti lo tengono in un intervallo sensato.
+    #[test]
+    fn il_bitrate_della_versione_leggera_passa_fra_versioni_diverse() {
+        let a_96 = Domanda::Leggi {
+            brano: 3,
+            da: 0,
+            quanti: 1,
+            leggera: true,
+            kbps: Some(96),
+        };
+        assert_eq!(
+            serde_json::to_string(&a_96).unwrap(),
+            r#"{"tipo":"leggi","brano":3,"da":0,"quanti":1,"leggera":true,"kbps":96}"#
+        );
+        let di_prima: Domanda =
+            serde_json::from_str(r#"{"tipo":"leggi","brano":3,"da":0,"quanti":1,"leggera":true}"#)
+                .unwrap();
+        assert!(matches!(di_prima, Domanda::Leggi { kbps: None, .. }));
+        for (chiesti, tenuti) in [(1, KBPS_MINIMI), (96, 96), (u32::MAX, KBPS_MASSIMI)] {
+            let domanda = Domanda::Leggi {
+                brano: 3,
+                da: 0,
+                quanti: 1,
+                leggera: true,
+                kbps: Some(chiesti),
+            }
+            .nei_tetti();
+            assert!(
+                matches!(domanda, Domanda::Leggi { kbps: Some(k), .. } if k == tenuti),
+                "{chiesti}"
+            );
+        }
     }
 }

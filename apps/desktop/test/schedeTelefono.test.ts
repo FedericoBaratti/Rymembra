@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import type { Album, Artista, Playlist } from "../src/ipc";
 import { paginaCorrente } from "../src/pagina";
 import {
-  PILLOLE_LIBRERIA,
+  VISTE_LIBRERIA,
   eDellaLibreria,
   passoIndietroTelefono,
   radiceDellaScheda,
@@ -25,6 +25,7 @@ test("un album resta nella scheda da cui lo si è aperto", () => {
   assert.equal(schedaDi({ tipo: "album", album }, "cerca"), "cerca");
   assert.equal(schedaDi({ tipo: "artista", artista }, "artisti"), "libreria");
   assert.equal(schedaDi({ tipo: "playlist", playlist }, "playlist"), "libreria");
+  assert.equal(schedaDi({ tipo: "playlist", playlist }, "raccolta"), "libreria");
 });
 
 test("ricerca, Esplora e il campo vuoto sono tutti di Cerca", () => {
@@ -33,15 +34,20 @@ test("ricerca, Esplora e il campo vuoto sono tutti di Cerca", () => {
   assert.equal(schedaDi({ tipo: "esplora" }, "esplora"), "cerca");
 });
 
-test("Impostazioni e Importazioni stanno sotto Altro", () => {
-  assert.equal(schedaDi({ tipo: "impostazioni" }, "impostazioni"), "altro");
-  assert.equal(schedaDi({ tipo: "importazioni" }, "importazioni"), "altro");
-  assert.equal(schedaDi({ tipo: "altro" }, "altro"), "altro");
+test("le pagine del pannello lasciano accesa la scheda da cui lo si è aperto", () => {
+  assert.equal(schedaDi({ tipo: "impostazioni" }, "impostazioni"), "home");
+  assert.equal(schedaDi({ tipo: "impostazioni" }, "impostazioni", "raccolta"), "libreria");
+  assert.equal(schedaDi({ tipo: "importazioni" }, "importazioni", "esplora"), "cerca");
+  assert.equal(schedaDi({ tipo: "cronologia" }, "cronologia", "home"), "home");
 });
 
 test("la pagina di una vista del telefono", () => {
   const base = { cercando: false, playlist: null, album: null, artista: null };
-  assert.deepEqual(paginaCorrente({ ...base, vista: "altro" }), { tipo: "altro" });
+  assert.deepEqual(paginaCorrente({ ...base, vista: "cronologia" }), { tipo: "cronologia" });
+  assert.deepEqual(paginaCorrente({ ...base, vista: "raccolta" }), {
+    tipo: "libreria",
+    vista: "raccolta",
+  });
   // Di servizio: la casella della libreria non la copre, e un album aperto
   // prima resta sotto.
   assert.deepEqual(paginaCorrente({ ...base, vista: "impostazioni", cercando: true }), {
@@ -59,33 +65,58 @@ test("la pagina di una vista del telefono", () => {
   assert.equal(paginaCorrente({ ...base, vista: "cerca", album }).tipo, "album");
 });
 
-test("una scheda riparte da dove la si era lasciata", () => {
-  assert.equal(radiceDellaScheda("libreria", "artisti", "cerca"), "artisti");
-  assert.equal(radiceDellaScheda("cerca", "album", "esplora"), "esplora");
-  assert.equal(radiceDellaScheda("home", "album", "cerca"), "home");
-  assert.equal(radiceDellaScheda("altro", "album", "cerca"), "altro");
+test("la Libreria riparte dalla lista unica, Cerca dall'ultimo segmento", () => {
+  assert.equal(radiceDellaScheda("libreria", "cerca"), "raccolta");
+  assert.equal(radiceDellaScheda("cerca", "esplora"), "esplora");
+  assert.equal(radiceDellaScheda("home", "cerca"), "home");
 });
 
-test("le pillole sono le viste della libreria, e solo loro", () => {
-  for (const p of PILLOLE_LIBRERIA) assert.ok(eDellaLibreria(p));
+test("le viste della Libreria sono sue, e solo loro", () => {
+  assert.equal(VISTE_LIBRERIA[0], "raccolta");
+  for (const v of VISTE_LIBRERIA) assert.ok(eDellaLibreria(v));
   assert.ok(!eDellaLibreria("home"));
   assert.ok(!eDellaLibreria("cerca"));
   assert.ok(!eDellaLibreria("impostazioni"));
+  assert.ok(!eDellaLibreria("cronologia"));
 });
 
 test("Indietro risale nella scheda, poi alla Home, poi esce", () => {
   const passo = (vista: Parameters<typeof passoIndietroTelefono>[0]["vista"], extra = {}) =>
     passoIndietroTelefono({ vista, playlistAperta: false, dentroLaSezione: false, ...extra });
   assert.equal(passo("brani", { playlistAperta: true }), "playlist");
+  assert.equal(passo("raccolta", { cartellaAperta: true }), "cartella");
   assert.equal(passo("impostazioni", { dentroLaSezione: true }), "sezioni");
-  // Aperta da Altro, la sezione torna ad Altro, non all'elenco delle sezioni.
-  assert.deepEqual(passo("impostazioni", { dentroLaSezione: true, sezioneDaFuori: true }), {
-    vai: "altro",
-  });
-  assert.deepEqual(passo("impostazioni"), { vai: "altro" });
-  assert.deepEqual(passo("importazioni"), { vai: "altro" });
-  assert.deepEqual(passo("altro"), { vai: "home" });
-  assert.deepEqual(passo("artisti"), { vai: "home" });
+  // Aperta dal pannello, la sezione torna dove si era aperto il pannello, non
+  // all'elenco delle sezioni.
+  assert.deepEqual(
+    passo("impostazioni", { dentroLaSezione: true, sezioneDaFuori: true, rientro: "raccolta" }),
+    { vai: "raccolta" },
+  );
+  assert.deepEqual(passo("impostazioni"), { vai: "home" });
+  assert.deepEqual(passo("importazioni", { rientro: "esplora" }), { vai: "esplora" });
+  assert.deepEqual(passo("cronologia", { rientro: "cronologia" }), { vai: "home" });
+  // Dentro la Libreria si torna alla lista unica, poi alla Home.
+  assert.deepEqual(passo("artisti"), { vai: "raccolta" });
+  assert.deepEqual(passo("cartelle"), { vai: "raccolta" });
+  assert.deepEqual(passo("raccolta"), { vai: "home" });
   assert.deepEqual(passo("esplora"), { vai: "home" });
   assert.equal(passo("home"), null);
+});
+
+test("«Brani preferiti» e le cartelle aperti dalla Home restano nella Home", () => {
+  const preferiti = { tipo: "libreria", vista: "preferiti" } as const;
+  assert.equal(schedaDi(preferiti, "preferiti"), "libreria");
+  assert.equal(schedaDi(preferiti, "preferiti", "home", true), "home");
+  // Una playlist o il pannello aperti sopra lasciano accesa la Home.
+  assert.equal(schedaDi({ tipo: "playlist", playlist }, "preferiti", "home", true), "home");
+  assert.equal(schedaDi({ tipo: "impostazioni" }, "impostazioni", "cartelle", true), "home");
+  const passo = (daCasa: boolean) =>
+    passoIndietroTelefono({
+      vista: "cartelle",
+      playlistAperta: false,
+      dentroLaSezione: false,
+      daCasa,
+    });
+  assert.deepEqual(passo(true), { vai: "home" });
+  assert.deepEqual(passo(false), { vai: "raccolta" });
 });

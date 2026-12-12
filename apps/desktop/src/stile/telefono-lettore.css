@@ -125,6 +125,20 @@
   color: var(--color-text-3);
 }
 
+/* Il segno della sessione: il colore dell'accento, come il tasto acceso
+   della barra del computer. Più stretto degli altri due, che sono i gesti. */
+:root[data-forma="telefono"] .tasto-insieme-mini {
+  width: 36px;
+  color: var(--accent);
+}
+
+/* Con il segno i figli della griglia sono quattro, e la colonna in più va
+   detta: con tre colonne «Avanti» scendeva in una seconda riga, che l'altezza
+   fissa della scheda tagliava — e il titolo e «Pausa» sparivano con lei. */
+:root[data-forma="telefono"] .mini-lettore:has(> .tasto-insieme-mini) {
+  grid-template-columns: minmax(0, 1fr) 36px var(--dito) var(--dito);
+}
+
 /* L'avanzamento: un filo sul bordo di sotto, dentro gli angoli. */
 :root[data-forma="telefono"] .linea-mini {
   position: absolute;
@@ -448,6 +462,15 @@
   -webkit-line-clamp: 2;
 }
 
+/* La riga dei dati tecnici («FLAC · 44,1 kHz · …»). La regola di base
+   (`.formato`, in `ascolto.css`) la vuole larga quanto una riga di flex; qui il
+   genitore è una colonna, dove `flex-basis: 100%` vorrebbe dire alta quanto
+   tutto il blocco. */
+:root[data-forma="telefono"] .formato-np {
+  flex: none;
+  margin-top: 2px;
+}
+
 :root[data-forma="telefono"] .artista-np {
   margin: 0;
   overflow: hidden;
@@ -566,13 +589,19 @@
   font-size: 10px;
 }
 
-/* In fondo: la coda, le stelle, il testo. */
+/* In fondo: i dispositivi e la coda, le stelle, il testo. */
 :root[data-forma="telefono"] .piede-np {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   margin: var(--spazio-2) -12px 0;
+}
+
+/* I dispositivi e la coda, insieme a sinistra. */
+:root[data-forma="telefono"] .piede-np-sinistra {
+  display: flex;
+  align-items: center;
 }
 
 /* Le stelle, a misura di dito e di occhio. Nelle righe del computer le cinque

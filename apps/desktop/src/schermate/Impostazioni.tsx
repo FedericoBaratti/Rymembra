@@ -50,6 +50,7 @@ import type {
   StatoNuvola,
   StatoSincronia,
   StatoTesti,
+  TamponeRete,
   VoceSkin,
 } from "../ipc";
 import {
@@ -356,6 +357,7 @@ function voci(): readonly {
     v("riproduzione", "replaygain", "settings.playback.title"),
     v("riproduzione", "sleep", "settings.sleep.title"),
     v("riproduzione", "autoplay", "settings.playback.title"),
+    v("riproduzione", "mono", "settings.playback.title"),
     v("riproduzione", "crossfade", "settings.crossfade.title"),
     // Lo spettro sul telefono non c'è: vedi `CON_SPETTRO` in `InRiproduzione`.
     ...(MOBILE ? [] : [v("riproduzione", "spectrum", "settings.spectrum.title")]),
@@ -363,6 +365,9 @@ function voci(): readonly {
     // — cioè quel che c'è scritto nella riga, non come l'abbiamo intitolata.
     // I sinonimi qui sono la voce più del titolo.
     v("riproduzione", "fileFormat", "settings.playback.title"),
+    // Si cerca come «buffer», «scatti», «streaming», «dati mobili»: il nome
+    // della scheda lo conosce solo chi l'ha già trovata.
+    v("riproduzione", "netBuffer", "settings.netBuffer.title"),
     v("riproduzione", "accent", "settings.playback.title"),
     v("movimento", "motion", "settings.motion.title"),
     // Le scorciatoie e lo zoom sono della tastiera e della finestra: sul
@@ -486,6 +491,7 @@ function riassunto(r: Resoconto): string {
   // `ipc/servizi.ts`. Prima di questa release qui arrivava sempre `undefined`.
   conta(r.cambiamenti.playlist_tolte, "playlistsGone");
   conta(r.cambiamenti.cartelle, "folders");
+  conta(r.cambiamenti.raccolta ?? 0, "library");
   if (pezzi.length === 0) {
     // Una passata a vuoto va detta, e va detta come una cosa normale: è la
     // condizione in cui la sincronia passa la maggior parte del suo tempo.
@@ -1167,6 +1173,75 @@ function VolumeUniforme({
  * Quindi il valore trascinato sta qui e si manda **al rilascio**: puntatore,
  * tastiera, o fuoco perso, che sono i tre modi in cui un cursore si lascia.
  */
+/**
+ * Quanta musica tenere in memoria davanti al cursore per i brani in rete.
+ *
+ * In «Riproduzione» e non in «Dispositivi»: vale anche per le cartelle cloud,
+ * e chi ha solo quelle la scheda dei dispositivi non la apre mai. E qui il
+ * dominio della chiave è `player.*`, come ogni altro residente della sezione.
+ *
+ * Due comandi e non un cursore: «automatico» è la risposta giusta per quasi
+ * tutti, e il massimo è una scelta fra pochi valori che dicono qualcosa —
+ * mezzo minuto, uno, due, cinque — non un numero da centrare al secondo.
+ *
+ * Lo stato arriva dal **ritorno** del comando, come per gli altri
+ * interruttori della sezione: il nucleo scrive, rilegge e risponde con quel
+ * che c'è nel database.
+ */
+function SchedaTampone({ onErrore }: { onErrore: (e: unknown) => void }) {
+  const [tampone, setTampone] = useState<TamponeRete>({
+    automatico: true,
+    massimoS: 60,
+  });
+
+  useEffect(() => {
+    let annullato = false;
+    ipc
+      .tamponeRete()
+      .then((letto) => {
+        if (!annullato) setTampone(letto);
+      })
+      .catch(() => {
+        /* Resta quella di serie: una preferenza che non si legge non deve
+           mostrare un buffer spento che spento non è. */
+      });
+    return () => {
+      annullato = true;
+    };
+  }, []);
+
+  const scegli = (nuovo: TamponeRete) => {
+    ipc.tamponeReteScegli(nuovo).then(setTampone).catch(onErrore);
+  };
+
+  return (
+    <Scheda
+      icona="i-cloud"
+      titolo={t("settings.netBuffer.title")}
+      guida="streaming"
+    >
+      <Interruttore
+        etichetta={t("settings.netBuffer.auto")}
+        spiegazione={t("settings.netBuffer.auto.hint")}
+        acceso={tampone.automatico}
+        onCambia={(automatico) => scegli({ ...tampone, automatico })}
+      />
+      <Segmentato
+        etichetta={t("settings.netBuffer.max")}
+        etichettaVisibile
+        scelta={String(tampone.massimoS)}
+        onScegli={(scelta) => scegli({ ...tampone, massimoS: Number(scelta) })}
+        voci={[
+          { chiave: "30", etichetta: t("settings.netBuffer.s30") },
+          { chiave: "60", etichetta: t("settings.netBuffer.s60") },
+          { chiave: "120", etichetta: t("settings.netBuffer.s120") },
+          { chiave: "300", etichetta: t("settings.netBuffer.s300") },
+        ]}
+      />
+    </Scheda>
+  );
+}
+
 function SchedaDissolvenza({
   dissolvenzaS,
   onDissolvenza,
@@ -1338,6 +1413,24 @@ function InterruttoreAutoplay({
       acceso={acceso}
       onCambia={onCambia}
       impedito={spento ? t("together.autoplay.off") : undefined}
+    />
+  );
+}
+
+/**
+ * Il mono, come su Spotify: tutti i canali uguali, per chi ascolta con un
+ * auricolare solo o sente da un orecchio. Si gestisce da sé, come il formato:
+ * il valore arriva con lo stato del lettore, che il comando rimanda.
+ */
+function InterruttoreMono({ onErrore }: { onErrore: (e: unknown) => void }) {
+  const mono = useLettore((s) => s.mono);
+  return (
+    <Interruttore
+      etichetta={t("settings.mono.toggle")}
+      acceso={mono}
+      onCambia={(acceso) => {
+        ipc.mono(acceso).catch(onErrore);
+      }}
     />
   );
 }
@@ -3255,6 +3348,7 @@ export function Impostazioni({
                 />
                 <VolumeUniforme onErrore={onErrore} />
                 <InterruttoreAutoplay acceso={autoplay} onCambia={onAutoplay} />
+                <InterruttoreMono onErrore={onErrore} />
                 {/* Qui e non in «Aspetto», per la regola di questa sezione: il
                     dominio della chiave è `player.*`. E dentro questa scheda e
                     non in una sua, perché una scheda intera per un interruttore
@@ -3273,6 +3367,10 @@ export function Impostazioni({
                 dissolvenzaS={dissolvenzaS}
                 onDissolvenza={onDissolvenza}
               />
+              {/* Dopo la dissolvenza: sono le due schede che dicono come un
+                  brano arriva alle casse, e questa serve solo a chi ascolta
+                  qualcosa che non sta sul disco. */}
+              <SchedaTampone onErrore={onErrore} />
               <SchedaSpegnimento
                 spegnimentoMs={spegnimentoMs}
                 onSpegnimento={onSpegnimento}

@@ -118,12 +118,13 @@ test("il cablaggio: i due riquadri, Ctrl+Z e la conferma prima di eliminare una 
   // La coda: lo stato è uno per le due copie, e il riquadro ha la presa.
   const coda = sorgente("parti/AvvisoCoda.tsx");
   assert.match(coda, /const ANNULLO = annullaATempo<CodaSostituita>\(/);
-  assert.match(coda, /<div className="notizia toast-card" \{\.\.\.ANNULLO\.presa\}>/);
+  // Una riga degli avvisi, col conto di chi annulla (e `Ctrl+Z`): la presa.
+  assert.match(coda, /<RigaAvviso\s+chiave="coda"[\s\S]*?presa=\{ANNULLO\.presa\}/);
   assert.doesNotMatch(coda, /setTimeout/);
   // La playlist: lo stesso in `App`, e una domanda prima.
   const app = sorgente("App.tsx");
   assert.match(app, /useState\(\(\) =>\s+annullaATempo<PlaylistCancellata>\(/);
-  assert.match(app, /<div className="notizia toast-card" \{\.\.\.annulloPlaylist\.presa\}>/);
+  assert.match(app, /<RigaAvviso\s+chiave="playlist-cancellata"[\s\S]*?presa=\{annulloPlaylist\.presa\}/);
   assert.match(app, /cancella: \(\) => setDaCancellare\(\{ playlist: p, risposta: unaVolta\(\) \}\)/);
   const conferma = app.slice(app.indexOf("{daCancellare && ("));
   assert.match(conferma.slice(0, conferma.indexOf("\n        )}")), /<ConfermaGesto/);

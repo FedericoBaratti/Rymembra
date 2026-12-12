@@ -729,7 +729,7 @@ fn passata_vera(app: &AppHandle) -> Result<Resoconto, AppError> {
         ))
     })?;
 
-    let (mio, fidati, allineato) = con_libreria(&stato, |libreria| {
+    let (mut mio, fidati, allineato, negozio) = con_libreria(&stato, |libreria| {
         let allineato = sincronia::allinea(&mut libreria.connection, &io, adesso)?;
         let skin = pacchetti::elenca_skin(&libreria.data_dir);
         let bozze = pacchetti::elenca_bozze(&libreria.data_dir);
@@ -742,8 +742,13 @@ fn passata_vera(app: &AppHandle) -> Result<Resoconto, AppError> {
             sincronia::contenuto(&libreria.connection, &io, skin, bozze)?,
             fidati,
             allineato,
+            libreria.covers.clone(),
         ))
     })?;
+    // Le copertine scelte per le playlist viaggiano nel documento, ridotte:
+    // fuori dal lucchetto, perché la prima volta la media si fa decodificando
+    // la copertina piena.
+    sincronia::aggiungi_le_copertine(&mut mio, |impronta| negozio.media(impronta).ok().flatten());
 
     // ── senza nessun lucchetto: da qui in poi si legge il deposito. ─────────
     let deposito = magazzino(app, &stato, &dove, cartella.as_deref())?;
@@ -797,11 +802,20 @@ fn passata_vera(app: &AppHandle) -> Result<Resoconto, AppError> {
     }
     let esito = esito?;
 
+    // Le copertine delle playlist arrivate da fuori, sul disco prima di
+    // applicare e fuori dal lucchetto: decodificarle costa.
+    let copertine = salva_le_copertine_arrivate(&negozio, &esito.fuso);
+
     // ── finestra 3: applicare quel che è stato deciso. ──────────────────────
     // Solo se playlist e cartelle sono ancora quelle di `mio`: vedi
     // `applica_se_ferma`. Un brano aggiunto a una playlist mentre la passata era
     // in rete spariva, riscritto dalla sequenza fusa che non lo conosceva.
     let applicato = con_libreria(&stato, |libreria| {
+        // Registrate prima: una playlist prende la sua copertina solo se la
+        // copertina è già nel database.
+        for copertina in &copertine {
+            rymembra_app::playlists::registra_la_copertina(&libreria.connection, copertina)?;
+        }
         let cambiamenti =
             sincronia::applica_se_ferma(&mut libreria.connection, &mio, &esito.fuso, adesso)?;
         // I dispositivi visti e non ancora accettati si registrano lo stesso,
@@ -845,6 +859,51 @@ fn passata_vera(app: &AppHandle) -> Result<Resoconto, AppError> {
         guasti: esito.passata.guasti.len(),
         cambiamenti,
     })
+}
+
+/// Mette sul disco le copertine delle playlist fuse che sono arrivate nel
+/// documento, e le restituisce da registrare.
+///
+/// Una copertina che qui c'è già non si decodifica né si tocca:
+/// `salva_estranea` la riconosce dall'impronta e risponde con le sue misure,
+/// senza leggere i byte. Una che non si può tenere — lo spazio per le copertine
+/// degli altri dispositivi è finito, i byte non sono un'immagine — resta fuori,
+/// e la playlist tiene il mosaico: nel diario va solo quante.
+fn salva_le_copertine_arrivate(
+    negozio: &rymembra_app::covers::CoverStore,
+    fuso: &rymembra_sync::Fuso,
+) -> Vec<rymembra_app::covers::StoredCover> {
+    let impronte: std::collections::BTreeSet<&str> = fuso
+        .playlist
+        .values()
+        .filter_map(|playlist| playlist.copertina.as_deref())
+        .collect();
+    let mut salvate = Vec::new();
+    let mut scartate = 0_usize;
+    for impronta in impronte {
+        let Some(esadecimale) = fuso.copertine.get(impronta) else {
+            continue;
+        };
+        let esito = if negozio.path_for(impronta).exists() {
+            negozio.salva_estranea(impronta, &[])
+        } else {
+            match rymembra_sync::raccolta::da_esadecimale(esadecimale) {
+                Some(byte) => negozio.salva_estranea(impronta, &byte),
+                None => {
+                    scartate += 1;
+                    continue;
+                }
+            }
+        };
+        match esito {
+            Ok(copertina) => salvate.push(copertina),
+            Err(_) => scartate += 1,
+        }
+    }
+    if scartate > 0 {
+        nota!("[sincronia] copertine di playlist arrivate e non tenute: {scartate}");
+    }
+    salvate
 }
 
 /// Aggiunge al resoconto le playlist in cui l'`allinea` di apertura ha

@@ -49,7 +49,7 @@ function pc(online: boolean): StatoLontano {
     chiave: null,
     impronta: null,
     relay: null,
-    datiMobili: "chiedi",
+    datiMobili: "no",
     sottofondo: false,
     errore: null,
     dispositivi: [dispositivo],

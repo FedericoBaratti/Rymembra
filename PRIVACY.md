@@ -1,6 +1,6 @@
 # Privacy
 
-Last updated: 26 November 2026.
+Last updated: 7 December 2026.
 
 **Rymembra has no telemetry and no analytics, sends no crash reports of its
 own, and sends nothing to me.** There is no Rymembra server. There is no account to create. There is
@@ -70,7 +70,9 @@ Everything Rymembra knows about you:
   made-up address (`lontano://…`) instead of a path: title, artist, album,
   duration, year, track number, genre, play count, like and rating, when it was
   added and last played, codec, bitrate, sample rate, file size and date, a key
-  for the content and the MusicBrainz identifiers, but never a path (§
+  for the content and the MusicBrainz identifiers, and — since 3.3.1 — how loud
+  each track is when its owner knows (its ReplayGain tags, and the loudness and
+  peak the owner measured), but never a path (§
   4-quinquies) — the listens of their tracks made here, waiting to be
   delivered, the hearts, ratings and lyric corrections you gave their tracks,
   also waiting (an outbox that keeps each for 30 days at most), and the lyrics
@@ -136,7 +138,7 @@ with `/P` or `/S`, never show it and never delete data.
 | What | Without the box | With the box |
 |---|---|---|
 | The library, settings, covers, skins and drafts, the log, the copies of the database taken before a migration, a library set aside by “Go back to the copy from before the update” and the copy it used (`%APPDATA%\io.github.federicobaratti.rymembra`) | stay | removed |
-| The window’s own data, the cache of tracks played from cloud folders and, if a session was running when Rymembra closed, the covers of a «Listen together» session (`%LOCALAPPDATA%\io.github.federicobaratti.rymembra`) | stay | removed |
+| The window’s own data, the cache of tracks played from cloud folders, the light copies made for linked devices and, if a session was running when Rymembra closed, the covers of a «Listen together» session (`%LOCALAPPDATA%\io.github.federicobaratti.rymembra`) | stay | removed |
 | The installer's registry key (`HKCU\Software\Federico Baratti\Rymembra`) | stays | removed |
 | Start with Windows, if you turned it on: the value `Rymembra` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and the value `Rymembra` that Windows writes in `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` when you turn it off in Task Manager (an update leaves both — from the app, or with a newer installer run by hand over the installed copy) | removed | removed |
 | The `rymembra://` link handler (`HKCU\Software\Classes\rymembra`), registered by the installer (an update rewrites it, and never removes it): an uninstall removes it only if its command points at the folder being uninstalled | removed | removed |
@@ -183,7 +185,7 @@ What the app asks Android for, and why:
 | --- | --- |
 | Music and audio | Reading your tracks, and the covers inside their tags. Asked at first start, with Android’s dialog; if you put it off, the empty library and Settings › Folders and scanning offer it again. Rymembra does not ask for *Photos and videos*. |
 | All files access | Reading the covers, the lyrics (`.lrc`) and the `.cue` files next to your tracks, writing an `.lrc` beside a track if you switch that on (§ 8), and deleting a track when you ask. It is not used to write the tags of your files: Rymembra writes tags only into the files it downloaded itself (§ 8). Granted in Android's settings page; Rymembra works without it, with those things left out. |
-| Notifications | The notifications of a “Download here” in progress, of the wait for a service’s consent in the browser, and of “Stay active in the background”. Asked the first time one of those starts — the third one when you turn the setting on — not at first start, and once per launch at most; without it they still work, with no notification you can see. In the GitHub build, an “Update ready to install” notification (a low-importance one, shown only when an update was downloaded and verified while Rymembra is out of view, and gone when it is discarded) is **never asked for**: with notifications off it does not appear. The player’s notification does not need the permission: Android exempts the notifications of music sessions. |
+| Notifications | The notifications of a “Download here” in progress, of the wait for a service’s consent in the browser, of “Stay active in the background”, and “Resume on …” after headphones or a car disconnect (below). Asked the first time one of those starts — the third one when you turn the setting on, the fourth only once, the first time music plays through headphones or a car while Rymembra is on screen — not at first start, and once per launch at most; without it they still work, with no notification you can see, and “Resume on …” does not appear. In the GitHub build, an “Update ready to install” notification (a low-importance one, shown only when an update was downloaded and verified while Rymembra is out of view, and gone when it is discarded) is **never asked for**: with notifications off it does not appear. The player’s notification does not need the permission: Android exempts the notifications of music sessions. |
 | Foreground service (media playback) | Keeping the music playing with the screen off. Android allows it only together with the player's notification. |
 | Foreground service (data sync) | Finishing a «Download here» from another linked device with the screen off (§ 4-quinquies): only while tracks are downloading, with a notification that says which one, stopped at the end of the queue. Nothing is sent anywhere for it. |
 | Foreground service (connected device) | “Stay active in the background” (§ 4-quinquies, “The phone”): keeping Rymembra running, and the connection to your linked devices open, after you swipe it away from recent apps. Only while you have turned the setting on (off by default), with a minimal notification that is hidden on the lock screen and has a “Turn off” button. It is the same link as before, kept awake: nothing new is sent, and it does not turn on “Reachable from the internet”. |
@@ -212,6 +214,27 @@ cover of what is playing, **also on the lock screen**, where anyone holding
 the phone can see it — this is how Android shows every music player. The
 system decides that, not Rymembra: if you want it hidden, Android's
 lock-screen notification settings hide it.
+
+**The widget, the Quick Settings tile and the icon's shortcuts** show some of
+the same things in more places, only if you put them there. The widget, on
+the home screen, shows the title, the artist and the cover of what is
+playing; the tile, in quick settings, shows the title — **also on the lock
+screen**, if your phone lets quick settings open there. Long-pressing
+Rymembra's icon shows «Search» and the names of the last playlist and the
+last artist you played. Android draws them through the home-screen app (the
+launcher) and the system, which receive those names and that cover as they
+receive the notification's; nothing is sent anywhere. Removing the widget or
+the tile stops them. Their buttons resume the music only with “Stay active in
+the background” on, like a headset's play key.
+
+**“Resume on …”.** When the music pauses because headphones or a car
+disconnected, Rymembra watches the phone's audio outputs — not Bluetooth, and
+with no permission — until one comes back or the music plays again, and only
+while it is running; after an hour, an output that comes back only ends the
+wait. It keeps only the moment of the pause, in memory. The
+name of the output that came back — your headphones', your car's — is read
+from Android when it comes back, to be shown in the notification “Resume on
+<name>”, and is not saved or written to the diary.
 
 **Android Auto**, when the phone is connected to a car, browses Rymembra's
 library through Android's media session: the recent tracks, the playlists,
@@ -277,6 +300,16 @@ QR code is read by Rymembra’s own scanner, outside the page.
 confirmation: the Files app restores it for 30 days, then Android deletes it.
 Where Android has no trash — before Android 11, or a file its media index does
 not list — the deletion is permanent, and the confirmation says so first.
+
+**«Share»**, in the ⋮ menu of a track or an album, opens Android's share
+sheet, and only the app you pick there receives anything: either a line of
+text — «Title – Artist · Album» — or, for a track whose file is on this
+phone, a copy of the file. The copy is made in a `condivisi` folder of the
+app's cache, the only folder besides the diary and the updates that
+Rymembra's file provider shows to the app you pick, and the next share
+replaces it. What that
+app does with it is up to that app. The diary notes the size of the copy in
+bytes, nothing else.
 
 ---
 
@@ -725,10 +758,14 @@ Either way each device writes one file of its own,
 `rymembra-<device>.v1.json.gz`, and reads the others’. It carries, for each
 track, this device’s play count, the last play, the rating, the favorite
 and **the position where you stopped** a track left halfway; the playlists,
-with their names, descriptions, rules and tracks; the deletions; the watched
-folders, with their paths; and the skins and Studio drafts by id, with a
-fingerprint of each — not their contents. It does not carry the dated
-history of each listen, lyrics, accounts, secrets or the devices you linked.
+with their names, descriptions, rules and tracks, the folder each one is in
+and — since 3.3.1 — **the cover you chose for it**, as a reduced JPEG of at
+most 96 KiB; your playlist folders and the items you pinned to the top of the
+Library; the deletions; the watched folders, with their paths; and the skins
+and Studio drafts by id, with a fingerprint of each — not their contents. It
+does not carry the dated history of each listen, where you last played from
+(the recent tiles of the phone's Home), lyrics, accounts, secrets or the
+devices you linked.
 Rymembra looks for changes twenty seconds after it starts, then every five
 minutes, and thirty seconds after a burst of changes.
 
@@ -764,7 +801,7 @@ holds:
 | --- | --- |
 | `manifesto.json` | What the archive claims to be, and an explicit list of what it left out |
 | `preferenze.json` | Your settings — theme, skin, equalizer, shortcuts, watched folders |
-| `sincronia/rymembra-<device>.v1.json.gz` | Play counts, ratings, favorites, playlists |
+| `sincronia/rymembra-<device>.v1.json.gz` | Play counts, ratings, favorites, playlists with their folders and chosen covers, pinned items |
 | `biblioteca.v1.json` | Listening history, your metadata corrections, lyrics, the "to buy" list |
 | `copertine/…` | The cover art cache |
 | `skin/…` | Installed skins and Skin Studio drafts |
@@ -886,6 +923,7 @@ Only between PCs that are paired, and only inside the encrypted connection:
 | The session queue: title, artist, album, duration, track number, year, ReplayGain values | the host, to every member |
 | The cover of each track in that queue | its owner, to whoever displays it |
 | The **bytes of the file** of a track in that queue, when a member plays it | its owner, to that member |
+| Since 3.3.1, instead of the file, the bytes of its **light copy** (Ogg Opus, 160 kbit/s, made on the host) when the member follows the session over the internet | the host, to that member |
 | For a catalog track, only its reference: each PC fetches it from the catalog by itself, as in § 1 | the host, to every member |
 | Pause, seek, skip, and the timing that keeps everyone in sync | between host and members |
 | The gestures of a member, and the tracks a member adds to the queue, which then travel like the host's | a member, to the host, which passes them on |
@@ -926,8 +964,8 @@ handshake, and a linked device must still prove its paired «Listen together»
 key. A relay, when there is one, sees the two keys, the two addresses, when and
 how much, and nothing else (§ 4-quinquies, «Who you talk to»).
 
-On mobile data, joining, accepting an invitation, inviting and admitting
-someone over the internet follow «Wi-Fi only» (§ 4-quinquies).
+Since 3.3.1 a session over the internet works on mobile data too, without a
+question, as listening does (§ 4-quinquies).
 
 ### The firewall
 
@@ -1130,14 +1168,25 @@ key that is not linked is turned away before it can ask anything.
 
 | What | From whom, to whom |
 | --- | --- |
-| The device's name, its Rymembra version, and whether «Listen together» is on and hosting | each, to every linked device it can reach |
-| **The catalog of your tracks**, so that the other device shows them in its own library: for each shared track its title, artist, album, album artist, genre, duration, year, track and disc number, play count, like and rating (and when each last changed), when it was added and last played, codec, bitrate, sample rate, channels, file size and date, a key that identifies its content, and its MusicBrainz identifiers if it has them — never a path. First a summary (a fingerprint for each group of 500 tracks), then only the groups that changed | the owner, to the device that asks |
+| The device's name, its Rymembra version, whether «Listen together» is on and hosting, and which optional parts of the link this version understands (a few fixed words — since 3.3.1 also `insieme-flussi`, «several Listen together streams can share one connection», `connect`, «this player can be seen and controlled from another device», and `insieme-offerte`, «in a Listen together session this device can offer its own tracks when the host asks for them») | each, to every linked device it can reach |
+| **The catalog of your tracks**, so that the other device shows them in its own library: for each shared track its title, artist, album, album artist, genre, duration, year, track and disc number, play count, like and rating (and when each last changed), when it was added and last played, codec, bitrate, sample rate, channels, file size and date, a key that identifies its content, its MusicBrainz identifiers if it has them, and — since 3.3.1 — how loud it is, when the owner knows: the ReplayGain tags of the file and Rymembra's own measurement (loudness in LUFS, true peak, and how much audio was measured), so that the other device plays it at the right volume without downloading it to measure it — never a path. First a summary (a fingerprint for each group of 500 tracks), then only the groups that changed | the owner, to the device that asks |
 | The cover of a track, as a JPEG of 320 pixels at most, when the other device asks for it by its fingerprint — only for a track you share | the owner, to the device that asks, which keeps it in its cover store (at most 256 MiB of covers from other devices, 1,024 pixels a side and 1 MiB each, JPEG, PNG or WebP) |
 | The **bytes of the file** of a track the other device plays or downloads, with its size and date | the owner, to that device |
+| Since 3.3.1, instead of the file, the bytes of a **light copy** of a track the other device plays through a relay or over mobile data, or at a level of «Streaming quality» it chose: the same music encoded again as Opus at 64 to 256 kbit/s, with no tags but the name of the encoder | the owner, to that device, which asked for it |
 | A listen of one of your tracks played on the other device: when, for how long | the device that played it, to you |
 | A heart or a star rating given on the other device to one of your tracks, with the time it was given | the device that gave it, to the owner, which keeps the newest for each of the two |
 | The lyrics of one of your tracks — the text, timed or plain, with its source and offset — when the other device has the lyrics panel open on it (§ 2-bis); and a correction made there: an offset, a text timed by hand, a candidate chosen, “not this one”, with the time it was decided | the owner, to the device with the panel open; the correction, from that device to the owner |
 | A «Listen together» session, when one of the two hosts and the other joins: what § 4-ter, «In a session», lists, inside a second encryption of its own | between host and members |
+| Since 3.3.1, with **Connect**, while the other device has its «Devices» sheet open: what is playing — the title, artist, album and duration of the current track, whether it plays and where it is —, and the next tracks of the queue, up to 200, each as the key of the device that has its file and the track's id there; the buttons pressed there (play, pause, previous, next, seek); and with «Play there» or «Listen here», the same list of tracks and the position, so that the music goes on from where it was | the device that plays, to the one that looks at it or controls it, and back |
+
+**Connect** works between linked devices only, and is not used during a
+«Listen together» session. The title of the track that plays is shown to the
+other device even when the track is not one you share — a track from a cloud
+folder, say: it is what that device's «Devices» sheet is for, as in the
+streaming apps. Its file is not: a queue that moves names only tracks that are
+in a shared folder of one of your devices, and the device receiving it keeps
+those it can play and leaves out the others. The log keeps only how many tracks
+moved, never which.
 
 **Only tracks in local and network folders** are shared: not the folders in
 the cloud, not the catalog tracks, not your playlists, history, settings or
@@ -1147,8 +1196,10 @@ your watched folders.
 
 **What the other device keeps.** The catalog you send is saved in the other
 device’s library database, as rows of its `tracks` table (§ “What stays on your
-computer”), and stays there while you are off — shown greyed out, not playable —
-until you stop sharing the track or that device forgets yours. A track that
+computer”), and stays there while you are off — shown greyed out, not playable, unless
+the other device is a phone that keeps a complete copy of the track in its
+cache (below) — until you stop sharing the track or that device forgets
+yours. A track that
 disappears from your catalog stays hidden there for seven days before it goes,
 so that it finds its place in a playlist again if it comes back. Those rows are
 a read-only copy: they are not shared with a third device, not part of the other
@@ -1175,11 +1226,34 @@ rating or a lyrics correction you give it waits in the same way, in an outbox
 **download** («Download here») becomes a file of yours, in your download
 folder, and from then on counts here.
 
-On a metered network — mobile data, a hotspot — the phone asks before playing
-or downloading another device's tracks, and before a «Listen together» session
-over the internet (*Settings › Devices*: Ask, Yes, Wi-Fi only). The question is
-asked from a gesture you make in the app; where nobody can answer — a media key,
-the notification, the car, autoplay — «Ask» counts as «No». The lists and the
+**The phone's cache of your other devices' tracks.** Since 3.3.1 the phone
+keeps the tracks of your other devices that it plays in a cache on its own
+storage, as the streaming apps do: up to 2 GB, always leaving 1 GB free, the
+least recently played going first. A complete copy plays again without the
+network, also when the other device does not answer. Next to the copies a small
+file says, for each copy, the key of the device it came from, the track's id in
+that device's library, its version and the quality that arrived — no titles, no
+paths. Nothing of it leaves the phone, and it is not in a profile, a backup or
+sync. *Settings › Devices › Clear* empties it, and forgetting a device takes its
+copies away. The computer keeps no such cache:
+there the tracks of the phone are streamed every time.
+
+**Downloads.** Since 3.3.1 «Download» on a playlist, an album or «Favorites»
+brings the tracks that are only on your other devices into the phone's
+downloads folder as files, like «Download here». The library database
+remembers which collections have it on and, for each file written for them,
+its path, the key of the device and the track's id there, its size and its
+date — to remove only those files, and only while they are as written, when
+the collection is turned off. This stays on the phone: it is not in sync, a
+profile or a backup.
+
+On a metered network — mobile data, a hotspot — the phone downloads another
+device's tracks only with «Download over mobile data» on (*Settings › Devices*,
+off by default); otherwise downloads wait for Wi-Fi. Since 3.3.1 listening and
+«Listen together» over the internet do not ask, as in the streaming apps: a
+lossless track arrives as the light copy, or at the level chosen in «Streaming
+quality on mobile data», and a copy on this phone is preferred. Up to 3.3.0 the setting was
+«Ask / Yes / Wi-Fi only» and applied to listening too. The lists and the
 presence always pass.
 
 ### The phone
@@ -1565,6 +1639,10 @@ What Rymembra writes, and where:
 - **Its local counterpart** — `%LOCALAPPDATA%\io.github.federicobaratti.rymembra`,
   which does not roam with your Windows profile — where Rymembra keeps the
   cache of the cloud tracks you played (`nuvola-cache`, § 4-quater), the
+  light copies of your tracks made for a linked device on a slow link, or for
+  someone following your «Listen together» session over the internet
+  (`versioni-leggere`, at most 512 MiB, named by a fingerprint that says
+  nothing of the track; see «Between linked devices»), the
   covers of the tracks of a «Listen together» session while it lasts
   (`copertine-lontane`, § 4-ter), the window engine’s own data (`EBWebView`, § 6-bis) and,
   after a start that failed, `avvio.log` (see «The log» below).

@@ -27,7 +27,7 @@
 use rymembra_domain::album::{UNKNOWN_ALBUM, UNKNOWN_ARTIST};
 use rymembra_domain::paths::SUPPORTED_EXTENSIONS;
 
-use crate::library::condivisa::{BranoCatalogo, ID_PER_SECCHIO, Segmento};
+use crate::library::condivisa::{BranoCatalogo, ID_PER_SECCHIO, Segmento, VolumeCatalogo};
 
 /// Quante righe, al più, si tengono di un dispositivo: oltre, le righe nuove
 /// non entrano. Una libreria vera sta ben sotto (cinquantamila brani).
@@ -265,7 +265,37 @@ pub fn convalida_riga(grezza: BranoCatalogo, adesso_ms: i64) -> Result<BranoCata
         dimensione: grezza.dimensione,
         versione,
         segmento,
+        volume: grezza.volume.and_then(volume_nei_tetti),
     })
+}
+
+/// Il volume di una riga, nei tetti: un guadagno oltre i ±60 dB, un'intensità
+/// fuori da −100…+10 LUFS o un picco oltre 100 volte il fondo scala non li
+/// scrive nessun programma onesto, e si stringono al bordo — come gli altri
+/// numeri della riga, invece di rifiutarla. Una misura a metà non vale: senza
+/// versione, LUFS o picco non c'è misura. Idempotente: una riga già convalidata
+/// torna identica.
+fn volume_nei_tetti(grezzo: VolumeCatalogo) -> Option<VolumeCatalogo> {
+    let dentro = |valore: Option<f64>, minimo: f64, massimo: f64| {
+        valore
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(minimo, massimo))
+    };
+    let lufs = dentro(grezzo.lufs, -100.0, 10.0);
+    let picco = dentro(grezzo.picco, 0.0, 100.0);
+    let intera = grezzo.versione.is_some() && lufs.is_some() && picco.is_some();
+    let volume = VolumeCatalogo {
+        tag_brano_db: dentro(grezzo.tag_brano_db, -60.0, 60.0),
+        tag_album_db: dentro(grezzo.tag_album_db, -60.0, 60.0),
+        versione: grezzo.versione.filter(|_| intera),
+        lufs: lufs.filter(|_| intera),
+        picco: picco.filter(|_| intera),
+        durata_ms: grezzo
+            .durata_ms
+            .filter(|_| intera)
+            .map(|d| d.clamp(0, MAX_DURATA_MS)),
+    };
+    (!volume.e_vuoto()).then_some(volume)
 }
 
 /// Le righe di un secchio, nei tetti: quelle fuori dall'intervallo chiesto, le
@@ -539,5 +569,62 @@ mod prove {
         assert_eq!(tronca("abc", 10), "abc");
         assert_eq!(tronca("日本語", 4), "日");
         assert_eq!(tronca("日本語", 2), "");
+    }
+
+    /// Il volume di una riga si stringe ai bordi invece di rifiutarla, una
+    /// misura a metà non vale, e una riga già convalidata torna identica.
+    #[test]
+    fn il_volume_si_stringe_nei_tetti_e_una_misura_a_meta_non_vale() {
+        let esagerato = BranoCatalogo {
+            volume: Some(VolumeCatalogo {
+                tag_brano_db: Some(1_000.0),
+                tag_album_db: Some(-1_000.0),
+                versione: Some(1),
+                lufs: Some(-500.0),
+                picco: Some(1e9),
+                durata_ms: Some(-5),
+            }),
+            ..riga(1)
+        };
+        let buona = convalida_riga(esagerato, ADESSO).expect("la riga passa");
+        let volume = buona.volume.expect("il volume resta");
+        assert_eq!(volume.tag_brano_db, Some(60.0));
+        assert_eq!(volume.tag_album_db, Some(-60.0));
+        assert_eq!(volume.lufs, Some(-100.0));
+        assert_eq!(volume.picco, Some(100.0));
+        assert_eq!(volume.durata_ms, Some(0));
+        assert_eq!(
+            convalida_riga(buona.clone(), ADESSO).expect("di nuovo"),
+            buona,
+            "idempotente"
+        );
+
+        // Senza picco la misura non c'è; i tag restano.
+        let a_meta = BranoCatalogo {
+            volume: Some(VolumeCatalogo {
+                tag_brano_db: Some(-3.0),
+                versione: Some(1),
+                lufs: Some(-9.0),
+                durata_ms: Some(1_000),
+                ..VolumeCatalogo::default()
+            }),
+            ..riga(1)
+        };
+        let volume = convalida_riga(a_meta, ADESSO).unwrap().volume.unwrap();
+        assert_eq!(volume.tag_brano_db, Some(-3.0));
+        assert_eq!(
+            (volume.versione, volume.lufs, volume.durata_ms),
+            (None, None, None)
+        );
+
+        // Niente di valido: il campo non c'è.
+        let vuoto = BranoCatalogo {
+            volume: Some(VolumeCatalogo {
+                lufs: Some(-9.0),
+                ..VolumeCatalogo::default()
+            }),
+            ..riga(1)
+        };
+        assert_eq!(convalida_riga(vuoto, ADESSO).unwrap().volume, None);
     }
 }

@@ -160,13 +160,27 @@ export const Trasporto = memo(function Trasporto({
           type="button"
           className="tasto icon-btn"
           aria-pressed={stato.shuffle}
-          aria-label={t("player.shuffle")}
-          title={mescola ? forse(t("player.shuffle")) : t("together.shuffle.off")}
+          aria-label={stato.smart ? t("player.shuffle.smart") : t("player.shuffle")}
+          /* Il giro di Spotify, e il titolo dice il passo dopo: spento →
+             shuffle → Smart Shuffle → spento. In sessione Smart Shuffle non
+             c'è, e dallo shuffle si torna a spento. */
+          title={
+            mescola
+              ? forse(
+                  stato.smart
+                    ? t("player.shuffle.smart.off")
+                    : stato.shuffle && stato.insieme === null
+                      ? t("player.shuffle.smart.on")
+                      : t("player.shuffle"),
+                )
+              : t("together.shuffle.off")
+          }
+          data-smart={stato.smart || undefined}
           aria-disabled={!mescola || undefined}
           aria-describedby={mescola ? undefined : idSenzaCasuale}
           onClick={seAcceso(mescola, ipc.mescola)}
         >
-          <Icona nome="i-shuffle" dim={icona} />
+          <Icona nome={stato.smart ? "i-shuffle-smart" : "i-shuffle"} dim={icona} />
         </button>
       )}
       <button

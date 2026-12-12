@@ -23,5 +23,12 @@ publish = false
 rymembra-domain = { path = "../rymembra-domain" }
 ureq.workspace = true
 
+[features]
+# La linea finta del banco di prova dello streaming (`flusso::banco`): tempo di
+# andata e ritorno, banda, scarto e stalli, senza rete. La accendono solo le
+# prove di chi misura il flusso sotto il motore vero — l'applicazione, dalle
+# sue `dev-dependencies`. Nessuna build che arriva a qualcuno la porta dentro.
+banco = []
+
 [lints]
 workspace = true

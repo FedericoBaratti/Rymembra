@@ -30,8 +30,9 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { data, dataOra, durata, nomeArtista, numero } from "../formato";
-import { ipc, type StatoRiproduzione, type VoceCronologia } from "../ipc";
+import { ipc, type VoceCronologia } from "../ipc";
 import { localeDate, t } from "../lingue";
+import { useLettore } from "../riproduzione";
 import { Icona } from "./Icone";
 import { fasciaQuando } from "./quandoCronologia";
 import { useDati } from "../dati";
@@ -73,19 +74,16 @@ function quando(ms: number): string {
   }
 }
 
-export function Cronologia({
-  stato,
-  onErrore,
-}: {
-  stato: StatoRiproduzione;
-  onErrore: (e: unknown) => void;
-}) {
+export function Cronologia({ onErrore }: { onErrore: (e: unknown) => void }) {
   const letture = useDati().ipc;
   const [voci, setVoci] = useState<VoceCronologia[]>([]);
   const [totale, setTotale] = useState<number | null>(null);
   const [quante, setQuante] = useState(PAGINA);
   const [caricando, setCaricando] = useState(true);
-  const corrente = stato.brano?.id ?? null;
+  // Solo l'id del brano: la cronologia non si ridisegna a ogni passo della
+  // posizione. Così la usano sia la colonna del computer sia la pagina
+  // «Recenti» del telefono, che lo stato intero non ce l'ha.
+  const corrente = useLettore((stato) => stato.brano?.id ?? null);
 
   const comanda = (azione: Promise<void>) => {
     azione.catch(onErrore);

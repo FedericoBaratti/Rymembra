@@ -49,6 +49,7 @@ export type NomeIcona =
   | "i-prev"
   | "i-next"
   | "i-shuffle"
+  | "i-shuffle-smart"
   | "i-repeat"
   | "i-vol"
   | "i-vol-x"
@@ -232,6 +233,12 @@ export function Simboli() {
         <symbol id="i-shuffle" viewBox="0 0 20 20" {...TRATTO}>
           <path d="M3.4 5.6h2.8l7.2 8.8h3.2M3.4 14.4h2.8l2.1-2.6M12 7.7l1.4-2.1h3.2" />
           <path d="m14.4 3.4 2.2 2.2-2.2 2.2M14.4 12.2l2.2 2.2-2.2 2.2" />
+        </symbol>
+        {/* Smart Shuffle: lo shuffle, con la scintilla della bacchetta in alto. */}
+        <symbol id="i-shuffle-smart" viewBox="0 0 20 20" {...TRATTO}>
+          <path d="M3.4 7.4h2.2l6.2 7h3.6M3.4 14.4h2.2l2-2.2M10.8 9.2l1-1.8h3.6" />
+          <path d="m13.8 5.4 1.8 2-1.8 2M13.8 12.4l1.8 2-1.8 2" />
+          <path d="M6.2 1.6v3.2M4.6 3.2h3.2" />
         </symbol>
         <symbol id="i-repeat" viewBox="0 0 20 20" {...TRATTO}>
           <path d="M5.2 8.6V7.4a2 2 0 0 1 2-2h7.4" />

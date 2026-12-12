@@ -64,14 +64,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::str::FromStr as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{
     ConnectError, ConnectingError, Connection, ConnectionError, PortmapperConfig, RecvStream,
-    SendStream, VarInt, presets,
+    SendStream, VarInt, WriteError, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, RelayUrl, SecretKey};
@@ -85,9 +85,10 @@ use crate::collegamento::{Invito, MASSIMO_INDIRIZZI};
 use crate::errori::{chiave, da_testo, dal_rifiuto, errore, inatteso, irraggiungibile, protocollo};
 use crate::flusso::Flusso;
 use crate::protocollo::{
-    ALPN_ASSOCIA, ALPN_INSIEME, ALPN_LONTANO, Associa, Domanda, MASSIMA_ASSOCIA, MASSIMA_DOMANDA,
-    MASSIMA_TESTA, Presentazione, Presenza, Risposta, SCRITTURE_AL_MINUTO, Testa, cornice,
-    lunghezza_entro, testa_entro, valore_entro,
+    ALPN_ASSOCIA, ALPN_INSIEME, ALPN_LONTANO, Associa, CAPACITA_INSIEME_FLUSSI,
+    COMANDI_CONNECT_AL_MINUTO, Domanda, MASSIMA_ASSOCIA, MASSIMA_DOMANDA, MASSIMA_TESTA,
+    Presentazione, Presenza, Risposta, SCRITTURE_AL_MINUTO, Testa, cornice, lunghezza_entro,
+    testa_entro, valore_entro,
 };
 
 /// Quanto vale un QR.
@@ -118,6 +119,34 @@ pub const ATTESA_CONNESSIONE: Duration = Duration::from_secs(15);
 
 /// Domande servite insieme per ogni dispositivo.
 pub const DOMANDE_INSIEME: usize = 8;
+
+/// Ogni quanto una domanda guarda se chi l'ha fatta la vuole ancora: vedi
+/// [`Nodo::chiedi_finche`]. Dieci millisecondi sono meno di quanto un orecchio
+/// distingua in un salto, e cento risvegli al secondo solo mentre una domanda
+/// è in volo.
+const RESPIRO_DELL_ANNULLO: Duration = Duration::from_millis(10);
+
+/// Quanti flussi di «Ascolta insieme» si accolgono insieme su una
+/// connessione.
+///
+/// Sei: chi apre ne tiene tre o quattro — il controllo, e due o tre di lettura
+/// — e durante un ricambio, col flusso tagliato che non ha ancora finito di
+/// andarsene, uno in più. Oltre, il flusso si rifiuta senza accoglierlo: è lo
+/// stesso tetto che [`MASSIME_CONNESSIONI`] mette alle connessioni, per la
+/// stessa ragione.
+const FLUSSI_PER_CONNESSIONE: usize = 6;
+
+/// Quanto resta aperta una connessione di «Ascolta insieme» senza più flussi,
+/// prima che chi l'ha aperta la chiuda.
+///
+/// Mezzo minuto: fra un flusso tagliato e quello che lo rimpiazza passano
+/// millisecondi, e fra una sessione e la successiva dello stesso pomeriggio
+/// spesso meno di questo. Oltre, è una strada tenuta aperta per nessuno.
+const OZIO_DELL_INSIEME: Duration = Duration::from_secs(30);
+
+/// La causa di una scrittura che l'altro ha smesso di volere: vedi
+/// `scrivi_grezzo`.
+const LASCIATA_DALL_ALTRO: &str = "l'altro ha lasciato il flusso";
 
 /// Annunci di presenza serviti al minuto per ogni dispositivo.
 ///
@@ -416,9 +445,16 @@ struct Condiviso {
     /// Le capacità che ogni dispositivo ha dichiarato nell'ultima presenza
     /// ricevuta: vedi «Le capacità» nel `//!`. Chi non c'è, non si sa.
     capacita: Mutex<HashMap<EndpointId, Vec<String>>>,
+    /// La connessione di «Ascolta insieme» aperta da qui verso ogni
+    /// dispositivo che ne accoglie più flussi, con quanti la stanno usando:
+    /// vedi [`Nodo::apri_insieme`].
+    dell_insieme: Mutex<HashMap<EndpointId, (Connection, Arc<std::sync::atomic::AtomicUsize>)>>,
     /// Le scritture servite nell'ultimo minuto, per chi le ha fatte: vedi
     /// [`SCRITTURE_AL_MINUTO`].
     scritture: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
+    /// I comandi di Connect serviti nell'ultimo minuto, per chi li ha fatti:
+    /// vedi [`COMANDI_CONNECT_AL_MINUTO`].
+    comandi: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
     /// Gli annunci di presenza serviti nell'ultimo minuto, per chi li ha fatti:
     /// vedi [`ANNUNCI_AL_MINUTO`].
     annunci: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
@@ -520,6 +556,43 @@ impl Condiviso {
         });
     }
 
+    /// Fa chiudere la connessione di «Ascolta insieme» verso `pari` quando
+    /// nessun flusso la usa più da [`OZIO_DELL_INSIEME`]: un compito che la
+    /// guarda finché vive. Lo fa partire chi apre la connessione, una volta.
+    fn chiudi_l_insieme_in_ozio(
+        self: &Arc<Self>,
+        pari: EndpointId,
+        conn: &Connection,
+        conto: &Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (condiviso, conn, conto) = (Arc::clone(self), conn.clone(), Arc::clone(conto));
+        tokio::spawn(async move {
+            let mut in_ozio_da: Option<Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = conn.closed() => break,
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                if conto.load(Ordering::Acquire) > 0 {
+                    in_ozio_da = None;
+                    continue;
+                }
+                let da = *in_ozio_da.get_or_insert_with(Instant::now);
+                if da.elapsed() >= OZIO_DELL_INSIEME {
+                    conn.close(VarInt::from_u32(0), b"insieme.ozio");
+                    break;
+                }
+            }
+            let mut tabella = chiave(&condiviso.dell_insieme);
+            if tabella
+                .get(&pari)
+                .is_some_and(|(sua, _)| sua.stable_id() == conn.stable_id())
+            {
+                tabella.remove(&pari);
+            }
+        });
+    }
+
     /// `pari` non è più associato: si chiude ogni sua connessione — la
     /// libreria, le domande in corso, i flussi di «Ascolta insieme» — col
     /// motivo `lontano.nonAssociato`, e i suoi posti si dimenticano.
@@ -529,6 +602,7 @@ impl Condiviso {
         chiave(&self.posti).remove(&pari);
         chiave(&self.capacita).remove(&pari);
         chiave(&self.scritture).remove(&pari);
+        chiave(&self.comandi).remove(&pari);
         chiave(&self.annunci).remove(&pari);
         chiave(&self.sbagliate).remove(&pari);
         for conn in sue {
@@ -571,6 +645,12 @@ impl Condiviso {
     /// ([`SCRITTURE_AL_MINUTO`]). Gli altri non ne risentono.
     fn scrittura_ammessa(&self, da: EndpointId) -> bool {
         ammessa_al_minuto(&self.scritture, da, SCRITTURE_AL_MINUTO)
+    }
+
+    /// Un comando di Connect in più da `da`: `false` oltre il suo tetto
+    /// ([`COMANDI_CONNECT_AL_MINUTO`]). Gli altri non ne risentono.
+    fn comando_ammesso(&self, da: EndpointId) -> bool {
+        ammessa_al_minuto(&self.comandi, da, COMANDI_CONNECT_AL_MINUTO)
     }
 
     /// Un annuncio in più da `da`: `false` oltre il suo tetto
@@ -740,6 +820,9 @@ pub struct Nodo {
     condiviso: Arc<Condiviso>,
     seguiti: Mutex<HashMap<EndpointId, AbortHandle>>,
     con_relay: bool,
+    /// I rapporti di rete che vanno ancora nel diario dopo un cambio di rete:
+    /// vedi `relay`.
+    rapporti_da_scrivere: Arc<AtomicU8>,
 }
 
 impl std::fmt::Debug for Nodo {
@@ -777,7 +860,9 @@ impl Nodo {
             turni: Mutex::new(HashMap::new()),
             noti: Mutex::new(HashMap::new()),
             capacita: Mutex::new(HashMap::new()),
+            dell_insieme: Mutex::new(HashMap::new()),
             scritture: Mutex::new(HashMap::new()),
+            comandi: Mutex::new(HashMap::new()),
             annunci: Mutex::new(HashMap::new()),
             sbagliate: Mutex::new(HashMap::new()),
             righe_di_diario: Mutex::new((VecDeque::new(), 0)),
@@ -820,7 +905,10 @@ impl Nodo {
                     .bind_addr("127.0.0.1:0")
                     .map_err(inatteso)?,
             };
+            // Prima la rete di casa, poi gli indirizzi pubblici, poi il
+            // relay: vedi `strade`.
             let endpoint = costruttore
+                .path_selector(Arc::new(strade::PrimaLaCasa))
                 .secret_key(segreto)
                 .bind()
                 .await
@@ -832,6 +920,15 @@ impl Nodo {
                 .spawn();
             Ok::<_, AppError>((endpoint, router))
         })?;
+        let rapporti_da_scrivere = Arc::new(AtomicU8::new(0));
+        // Il relay di casa e i tempi verso gli altri, nel diario: vedi `relay`.
+        if con_relay {
+            runtime.spawn(relay::guarda(
+                endpoint.net_report(),
+                Arc::clone(&condiviso),
+                Arc::clone(&rapporti_da_scrivere),
+            ));
+        }
         Ok(Self {
             runtime: Some(runtime),
             endpoint,
@@ -839,6 +936,7 @@ impl Nodo {
             condiviso,
             seguiti: Mutex::new(HashMap::new()),
             con_relay,
+            rapporti_da_scrivere,
         })
     }
 
@@ -1217,6 +1315,36 @@ impl Nodo {
         domanda: Domanda,
         scadenza: Duration,
     ) -> Result<Risposta, AppError> {
+        self.chiedi_finche(pari, domanda, scadenza, &|| true)
+    }
+
+    /// Come [`Self::chiedi`], ma chi chiede può smettere di volerla.
+    ///
+    /// # Il difetto che chiude
+    ///
+    /// Una domanda partita arrivava in fondo o alla scadenza, e per un blocco
+    /// di musica la scadenza sono venti secondi: chi saltava altrove mentre un
+    /// blocco arrivava a goccia — un relay, i dati mobili — aspettava quel
+    /// blocco, che non gli serviva più, prima di poter chiedere quello nuovo,
+    /// e intanto la banda la usava lui.
+    ///
+    /// `avanti` si guarda ogni [`RESPIRO_DELL_ANNULLO`]. Quando dice di no la
+    /// domanda si lascia: i suoi due flussi cadono, e l'altro — che se ne
+    /// accorge alla prima scrittura — smette di mandare e libera il suo posto
+    /// (vedi `scrivi_grezzo`). La connessione resta: è la stessa delle altre
+    /// domande.
+    ///
+    /// # Errori
+    ///
+    /// Quelli di [`Self::chiedi`], e `internal.aborted` quando `avanti` ha
+    /// detto di no.
+    pub fn chiedi_finche(
+        &self,
+        pari: &str,
+        domanda: Domanda,
+        scadenza: Duration,
+        avanti: &dyn Fn() -> bool,
+    ) -> Result<Risposta, AppError> {
         let runtime = self.runtime()?;
         let id =
             EndpointId::from_str(pari).map_err(|_| errore(ErrorCodeKind::LontanoNonAssociato))?;
@@ -1233,9 +1361,25 @@ impl Nodo {
         let condiviso = Arc::clone(&self.condiviso);
         let endpoint = self.endpoint.clone();
         self.finche_acceso(runtime.block_on(async move {
-            let risposta = tokio::time::timeout(scadenza, async {
+            let lavoro = async {
                 let conn = connessione(&condiviso, &endpoint, id).await?;
                 chiedi_su(&conn, domanda.nei_tetti()).await
+            };
+            tokio::pin!(lavoro);
+            let mut respiro = tokio::time::interval(RESPIRO_DELL_ANNULLO);
+            let risposta = tokio::time::timeout(scadenza, async {
+                loop {
+                    tokio::select! {
+                        esito = &mut lavoro => break esito,
+                        _ = respiro.tick() => {
+                            if !avanti() {
+                                break Err(AppError::new(ErrorCode::InternalAborted {
+                                    what: Some("domanda a un altro dispositivo".to_owned()),
+                                }));
+                            }
+                        }
+                    }
+                }
             })
             .await
             .map_err(|_| irraggiungibile("la domanda è scaduta"))??;
@@ -1248,8 +1392,162 @@ impl Nodo {
         }))
     }
 
-    /// Un flusso di «Ascolta insieme» verso un dispositivo associato, su una
-    /// connessione sua (vedi [`crate::flusso`]), entro `entro`.
+    /// I byte di un brano di un dispositivo associato, **consegnati mentre
+    /// arrivano**: la stessa domanda [`Domanda::Leggi`] di sempre, letta a
+    /// tratti invece che tutta insieme.
+    ///
+    /// # Il difetto che chiude
+    ///
+    /// La risposta a una lettura è già un flusso: la testa, e dietro i byte,
+    /// che chi serve scrive a pezzi e QUIC regola. Ma chi chiedeva li
+    /// aspettava **tutti** prima di consegnarne uno, e allora per avere
+    /// presto i primi si chiedevano blocchi piccoli — e ogni blocco paga un
+    /// giro di andata e ritorno a tubo vuoto. Su una linea da due megabit e
+    /// mezzo un quarto di mebibyte arrivava dopo un secondo: la musica
+    /// ripartiva tardi dopo ogni salto, e con poco in mano.
+    ///
+    /// Letta a tratti, una lettura da un mebibyte dà il primo byte dopo un
+    /// giro solo e poi non si ferma più. Il protocollo non cambia: chi serve
+    /// non se ne accorge.
+    ///
+    /// `testa` riceve, una volta e prima di ogni byte, la dimensione del file,
+    /// la sua versione e se è la versione leggera: se risponde con un errore —
+    /// il file è cambiato — la lettura si ferma lì.
+    ///
+    /// `leggera` chiede la versione leggera del brano (vedi
+    /// [`Domanda::Leggi`]): chi risponde può mandarla o no, e lo dice la testa. `arriva` riceve i byte, in ordine. `avanti` si
+    /// guarda mentre si aspetta, come in [`Self::chiedi_finche`].
+    ///
+    /// `silenzio` è quanto si aspetta **fra un tratto e l'altro**, non la
+    /// lettura intera: una lettura grande su una linea lenta dura quel che
+    /// dura, ma una che non dà più niente è un dispositivo che non risponde.
+    ///
+    /// Torna quanti byte sono arrivati: meno di `quanti` è la fine del file.
+    ///
+    /// # Errori
+    ///
+    /// Quelli di [`Self::chiedi`] per una lettura, quello di `testa`, e
+    /// `internal.aborted` quando `avanti` ha detto di no.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "il brano, l'intervallo, la pazienza e le tre domande a chi \
+                  chiama — continuo? è ancora quel file? ecco i byte —: \
+                  raggrupparli sarebbe un tipo per una chiamata sola"
+    )]
+    pub fn leggi_a_tratti(
+        &self,
+        pari: &str,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        leggera: bool,
+        kbps: Option<u32>,
+        silenzio: Duration,
+        avanti: &dyn Fn() -> bool,
+        testa: &mut dyn FnMut(u64, &str, bool) -> Result<(), AppError>,
+        arriva: &mut dyn FnMut(&[u8]),
+    ) -> Result<u64, AppError> {
+        let runtime = self.runtime()?;
+        let id =
+            EndpointId::from_str(pari).map_err(|_| errore(ErrorCodeKind::LontanoNonAssociato))?;
+        let domanda = Domanda::Leggi {
+            brano,
+            da,
+            quanti,
+            leggera,
+            kbps,
+        }
+        .nei_tetti();
+        let byte_attesi = domanda.byte_attesi();
+        let condiviso = Arc::clone(&self.condiviso);
+        let endpoint = self.endpoint.clone();
+        self.finche_acceso(runtime.block_on(async move {
+            let lasciata = || {
+                AppError::new(ErrorCode::InternalAborted {
+                    what: Some("lettura da un altro dispositivo".to_owned()),
+                })
+            };
+            let muto = || irraggiungibile("il dispositivo ha smesso di mandare");
+            // La domanda, e la testa della risposta.
+            let apertura = async {
+                let conn = connessione(&condiviso, &endpoint, id).await?;
+                let (mut invio, mut ricevi) = conn.open_bi().await.map_err(|e| perso(&conn, e))?;
+                scrivi(&mut invio, &domanda, MASSIMA_DOMANDA)
+                    .await
+                    .map_err(|err| chiusa_perche(&conn).unwrap_or(err))?;
+                let _ = invio.finish();
+                let testa = leggi_testa(&mut ricevi, MASSIMA_TESTA)
+                    .await
+                    .map_err(|err| chiusa_perche(&conn).unwrap_or(err))?;
+                Ok::<_, AppError>((conn, ricevi, testa))
+            };
+            let (conn, mut ricevi, della_risposta) =
+                finche(apertura, silenzio, avanti, &lasciata, &muto).await??;
+            let lunghezza = match della_risposta {
+                Testa::Byte {
+                    lunghezza,
+                    totale,
+                    versione,
+                    leggera,
+                } => {
+                    // Come in `leggi_risposta`: un pari che ne dice di più di
+                    // quanti se ne sono chiesti non li fa scaricare (S8-8).
+                    if lunghezza > byte_attesi {
+                        return Err(protocollo(format!(
+                            "{lunghezza} byte in una risposta che ne aspettava al più {byte_attesi}"
+                        )));
+                    }
+                    testa(totale, &versione, leggera)?;
+                    lunghezza
+                }
+                Testa::Rifiuto { codice } => return Err(dal_rifiuto(&codice)),
+                Testa::Sconosciuta => {
+                    return Err(protocollo("una risposta di una versione più nuova"));
+                }
+                _ => {
+                    return Err(protocollo("a una lettura non si risponde con dei byte"));
+                }
+            };
+            // I byte, un tratto alla volta.
+            let mut tratto = vec![0_u8; PEZZO_DI_SCRITTURA];
+            let mut arrivati = 0_u64;
+            while arrivati < lunghezza {
+                let resta = usize::try_from(lunghezza - arrivati)
+                    .unwrap_or(usize::MAX)
+                    .min(tratto.len());
+                let Some(dove) = tratto.get_mut(..resta) else {
+                    break;
+                };
+                let letti = finche(ricevi.read(dove), silenzio, avanti, &lasciata, &muto)
+                    .await?
+                    .map_err(|err| perso(&conn, err))?;
+                let Some(letti) = letti else {
+                    // Il flusso è finito prima dei byte promessi.
+                    return Err(irraggiungibile("la risposta si è interrotta"));
+                };
+                arriva(dove.get(..letti).unwrap_or(&[]));
+                arrivati = arrivati.saturating_add(u64::try_from(letti).unwrap_or(0));
+            }
+            Ok(arrivati)
+        }))
+    }
+
+    /// Un flusso di «Ascolta insieme» verso un dispositivo associato (vedi
+    /// [`crate::flusso`]), entro `entro`.
+    ///
+    /// # Una connessione sola, quando l'altro lo sa fare
+    ///
+    /// Verso chi dichiara [`CAPACITA_INSIEME_FLUSSI`] i flussi si aprono
+    /// tutti sulla stessa connessione: il primo la apre, e gli altri ci
+    /// aggiungono un bi-stream, che non costa né la stretta di QUIC né la
+    /// ricerca della strada. «Ascolta insieme» ne apre uno per ogni
+    /// connessione di lettura e uno nuovo a ogni lettura annullata: con una
+    /// connessione a testa, ogni salto pagava diversi giri di andata e ritorno
+    /// prima di poter chiedere il primo byte. Verso un dispositivo di prima
+    /// resta una connessione per flusso, com'era.
+    ///
+    /// La connessione condivisa si chiude da sé [`OZIO_DELL_INSIEME`] dopo
+    /// che l'ultimo flusso se n'è andato.
     ///
     /// # Errori
     ///
@@ -1269,6 +1567,23 @@ impl Nodo {
         let condiviso = Arc::clone(&self.condiviso);
         self.finche_acceso(runtime.block_on(async move {
             tokio::time::timeout(entro, async {
+                let condivide = condiviso.dichiara(id, CAPACITA_INSIEME_FLUSSI);
+                // La connessione che c'è già, se l'altro ne accoglie più
+                // flussi ed è ancora viva. Se il bi-stream non si apre — è
+                // caduta proprio adesso — si dimentica e se ne apre una nuova.
+                if condivide {
+                    let gia = chiave(&condiviso.dell_insieme).get(&id).cloned();
+                    if let Some((conn, conto)) = gia {
+                        if conn.close_reason().is_none()
+                            && let Ok((invio, ricevi)) = conn.open_bi().await
+                        {
+                            let in_uso = crate::flusso::InUso::nuovo(&conto);
+                            return Ok(Flusso::nuovo(conn, invio, ricevi, maniglia, vivo)
+                                .con_altri(Some(in_uso)));
+                        }
+                        chiave(&condiviso.dell_insieme).remove(&id);
+                    }
+                }
                 let conn = endpoint
                     .connect(indirizzo, ALPN_INSIEME)
                     .await
@@ -1280,7 +1595,19 @@ impl Nodo {
                     return Err(errore(ErrorCodeKind::LontanoNonAssociato));
                 }
                 let (invio, ricevi) = conn.open_bi().await.map_err(|err| perso(&conn, err))?;
-                Ok(Flusso::nuovo(conn, invio, ricevi, maniglia, vivo))
+                let flusso = Flusso::nuovo(conn.clone(), invio, ricevi, maniglia, vivo);
+                if !condivide {
+                    return Ok(flusso);
+                }
+                // Da qui la connessione è di tutti i flussi verso quel
+                // dispositivo. Due aperture partite insieme ne fanno due, e
+                // resta in tabella la seconda: l'altra vive finché vive il suo
+                // flusso, e poi si chiude con lui.
+                let conto = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let in_uso = crate::flusso::InUso::nuovo(&conto);
+                chiave(&condiviso.dell_insieme).insert(id, (conn.clone(), Arc::clone(&conto)));
+                condiviso.chiudi_l_insieme_in_ozio(id, &conn, &conto);
+                Ok(flusso.con_altri(Some(in_uso)))
             })
             .await
             .map_err(|_| irraggiungibile("il dispositivo non risponde"))?
@@ -1294,6 +1621,8 @@ impl Nodo {
             return;
         };
         let endpoint = self.endpoint.clone();
+        self.rapporti_da_scrivere
+            .store(relay::RAPPORTI_DOPO_IL_CAMBIO, Ordering::Release);
         runtime.spawn(async move { endpoint.network_change().await });
         self.condiviso.sveglia.notify_waiters();
     }
@@ -1445,6 +1774,33 @@ async fn connessione(
     Ok(conn)
 }
 
+/// Aspetta `lavoro` guardando `avanti` ogni [`RESPIRO_DELL_ANNULLO`], per al
+/// più `silenzio`: l'esito, o `lasciata()` se chi aspettava ha smesso di
+/// volerlo, o `muto()` se il tempo è passato.
+async fn finche<T>(
+    lavoro: impl std::future::Future<Output = T>,
+    silenzio: Duration,
+    avanti: &dyn Fn() -> bool,
+    lasciata: &dyn Fn() -> AppError,
+    muto: &dyn Fn() -> AppError,
+) -> Result<T, AppError> {
+    tokio::pin!(lavoro);
+    let mut respiro = tokio::time::interval(RESPIRO_DELL_ANNULLO);
+    let scadenza = tokio::time::sleep(silenzio);
+    tokio::pin!(scadenza);
+    loop {
+        tokio::select! {
+            esito = &mut lavoro => return Ok(esito),
+            _ = respiro.tick() => {
+                if !avanti() {
+                    return Err(lasciata());
+                }
+            }
+            () = &mut scadenza => return Err(muto()),
+        }
+    }
+}
+
 /// Le domande che arrivano su una connessione, finché resta aperta. Al più
 /// [`DOMANDE_INSIEME`] servite insieme per dispositivo, su tutte le sue
 /// connessioni: chi ne apre cento non ne fa servire ottocento.
@@ -1467,6 +1823,14 @@ async fn servi(condiviso: &Arc<Condiviso>, conn: &Connection) {
         tokio::spawn(async move {
             let _posto = posto;
             if let Err(guasto) = rispondi_a(&condiviso, da, invio, ricevi).await {
+                // Una risposta che chi chiedeva ha lasciato a metà non è un
+                // guasto da raccontare: è un salto dall'altra parte, e chi
+                // ascolta un brano di questo dispositivo ne fa uno a ogni
+                // spostamento del cursore. Scritte, quelle righe coprirebbero
+                // i guasti veri sotto il tetto del diario.
+                if guasto.cause() == Some(LASCIATA_DALL_ALTRO) {
+                    return;
+                }
                 // Il codice e basta: né la chiave dell'altro né la causa, che
                 // per un guasto di rete può portare un indirizzo.
                 condiviso.diario(format!(
@@ -1521,6 +1885,12 @@ async fn rispondi_a(
     // sente `lontano.irraggiungibile`, tiene la scrittura in coda e riprova.
     if domanda.e_una_scrittura() && !condiviso.scrittura_ammessa(da) {
         let esito = Err(irraggiungibile("troppe scritture da questo dispositivo"));
+        scrivi_risposta(&mut invio, esito).await?;
+        return Ok(());
+    }
+    // E i tasti di Connect: ognuno comanda il lettore di qui.
+    if domanda.e_un_comando_connect() && !condiviso.comando_ammesso(da) {
+        let esito = Err(irraggiungibile("troppi comandi da questo dispositivo"));
         scrivi_risposta(&mut invio, esito).await?;
         return Ok(());
     }
@@ -1586,6 +1956,7 @@ async fn scrivi_risposta(
             byte,
             totale,
             versione,
+            leggera,
         }) => {
             let lunghezza = u64::try_from(byte.len()).map_err(protocollo)?;
             scrivi(
@@ -1594,6 +1965,7 @@ async fn scrivi_risposta(
                     lunghezza,
                     totale,
                     versione,
+                    leggera,
                 },
                 MASSIMA_TESTA,
             )
@@ -1655,6 +2027,7 @@ async fn leggi_risposta(ricevi: &mut RecvStream, byte_attesi: u64) -> Result<Ris
             lunghezza,
             totale,
             versione,
+            leggera,
         } => {
             // Prima di allocare e di leggere: un pari che ne dice di più di quanti
             // se ne sono chiesti non li fa scaricare (reperto S8-8).
@@ -1672,6 +2045,7 @@ async fn leggi_risposta(ricevi: &mut RecvStream, byte_attesi: u64) -> Result<Ris
                 byte,
                 totale,
                 versione,
+                leggera,
             })
         }
         Testa::Rifiuto { codice } => Err(dal_rifiuto(&codice)),
@@ -1696,6 +2070,9 @@ async fn scrivi(
 async fn scrivi_grezzo(invio: &mut SendStream, byte: &[u8]) -> Result<(), AppError> {
     for pezzo in byte.chunks(PEZZO_DI_SCRITTURA) {
         match tokio::time::timeout(ATTESA_SCRITTURA, invio.write_all(pezzo)).await {
+            // Chi leggeva ha lasciato il flusso (`Nodo::chiedi_finche`): si
+            // smette qui, e chi serve lo riconosce dalla causa.
+            Ok(Err(WriteError::Stopped(_))) => return Err(irraggiungibile(LASCIATA_DALL_ALTRO)),
             Ok(scritto) => scritto.map_err(irraggiungibile)?,
             Err(_) => {
                 let _ = invio.reset(VarInt::from_u32(0));
@@ -1932,28 +2309,60 @@ impl ProtocolHandler for Insieme {
         // Chi apre parla per primo (la stretta Noise), quindi il flusso arriva
         // con i suoi primi byte; uno che non arriva in tempo è una connessione
         // che non serve.
-        let Ok(Ok((invio, ricevi))) =
-            tokio::time::timeout(ATTESA_CONNESSIONE, conn.accept_bi()).await
-        else {
+        let Ok(Ok(primo)) = tokio::time::timeout(ATTESA_CONNESSIONE, conn.accept_bi()).await else {
             conn.close(VarInt::from_u32(0), b"");
             return Ok(());
         };
-        // Di nuovo: la revoca può essere arrivata fra il primo sguardo e
-        // `tieni`, e allora non l'avrebbe chiusa.
-        if !condiviso.associato(id) {
-            conn.close(VarInt::from_u32(1), CHIUSA_NON_ASSOCIATO);
-            return Ok(());
+        // Poi gli altri, finché la connessione vive: chi apre ci aggiunge un
+        // flusso per ogni connessione di lettura di «Ascolta insieme», e uno
+        // nuovo a ogni lettura annullata. Un dispositivo di prima ne manda
+        // uno solo e poi chiude, e il giro finisce lì.
+        // Quanti flussi di questa connessione sono ancora in mano a qualcuno:
+        // ognuno tiene il suo posto finché vive la sua ultima copia.
+        let in_mano = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut prossimo = Some(primo);
+        loop {
+            let (mut invio, mut ricevi) = match prossimo.take() {
+                Some(flusso) => flusso,
+                None => match conn.accept_bi().await {
+                    Ok(flusso) => flusso,
+                    Err(_) => return Ok(()),
+                },
+            };
+            // Di nuovo, e a ogni flusso: la revoca può essere arrivata fra il
+            // primo sguardo e `tieni`, e allora non l'avrebbe chiusa.
+            if !condiviso.associato(id) {
+                conn.close(VarInt::from_u32(1), CHIUSA_NON_ASSOCIATO);
+                return Ok(());
+            }
+            // Oltre il tetto il flusso si rifiuta senza accoglierlo, e la
+            // connessione resta.
+            if in_mano.load(Ordering::Acquire) >= FLUSSI_PER_CONNESSIONE {
+                let _ = invio.reset(VarInt::from_u32(0));
+                let _ = ricevi.stop(VarInt::from_u32(0));
+                continue;
+            }
+            let posto = crate::flusso::InUso::nuovo(&in_mano);
+            // Tagliare questo flusso non chiude la connessione: può portarne
+            // altri. Per un dispositivo di prima, che ne ha uno solo, il
+            // taglio gli arriva come un errore di lettura, e la connessione la
+            // chiude lui.
+            let flusso = Flusso::nuovo(
+                conn.clone(),
+                invio,
+                ricevi,
+                tokio::runtime::Handle::current(),
+                Arc::clone(&condiviso.vivo),
+            )
+            .con_altri(Some(posto));
+            let ospite = Arc::clone(&condiviso.ospite);
+            let da = da.clone();
+            // Senza aspettarlo: l'ospite prende il flusso e lo tiene finché
+            // serve, e intanto qui si accoglie il prossimo.
+            drop(tokio::task::spawn_blocking(move || {
+                ospite.insieme(&da, flusso)
+            }));
         }
-        let flusso = Flusso::nuovo(
-            conn,
-            invio,
-            ricevi,
-            tokio::runtime::Handle::current(),
-            Arc::clone(&condiviso.vivo),
-        );
-        let ospite = Arc::clone(&condiviso.ospite);
-        let _ = tokio::task::spawn_blocking(move || ospite.insieme(&da, flusso)).await;
-        Ok(())
     }
 }
 
@@ -2019,6 +2428,9 @@ fn uguali_a_tempo_costante(uno: &[u8], altro: &[u8]) -> bool {
             .fold(0_u8, |differenze, (a, b)| differenze | (a ^ b))
             == 0
 }
+
+mod relay;
+mod strade;
 
 #[cfg(test)]
 mod prove_connessioni;

@@ -64,7 +64,7 @@ function stato(...dispositivi: DispositivoLontano[]): StatoLontano {
     chiave: null,
     impronta: null,
     relay: null,
-    datiMobili: "chiedi",
+    datiMobili: "no",
     sottofondo: false,
     errore: null,
     dispositivi,
@@ -211,7 +211,7 @@ test("scegliere un dispositivo apre la libreria dov'era, se il filtro la riguard
   assert.equal(vistaPerIlFiltro("brani"), "brani");
   assert.equal(vistaPerIlFiltro("artisti"), "artisti");
   assert.equal(vistaPerIlFiltro("preferiti"), "preferiti");
-  for (const altra of ["home", "playlist", "cartelle", "impostazioni", "altro", "cerca"]) {
+  for (const altra of ["home", "playlist", "cartelle", "impostazioni", "raccolta", "cronologia", "cerca"]) {
     assert.equal(vistaPerIlFiltro(altra), "album", altra);
   }
   assert.ok(eFiltrabile("album"));

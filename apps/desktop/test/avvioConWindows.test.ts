@@ -122,9 +122,15 @@ test("la proposta non compare durante Primo né durante il giro", () => {
   // tutti e due (F7), e il punto di montaggio non li distingue.
   assert.match(APP, /<PropostaSottofondo\s+pronta=\{propostaPuoMostrarsi\}/);
   assert.doesNotMatch(APP, /\{!MOBILE && \(\s*<PropostaSottofondo/);
-  // Il punto di montaggio sta nella pila delle notifiche, come le altre schede.
-  const pila = APP.slice(APP.indexOf("<PilaToast"), APP.indexOf("</PilaToast>"));
-  assert.ok(pila.includes("<PropostaSottofondo"));
+  // Una finestrella, e non una scheda nella riga degli avvisi: una domanda con
+  // tre risposte stava lì in basso, sopra l'elenco, finché non si sceglieva.
+  const pila = APP.slice(APP.indexOf("<PilaToast>"), APP.indexOf("</PilaToast>"));
+  assert.ok(pila.length > 0, "la riga degli avvisi non si trova");
+  assert.ok(!pila.includes("<PropostaSottofondo"));
+  assert.match(PROPOSTA, /<Dialogo\b/);
+  // Escape è «Più tardi», e il fuoco parte da lì: non accende né spegne niente.
+  assert.match(PROPOSTA, /onChiudi=\{rimanda\}/);
+  assert.match(PROPOSTA, /onClick=\{rimanda\}\s+data-fuoco-iniziale/);
 });
 
 test("la proposta ha due risposte, e un «Più tardi» che non è una risposta", () => {

@@ -85,4 +85,19 @@
     <string name="qr_istruzioni">Point the camera at the QR code shown by Rymembra on your other device.</string>
     <string name="qr_torcia">Flashlight</string>
     <string name="qr_annulla">Cancel</string>
+    <string name="ripartenza_canale">Resume after disconnecting</string>
+    <string name="ripartenza_titolo">Resume on %1$s</string>
+    <string name="ripartenza_titolo_senza_nome">Resume listening</string>
+    <string name="ripartenza_testo">Your music paused when the headphones or the car disconnected. Tap to pick up where you left off.</string>
+    <!-- Il widget del lettore e il riquadro delle Impostazioni rapide (vedi
+         `WidgetLettore` e `RiquadroLettore`). -->
+    <string name="widget_descrizione">What\'s playing, with play, pause and skip.</string>
+    <string name="widget_niente">Tap to open Rymembra</string>
+    <string name="widget_suona">Play</string>
+    <string name="widget_pausa">Pause</string>
+    <string name="widget_avanti">Next</string>
+    <string name="widget_indietro">Previous</string>
+    <!-- Le scorciatoie dell'icona (vedi `Scorciatoie`). -->
+    <string name="scorciatoia_cerca">Search</string>
+    <string name="scorciatoia_cerca_lunga">Search your music</string>
 </resources>

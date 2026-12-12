@@ -275,6 +275,36 @@ pub async fn normalizzazione(app: Nucleo, livello: String) -> Esito<()> {
     .await
 }
 
+/// Accende o spegne il mono: tutti i canali uguali, la loro media.
+///
+/// Per chi ascolta con un auricolare solo o sente da un orecchio, come
+/// l'interruttore di Spotify. La disciplina di [`normalizzazione`]: si scrive,
+/// si rilegge, e il motore riceve quel che è rimasto scritto. Vale dal
+/// prossimo blocco decodificato: vedi `rymembra_play::Motore::mono`.
+#[tauri::command]
+pub async fn mono(app: Nucleo, acceso: bool) -> Esito<()> {
+    super::col_lettore_in_disparte(app, "mono", move |app, stato| {
+        super::cambia_preferenza(
+            &app,
+            &stato,
+            "mono",
+            |libreria| {
+                playback::save_mono(&libreria.connection, acceso)?;
+                playback::load_mono(&libreria.connection)
+            },
+            |lettore, salvato| {
+                let salvato = salvato.unwrap_or(acceso);
+                lettore.motore.mono(salvato);
+                lettore.mono = salvato;
+                manda_stato(&app, lettore);
+                Ok(())
+            },
+        )
+        .map_err(errore)
+    })
+    .await
+}
+
 /// Come si sceglie il livello: del brano, del disco, o da sé.
 ///
 /// Serve al selettore delle Impostazioni, che è l'unico a chiederlo: per questo

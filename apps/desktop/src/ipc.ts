@@ -13,20 +13,27 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 
-import { conIlSiDeiDatiMobili } from "./lontano";
 import type { ErroreIpc } from "./ipc/errori";
 import type {
   AnteprimaDimentica,
   AnteprimaScarico,
   AvanzamentoSpecchio,
+  CacheDeiBrani,
   DatiMobili,
   InvitoLontano,
   LinkLontano,
+  QualitaInStreaming,
+  RaccoltaScaricata,
   Scansione,
   StatoLontano,
   ScaricoLontano,
+  TipoScaricabile,
+  BranoConnect,
+  ComandoConnect,
+  StatoConnect,
 } from "./ipc/lontano";
-import type { ArtistaAperto, CodaDelLettore, ContoPartecipazioni, Numeri, OrdineArtista, OrigineLibreria, SpecieDiPartecipazione, AggiuntaPlaylist, AggiuntiDalCatalogo, Album, Artista, Avanzamento, AvanzamentoVolume, Avvio, FaseLibreria, Brano, Cancellazione, CartellaCandidata, CartelleFiltrate, CartelleOrdinate, Casa, CorrezioniMetadati, DispositivoAudio, EsitoAggiuntaTutti, EsitoRicerca, EsitoRimozioni, EsitoScansione, EsportazioneProfilo, FileCartella, ModoLivello, NodoCartella, Normalizzazione, Ordine, PianoProfilo, Playlist, PlaylistEsportata, QualitaSpettro, Raccolta, RigheScelte, RimappaturaRadice, SenzaCestino, StatoRiproduzione, StatoUiCartelle, TracciaIncerta, Trascinati, Traslocati, UsoDelleRighe, VistaBrani, VoceCronologia, VocePreset } from "./ipc/libreria";
+import type { CartellaDiPlaylist, Fissato, Genere, RaccoltaLibreria, RicercaRaggruppata, TipoContesto, TipoFissato } from "./ipc/libreria";
+import type { ArtistaAperto, CodaDelLettore, ContoPartecipazioni, Numeri, OrdineArtista, OrigineLibreria, SpecieDiPartecipazione, AggiuntaPlaylist, AggiuntiDalCatalogo, Album, Artista, Avanzamento, AvanzamentoVolume, Avvio, FaseLibreria, Brano, Cancellazione, CartellaCandidata, CartelleFiltrate, CartelleOrdinate, Casa, CorrezioniMetadati, DispositivoAudio, EsitoAggiuntaTutti, EsitoRicerca, EsitoRimozioni, EsitoScansione, EsportazioneProfilo, FileCartella, ModoLivello, NodoCartella, Normalizzazione, Ordine, PianoProfilo, Playlist, PlaylistEsportata, QualitaSpettro, Raccolta, TamponeRete, RigheScelte, RimappaturaRadice, SenzaCestino, StatoRiproduzione, StatoUiCartelle, TracciaIncerta, Trascinati, Traslocati, UsoDelleRighe, VistaBrani, VoceCronologia, VocePreset } from "./ipc/libreria";
 import type { AnteprimaAccount, AnteprimaImport, AnteprimaRegole, DaComprare, DiagnosticaImport, EsitoAccount, EsitoFilePlaylist, EsitoImport, EsitoImportazione, InsiemeSmart, PianoFilePlaylist, ScelteAccount, StatoAccount, StatoScarico } from "./ipc/importazioni";
 import type { AvvioConWindows, RispostaProposta } from "./ipc/sottofondo";
 import type { EsitoMaiusc } from "./tieniSkin";
@@ -621,6 +628,56 @@ export const ipc = {
   // Come `playlistTogli`: `brano` è quel che la finestra vedeva in `da`.
   playlistRiordina: (id: number, da: number, a: number, brano: number) =>
     invoke<Playlist>("playlist_riordina", { id, da, a, brano }),
+  // «Salvato in»: si toglie la spunta a una playlist, non a una riga, quindi il
+  // brano se ne va ovunque sia in quella playlist.
+  playlistTogliIlBrano: (id: number, brano: number) =>
+    invoke<Playlist>("playlist_togli_il_brano", { id, brano }),
+  // Le playlist fatte a mano che contengono il brano: le spunte di «Salvato in».
+  playlistConIlBrano: (brano: number) => invoke<number[]>("playlist_con_il_brano", { brano }),
+  // `null` o una stringa vuota tolgono la descrizione.
+  playlistDescrivi: (id: number, descrizione: string | null) =>
+    invoke<Playlist>("playlist_descrivi", { id, descrizione }),
+  // Il percorso di un'immagine, o `null` per tornare al mosaico. Sul telefono è
+  // la copia che il selettore di file ha fatto nella cache.
+  playlistCopertina: (id: number, percorso: string | null) =>
+    invoke<Playlist>("playlist_copertina", { id, percorso }),
+  // I consigliati in fondo a una playlist fatta a mano; `giro` è «Aggiorna».
+  playlistConsigliati: (id: number, giro: number) =>
+    invoke<Brano[]>("playlist_consigliati", { id, giro }),
+
+  // ── la libreria a lista unica del telefono ───────────────────────────────
+  // Le scritture di cartelle e voci fissate viaggiano con la sincronia; i
+  // contesti ascoltati, la vista e le ricerche recenti restano qui.
+  raccoltaVoci: () => invoke<RaccoltaLibreria>("raccolta_voci"),
+  // Solo fissati e cartelle: il ⋮ di una playlist aperta fuori dalla Libreria.
+  raccoltaFissati: () =>
+    invoke<Pick<RaccoltaLibreria, "fissati" | "cartelle">>("raccolta_fissati"),
+  raccoltaFissa: (tipo: TipoFissato, chiave: string) =>
+    invoke<Fissato[]>("raccolta_fissa", { tipo, chiave }),
+  raccoltaSfissa: (tipo: TipoFissato, chiave: string) =>
+    invoke<Fissato[]>("raccolta_sfissa", { tipo, chiave }),
+  contestoAscoltato: (tipo: TipoContesto, chiave: string) =>
+    invoke<void>("contesto_ascoltato", { tipo, chiave }),
+  playlistCartellaCrea: (nome: string) =>
+    invoke<CartellaDiPlaylist>("playlist_cartella_crea", { nome }),
+  playlistCartellaRinomina: (chiave: string, nome: string) =>
+    invoke<CartellaDiPlaylist>("playlist_cartella_rinomina", { chiave, nome }),
+  // Le playlist dentro tornano alla radice: non se ne cancella nessuna.
+  playlistCartellaCancella: (chiave: string) =>
+    invoke<void>("playlist_cartella_cancella", { chiave }),
+  playlistInCartella: (id: number, cartella: string | null) =>
+    invoke<Playlist>("playlist_in_cartella", { id, cartella }),
+  raccoltaUi: () => invoke<string | null>("raccolta_ui"),
+  raccoltaUiScrivi: (json: string) => invoke<void>("raccolta_ui_scrivi", { json }),
+  ricercheRecenti: () => invoke<string[]>("ricerche_recenti"),
+  ricercheRecentiScrivi: (voci: string[]) =>
+    invoke<string[]>("ricerche_recenti_scrivi", { voci }),
+  ricercaRaggruppata: (query: string, origine?: OrigineLibreria) =>
+    invoke<RicercaRaggruppata>("ricerca_raggruppata", { query, origine }),
+  generiDellaLibreria: (origine?: OrigineLibreria) =>
+    invoke<Genere[]>("generi_della_libreria", { origine }),
+  braniDelGenere: (nome: string, offset: number, limite: number, origine?: OrigineLibreria) =>
+    invoke<Brano[]>("brani_del_genere", { nome, offset, limite, origine }),
 
   // ── importazione dal vecchio database ────────────────────────────────────
   // Due comandi e non uno con un booleano: il piano non tocca niente e
@@ -792,38 +849,16 @@ export const ipc = {
   // Nessuno di questi comandi restituisce lo stato: lo mandano tutti
   // sull'evento `riproduzione:stato`, e averne una sola sorgente è ciò che
   // impedisce alla finestra di credersi in pausa mentre il motore suona.
-  //
-  // I comandi che possono aprire una riga di un altro dispositivo — `suona`,
-  // `radio`, `riprendi`, `alterna`, `prossimo`, `precedente`, `codaVai` — passano
-  // da `conIlSiDeiDatiMobili`: sui dati mobili con «Chiedi» il nucleo risponde
-  // `lontano.reteAConsumo` e la finestrella «Usare i dati mobili?» chiede il sì,
-  // da qualunque gesto sia partito, invece di un errore che dice «Solo Wi-Fi»
-  // a chi non l'ha scelto (S11-4). Qui e non in venti chiamanti: è il confine
-  // con il nucleo. `prossimo`, `precedente` e `alterna` hanno già spostato la
-  // coda sul brano che non si apre, e dopo il sì si rifà `riprendi`.
-  suona: (brani: number[], indice: number) =>
-    conIlSiDeiDatiMobili(() => invoke<void>("suona", { brani, indice })),
+  suona: (brani: number[], indice: number) => invoke<void>("suona", { brani, indice }),
   // La coda la costruisce il nucleo: sono trenta identificativi che la finestra
   // non guarda mai, e farseli mandare per rimandarli indietro sarebbe un
   // viaggio dell'IPC per niente.
-  radio: (brano: number) => conIlSiDeiDatiMobili(() => invoke<void>("radio", { brano })),
+  radio: (brano: number) => invoke<void>("radio", { brano }),
   pausa: () => invoke<void>("pausa"),
-  riprendi: () => conIlSiDeiDatiMobili(() => invoke<void>("riprendi")),
-  alterna: () =>
-    conIlSiDeiDatiMobili(
-      () => invoke<void>("alterna"),
-      () => invoke<void>("riprendi"),
-    ),
-  prossimo: () =>
-    conIlSiDeiDatiMobili(
-      () => invoke<void>("prossimo"),
-      () => invoke<void>("riprendi"),
-    ),
-  precedente: () =>
-    conIlSiDeiDatiMobili(
-      () => invoke<void>("precedente"),
-      () => invoke<void>("riprendi"),
-    ),
+  riprendi: () => invoke<void>("riprendi"),
+  alterna: () => invoke<void>("alterna"),
+  prossimo: () => invoke<void>("prossimo"),
+  precedente: () => invoke<void>("precedente"),
   vaiA: (ms: number) => invoke<void>("vai_a", { ms }),
   volume: (volume: number, muto: boolean) =>
     invoke<void>("volume", { volume, muto }),
@@ -848,6 +883,9 @@ export const ipc = {
   // correzione esiste solo dove c'è un guadagno dichiarato da rispettare.
   normalizzazione: (livello: Normalizzazione) =>
     invoke<void>("normalizzazione", { livello }),
+  // Il mono: tutti i canali uguali. Manda `riproduzione:stato`, come la
+  // normalizzazione, e vale dal prossimo pezzo di musica decodificato.
+  mono: (acceso: boolean) => invoke<void>("mono", { acceso }),
   // Il modo non viaggia nello stato della riproduzione: lo guarda solo il
   // selettore delle Impostazioni, che se lo chiede da sé. La scelta riporta
   // com'è rimasta, e vale dal prossimo brano che si apre.
@@ -951,6 +989,17 @@ export const ipc = {
   // la riga resterebbe com'era fino al prossimo cambio di brano.
   formatoVisibileScegli: (acceso: boolean) =>
     invoke<boolean>("formato_visibile_scegli", { acceso }),
+  // Il buffer dei brani in rete: se si adatta da sé, e quanti secondi al più.
+  // Vale per i brani degli altri dispositivi e delle cartelle cloud, non per i
+  // cataloghi di solo ascolto, che in memoria non tengono una scorta.
+  tamponeRete: () => invoke<TamponeRete>("tampone_rete"),
+  // Riporta com'è rimasta scritta, dentro i limiti. Vale dal prossimo brano
+  // che si apre: quello che suona tiene il buffer con cui è partito.
+  tamponeReteScegli: (scelta: TamponeRete) =>
+    invoke<TamponeRete>("tampone_rete_scegli", {
+      automatico: scelta.automatico,
+      massimoS: scelta.massimoS,
+    }),
   eqPresetElenco: () => invoke<VocePreset[]>("eq_preset_elenco"),
   // Salva la curva **corrente**, quella che si sta ascoltando: il nome è
   // l'unica cosa che serve passare. `false` se il nome era vuoto; un nome che
@@ -972,8 +1021,7 @@ export const ipc = {
   // già arrivato, un «Riproduci dopo» di chi ascolta insieme — a quella
   // posizione c'è un altro brano, e il nucleo non fa niente. Lo stato che
   // torna ridisegna la coda vera.
-  codaVai: (indice: number, brano: number) =>
-    conIlSiDeiDatiMobili(() => invoke<void>("coda_vai", { indice, brano })),
+  codaVai: (indice: number, brano: number) => invoke<void>("coda_vai", { indice, brano }),
   codaTogli: (indice: number, brano: number) => invoke<void>("coda_togli", { indice, brano }),
   codaRiordina: (da: number, a: number, brano: number) =>
     invoke<void>("coda_riordina", { da, a, brano }),
@@ -1532,11 +1580,21 @@ export const ipc = {
   // Una **copia** nella cache dell'app: il nucleo legge file, non URI.
   telefonoApriDocumento: (tipi: string[]) =>
     invoke<string | null>("telefono_apri_documento", { tipi }),
+  // «Condividi»: la riga di testo, o il file del brano — una copia nella
+  // cache, che il FileProvider concede. Solo su Android; `titolo` è quello
+  // del foglio di condivisione.
+  condividiTesto: (testo: string, titolo: string) =>
+    invoke<void>("condividi_testo", { testo, titolo }),
+  condividiBrano: (id: number, titolo: string) =>
+    invoke<void>("condividi_brano", { id, titolo }),
   telefonoFileTemporaneo: (nome: string) =>
     invoke<string>("telefono_file_temporaneo", { nome }),
   telefonoSalvaDocumento: (nome: string, tipo: string, sorgente: string) =>
     invoke<boolean>("telefono_salva_documento", { nome, tipo, sorgente }),
   telefonoSecondoPiano: () => invoke<void>("telefono_secondo_piano"),
+  // La pagina dice se si vede: sul telefono l'orologio del lettore le manda la
+  // posizione solo allora. Vedi `riproduzione.ts`.
+  telefonoInVista: (vista: boolean) => invoke<void>("telefono_in_vista", { vista }),
   // Rymembra è fuori dal risparmio batteria di Android? Senza, con lo schermo
   // spento e il telefono fermo il Doze sospende la rete, anche col servizio
   // del sottofondo acceso. Si rilegge quando la finestra torna in vista.
@@ -1553,6 +1611,8 @@ export const ipc = {
       /** La tastiera aperta, già contata in `basso`; zero se è chiusa. */
       tastiera: number;
     }>("telefono_riquadri"),
+  // La scorciatoia dell'icona toccata, una volta sola: vedi `scorciatoie.ts`.
+  telefonoScorciatoiaInAttesa: () => invoke<string | null>("telefono_scorciatoia_in_attesa"),
   // La vibrazione del sistema per un gesto: vedi `vibra.ts`.
   telefonoVibra: (tipo: "tenuta" | "scatto" | "conferma") =>
     invoke<void>("telefono_vibra", { tipo }),
@@ -1571,6 +1631,16 @@ export const ipc = {
   lontanoRelay: (relay: string | null) => invoke<StatoLontano>("lontano_relay", { relay }),
   lontanoDatiMobili: (scelta: DatiMobili) =>
     invoke<StatoLontano>("lontano_dati_mobili", { scelta }),
+  // «Qualità in streaming»: su ogni piattaforma, perché lo decide chi ascolta.
+  lontanoQualita: (qualita: QualitaInStreaming) =>
+    invoke<StatoLontano>("lontano_qualita", { qualita }),
+  // La cache dei brani degli altri dispositivi: `null` dove non c'è (il PC).
+  lontanoCache: () => invoke<CacheDeiBrani | null>("lontano_cache"),
+  lontanoCacheSvuota: () => invoke<CacheDeiBrani | null>("lontano_cache_svuota"),
+  // I download come Spotify: le raccolte con «Scarica» acceso, e il tasto.
+  raccolteScaricate: () => invoke<RaccoltaScaricata[]>("raccolte_scaricate"),
+  raccoltaScarica: (tipo: TipoScaricabile, chiave: string, accesa: boolean) =>
+    invoke<RaccoltaScaricata[]>("raccolta_scarica", { tipo, chiave, accesa }),
   // «Resta attiva in sottofondo» (solo il telefono): non accende «Raggiungibile
   // da internet», che è un sì a parte.
   lontanoSottofondo: (attivo: boolean) =>
@@ -1596,6 +1666,15 @@ export const ipc = {
   lontanoCollegaAnnulla: () => invoke<void>("lontano_collega_annulla"),
   // I dispositivi che non rispondevano si riprovano adesso. Non aspetta.
   lontanoCercaOra: () => invoke<void>("lontano_cerca_ora"),
+  // Connect: il lettore di un altro dispositivo. Lo stato si chiede a pannello
+  // aperto, ogni pochi secondi; `visto` è il brano che il telecomando mostrava,
+  // perché un «avanti» arrivato due volte non salti due brani.
+  connectStato: (chiave: string) => invoke<StatoConnect>("connect_stato", { chiave }),
+  connectComando: (chiave: string, comando: ComandoConnect, visto: BranoConnect | null) =>
+    invoke<void>("connect_comando", { chiave, comando, visto }),
+  // «Fai suonare lì» e «Ascolta qui»: quanti brani l'altro, o questo, ha tenuto.
+  connectSposta: (chiave: string) => invoke<number>("connect_sposta", { chiave }),
+  connectAscoltaQui: (chiave: string) => invoke<number>("connect_ascolta_qui", { chiave }),
   lontanoRispondi: (id: number, accetta: boolean) =>
     invoke<void>("lontano_rispondi", { id, accetta }),
   lontanoRinomina: (chiave: string, nome: string) =>

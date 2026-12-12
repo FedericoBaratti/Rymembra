@@ -172,6 +172,9 @@ class Presenza : Service() {
 
   override fun onDestroy() {
     smettiDiGuardareLAuto()
+    // Senza sottofondo non si riparte da fuori: la sessione che il widget, il
+    // riquadro o la ripresa avevano aperto se ne va con lui.
+    Sessione.lasciaLaSessioneDaFuori()
     if (vivo === this) {
       vivo = null
       mostrata = null

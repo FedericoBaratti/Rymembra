@@ -28,6 +28,26 @@
 //! dominio non guarda l'orologio e non tiene stato nascosto, e la conseguenza
 //! pratica è che un ordine mescolato è riproducibile — cioè provabile. Il seme
 //! lo procura chi ha un orologio, che è il livello sopra.
+//!
+//! # Due parti: «In coda» e «Prossimi da…»
+//!
+//! Come su Spotify. Quel che si fa partire da un album, una playlist, una
+//! radio è il **contesto**; quel che l'utente mette in coda a mano è suo, e
+//! suona **subito dopo il brano corrente**, prima del resto del contesto. Non è
+//! un secondo elenco: ogni brano porta la sua [`Origine`], allineata a
+//! `tracks`, e l'ordine resta uno solo — così il motore, la notifica, Android
+//! Auto e «Ascolta insieme», che leggono la coda piatta, non cambiano.
+//!
+//! L'invariante che tiene insieme le due parti: **i brani dell'utente non
+//! ancora sentiti stanno tutti, in fila, subito dopo il corrente**. Un brano
+//! dell'utente che diventa il corrente è sentito, e torna del contesto
+//! ([`Queue::consuma_il_corrente`]): «In coda» è quel che manca. Chi salta
+//! avanti o torna indietro se li ritrova dopo il brano nuovo, nell'ordine in
+//! cui li aveva messi ([`Queue::ricompatta`]), e un contesto nuovo li tiene.
+//!
+//! Lo shuffle mescola il contesto e non tocca la fila dell'utente; Smart
+//! Shuffle ci aggiunge brani proposti ([`Origine::Consigliata`]), uno ogni
+//! [`CONSIGLIATI_OGNI`], che spegnendolo se ne vanno.
 
 /// Come si ripete alla fine della coda.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,6 +77,55 @@ impl RepeatMode {
         }
     }
 }
+
+/// Da dove viene un brano della coda, cioè in quale parte la si vede.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Origine {
+    /// Dal contesto che suona: l'album, la playlist, la radio. «Prossimi da».
+    #[default]
+    Contesto,
+    /// Messo in coda dall'utente e non ancora sentito: «In coda».
+    Utente,
+    /// Proposto da Smart Shuffle in mezzo al contesto.
+    Consigliata,
+    /// Scelto dall'autoplay a coda finita.
+    Autoplay,
+}
+
+impl Origine {
+    /// La lettera con cui si conserva: `c`, `u`, `s`, `a`.
+    ///
+    /// Una lettera per brano e non un nome: la coda di «Tutti i brani» ne ha
+    /// decine di migliaia, e sul disco sono decine di migliaia di byte invece
+    /// di centinaia di migliaia.
+    #[must_use]
+    pub const fn lettera(self) -> char {
+        match self {
+            Self::Contesto => 'c',
+            Self::Utente => 'u',
+            Self::Consigliata => 's',
+            Self::Autoplay => 'a',
+        }
+    }
+
+    /// Il contrario di [`Self::lettera`]; `None` per una lettera sconosciuta.
+    #[must_use]
+    pub const fn da_lettera(lettera: char) -> Option<Self> {
+        match lettera {
+            'c' => Some(Self::Contesto),
+            'u' => Some(Self::Utente),
+            's' => Some(Self::Consigliata),
+            'a' => Some(Self::Autoplay),
+            _ => None,
+        }
+    }
+}
+
+/// Ogni quanti brani del contesto Smart Shuffle ne propone uno.
+///
+/// Spotify non lo dice; uno ogni tre è quel che si sente usandolo, ed è
+/// abbastanza raro da lasciare il contesto riconoscibile.
+pub const CONSIGLIATI_OGNI: usize = 3;
 
 /// Cosa deve fare il motore dopo aver chiesto alla coda di spostarsi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +164,11 @@ pub struct Tolti {
 /// La coda di riproduzione.
 ///
 /// Gli invarianti, mantenuti da ogni metodo: `order` è sempre una permutazione
-/// di `0..tracks.len()`, e `order_pos` — quando c'è — indica sempre una
-/// posizione valida dentro `order`.
+/// di `0..tracks.len()`, `order_pos` — quando c'è — indica sempre una
+/// posizione valida dentro `order`, `origini` è lunga quanto `tracks`, e i
+/// brani dell'utente stanno tutti in fila subito dopo il corrente (vedi «Due
+/// parti» in testa al modulo). Unica eccezione voluta: [`Self::play_next`],
+/// la strada piatta di «Ascolta insieme» e del successivo ritirato tardi.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Queue {
     /// Gli identificativi dei brani, nell'ordine in cui sono stati messi.
@@ -112,6 +184,10 @@ pub struct Queue {
     shuffle: bool,
     /// Come si ripete.
     repeat: RepeatMode,
+    /// Da dove viene ogni brano: allineata a `tracks`.
+    origini: Vec<Origine>,
+    /// Smart Shuffle: lo shuffle con i brani proposti in mezzo.
+    smart: bool,
 }
 
 impl Queue {
@@ -159,6 +235,50 @@ impl Queue {
     #[must_use]
     pub const fn repeat(&self) -> RepeatMode {
         self.repeat
+    }
+
+    /// Smart Shuffle è acceso.
+    #[must_use]
+    pub const fn smart(&self) -> bool {
+        self.smart
+    }
+
+    /// Da dove viene ogni brano, nell'ordine in cui suoneranno: allineata a
+    /// [`Self::in_play_order`].
+    #[must_use]
+    pub fn origini_in_play_order(&self) -> Vec<Origine> {
+        self.order.iter().map(|&i| self.origine(i)).collect()
+    }
+
+    /// Quanti brani dell'utente aspettano dopo il corrente: la parte «In coda».
+    #[must_use]
+    pub fn in_coda(&self) -> usize {
+        let Some(pos) = self.order_pos else {
+            return 0;
+        };
+        self.order
+            .iter()
+            .skip(pos.saturating_add(1))
+            .take_while(|&&i| self.origine(i) == Origine::Utente)
+            .count()
+    }
+
+    /// Le posizioni, nell'ordine in cui suoneranno, dei brani con questa
+    /// origine: dove la finestra disegna il segno di un proposto o
+    /// dell'autoplay, senza ricevere un'origine per ognuno dei brani.
+    #[must_use]
+    pub fn posizioni_di(&self, origine: Origine) -> Vec<usize> {
+        self.order
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| self.origine(i) == origine)
+            .map(|(posizione, _)| posizione)
+            .collect()
+    }
+
+    /// L'origine del brano a questo indice dell'elenco.
+    fn origine(&self, indice: usize) -> Origine {
+        self.origini.get(indice).copied().unwrap_or_default()
     }
 
     /// I brani nell'ordine in cui suoneranno.
@@ -245,24 +365,47 @@ impl Queue {
 
     // ── quel che si cambia ──────────────────────────────────────────────────
 
-    /// Sostituisce la coda e comincia dal brano indicato.
+    /// Sostituisce il contesto e comincia dal brano indicato.
     ///
     /// Con lo shuffle acceso il brano scelto va **in testa** all'ordine, non in
     /// una posizione a caso: chi clicca un brano vuole sentire quello, e poi il
     /// resto mescolato.
+    ///
+    /// Quel che l'utente aveva messo in coda e non ha ancora sentito **resta**,
+    /// subito dopo il brano scelto: come su Spotify, la coda è dell'utente e
+    /// non del disco che suonava. I proposti di Smart Shuffle e le scelte
+    /// dell'autoplay erano del contesto di prima, e se ne vanno con lui.
     pub fn play_tracks(&mut self, tracks: Vec<i64>, start: usize, seed: u64) {
         if tracks.is_empty() {
             self.clear();
             return;
         }
-        let start = start.min(tracks.len().saturating_sub(1));
-        self.order = if self.shuffle {
-            shuffled_order(tracks.len(), start, seed)
+        let pendenti: Vec<i64> = self
+            .order
+            .iter()
+            .filter(|&&i| self.origine(i) == Origine::Utente)
+            .filter_map(|&i| self.tracks.get(i))
+            .copied()
+            .collect();
+        let quanti = tracks.len();
+        let start = start.min(quanti.saturating_sub(1));
+        let base: Vec<usize> = if self.shuffle {
+            shuffled_order(quanti, start, seed)
         } else {
-            (0..tracks.len()).collect()
+            (0..quanti).collect()
         };
-        self.order_pos = Some(if self.shuffle { 0 } else { start });
+        let dove = if self.shuffle { 0 } else { start };
+        let fine = quanti.saturating_add(pendenti.len());
+        let mut order = Vec::with_capacity(fine);
+        order.extend(base.iter().take(dove.saturating_add(1)));
+        order.extend(quanti..fine);
+        order.extend(base.iter().skip(dove.saturating_add(1)));
         self.tracks = tracks;
+        self.tracks.extend(pendenti);
+        self.origini = vec![Origine::Contesto; quanti];
+        self.origini.resize(fine, Origine::Utente);
+        self.order = order;
+        self.order_pos = Some(dove);
     }
 
     /// Salta al brano che sta a questo indice nell'elenco.
@@ -271,6 +414,7 @@ impl Queue {
     pub fn play_index(&mut self, index: usize) -> Option<i64> {
         let pos = self.order.iter().position(|&i| i == index)?;
         self.order_pos = Some(pos);
+        self.dopo_lo_spostamento();
         self.current()
     }
 
@@ -285,6 +429,7 @@ impl Queue {
             return None;
         }
         self.order_pos = Some(pos);
+        self.dopo_lo_spostamento();
         self.current()
     }
 
@@ -296,26 +441,66 @@ impl Queue {
         self.remove(index);
     }
 
-    /// Accoda in fondo.
+    /// Accoda in fondo, come brani del contesto.
+    ///
+    /// La strada piatta: quella di «Ascolta insieme», dove la coda è di tutti e
+    /// non ha parti. L'utente fuori da una sessione accoda con [`Self::accoda`].
     pub fn enqueue(&mut self, ids: &[i64]) {
+        self.enqueue_come(ids, Origine::Contesto);
+    }
+
+    /// Accoda in fondo, con questa origine: l'autoplay accoda le sue scelte.
+    pub fn enqueue_come(&mut self, ids: &[i64], origine: Origine) {
         let base = self.tracks.len();
         self.tracks.extend_from_slice(ids);
+        self.origini.resize(self.tracks.len(), origine);
         self.order.extend(base..self.tracks.len());
         if self.order_pos.is_none() && !self.order.is_empty() {
             self.order_pos = Some(0);
+            self.consuma_il_corrente();
         }
     }
 
-    /// Mette subito dopo il brano corrente.
+    /// Mette subito dopo il brano corrente, come brani del contesto.
+    ///
+    /// La strada piatta, come [`Self::enqueue`]: in «Ascolta insieme», e per il
+    /// successivo ritirato tardi, che va proprio lì perché sta già suonando.
+    /// Davanti alla fila dell'utente, quindi è la sola che la rompe: chi la usa
+    /// fuori da una sessione avanza subito sul brano messo.
     pub fn play_next(&mut self, ids: &[i64]) {
-        if self.order_pos.is_none() {
-            self.enqueue(ids);
+        self.inserisci_dopo_il_corrente(ids, Origine::Contesto);
+    }
+
+    /// «Aggiungi alla coda»: in fondo alla fila dell'utente, dopo quel che ci
+    /// aveva già messo e prima del resto del contesto.
+    pub fn accoda(&mut self, ids: &[i64]) {
+        let Some(pos) = self.order_pos else {
+            self.enqueue_come(ids, Origine::Utente);
             return;
-        }
+        };
+        let dove = pos.saturating_add(1).saturating_add(self.in_coda());
+        self.inserisci(dove, ids, Origine::Utente);
+    }
+
+    /// «Riproduci dopo»: in testa alla fila dell'utente, subito dopo il corrente.
+    pub fn metti_dopo(&mut self, ids: &[i64]) {
+        self.inserisci_dopo_il_corrente(ids, Origine::Utente);
+    }
+
+    fn inserisci_dopo_il_corrente(&mut self, ids: &[i64], origine: Origine) {
+        let Some(pos) = self.order_pos else {
+            self.enqueue_come(ids, origine);
+            return;
+        };
+        self.inserisci(pos.saturating_add(1), ids, origine);
+    }
+
+    /// Mette `ids` alla posizione `dove` dell'ordine, con questa origine.
+    fn inserisci(&mut self, dove: usize, ids: &[i64], origine: Origine) {
         let base = self.tracks.len();
         self.tracks.extend_from_slice(ids);
-        let dopo = self.order_pos.map_or(0, |p| p.saturating_add(1));
-        let inserimento = dopo.min(self.order.len());
+        self.origini.resize(self.tracks.len(), origine);
+        let inserimento = dove.min(self.order.len());
         self.order
             .splice(inserimento..inserimento, base..self.tracks.len());
     }
@@ -332,6 +517,9 @@ impl Queue {
         }
         let tolto = self.order.iter().position(|&i| i == index);
         self.tracks.remove(index);
+        if index < self.origini.len() {
+            self.origini.remove(index);
+        }
         self.order.retain(|&i| i != index);
         for i in &mut self.order {
             if *i > index {
@@ -344,6 +532,10 @@ impl Queue {
             (Some(pos), _) => Some(pos.min(self.order.len().saturating_sub(1))),
             (None, _) => None,
         };
+        // Al posto del corrente tolto è scivolato il seguente, che adesso suona.
+        if tolto == self.order_pos {
+            self.consuma_il_corrente();
+        }
     }
 
     /// Toglie **ogni** occorrenza di questi brani.
@@ -392,6 +584,7 @@ impl Queue {
         }
         let spostato = self.order.remove(from);
         self.order.insert(to, spostato);
+        let era_il_corrente = self.order_pos == Some(from);
         self.order_pos = self.order_pos.map(|pos| {
             if from == pos {
                 to
@@ -406,11 +599,40 @@ impl Queue {
                 nuova.min(self.order.len().saturating_sub(1))
             }
         });
+        if !era_il_corrente {
+            self.rietichetta_lo_spostato(to, spostato);
+        }
+        self.ricompatta();
+    }
+
+    /// La parte in cui è caduto un brano trascinato, come su Spotify: dentro la
+    /// fila dell'utente — o subito prima, se la fila comincia dopo di lui — è
+    /// dell'utente; fuori, dell'utente non è più. Un proposto o una scelta
+    /// dell'autoplay che restano fuori dalla fila tengono la loro origine.
+    fn rietichetta_lo_spostato(&mut self, dove: usize, indice: usize) {
+        let Some(pos) = self.order_pos else {
+            return;
+        };
+        let origine_a = |p: usize| self.order.get(p).map(|&i| self.origine(i));
+        let in_fila = dove > pos
+            && ((dove > pos.saturating_add(1)
+                && origine_a(dove.saturating_sub(1)) == Some(Origine::Utente))
+                || (dove == pos.saturating_add(1)
+                    && origine_a(dove.saturating_add(1)) == Some(Origine::Utente)));
+        let Some(origine) = self.origini.get_mut(indice) else {
+            return;
+        };
+        if in_fila {
+            *origine = Origine::Utente;
+        } else if *origine == Origine::Utente {
+            *origine = Origine::Contesto;
+        }
     }
 
     /// Svuota tutto.
     pub fn clear(&mut self) {
         self.tracks.clear();
+        self.origini.clear();
         self.order.clear();
         self.order_pos = None;
     }
@@ -433,6 +655,7 @@ impl Queue {
             Some(pos) => pos,
             None => {
                 self.order_pos = Some(0);
+                self.dopo_lo_spostamento();
                 return self.current().map_or(Step::Stop, Step::Track);
             }
         };
@@ -444,6 +667,7 @@ impl Queue {
         } else {
             return Step::Stop;
         }
+        self.dopo_lo_spostamento();
         self.current().map_or(Step::Stop, Step::Track)
     }
 
@@ -473,6 +697,7 @@ impl Queue {
             None => return Step::Restart,
         };
         self.order_pos = Some(prima);
+        self.dopo_lo_spostamento();
         self.current().map_or(Step::Stop, Step::Track)
     }
 
@@ -482,21 +707,157 @@ impl Queue {
     /// torna quello dell'elenco, e la posizione si ritrova lì dov'è il brano
     /// corrente. In nessuno dei due casi cambia quel che si sta sentendo — che è
     /// il punto: lo shuffle riguarda il dopo, non l'adesso.
+    ///
+    /// La fila dell'utente non si mescola: resta subito dopo il corrente, e si
+    /// mescola il resto. Spegnere lo shuffle spegne anche Smart Shuffle, e i
+    /// suoi proposti se ne vanno.
     pub fn toggle_shuffle(&mut self, seed: u64) {
-        let corrente = self.current_index().unwrap_or(0);
-        if self.shuffle {
-            self.shuffle = false;
-            self.order = (0..self.tracks.len()).collect();
-            self.order_pos = if self.tracks.is_empty() {
-                None
-            } else {
-                Some(corrente.min(self.tracks.len().saturating_sub(1)))
-            };
-        } else {
-            self.shuffle = true;
-            self.order = shuffled_order(self.tracks.len(), corrente, seed);
-            self.order_pos = if self.order.is_empty() { None } else { Some(0) };
+        if self.tracks.is_empty() {
+            self.shuffle = !self.shuffle;
+            self.smart = false;
+            return;
         }
+        if self.shuffle {
+            self.spegni_smart();
+        }
+        let corrente = self.current_index().unwrap_or(0);
+        let fila: Vec<usize> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&i| i != corrente && self.origine(i) == Origine::Utente)
+            .collect();
+        let resto: Vec<usize> = if self.shuffle {
+            (0..self.tracks.len())
+                .filter(|&i| i != corrente && self.origine(i) != Origine::Utente)
+                .collect()
+        } else {
+            shuffled_order(self.tracks.len(), corrente, seed)
+                .into_iter()
+                .skip(1)
+                .filter(|&i| self.origine(i) != Origine::Utente)
+                .collect()
+        };
+        let (prima, dopo): (Vec<usize>, Vec<usize>) = if self.shuffle {
+            resto.into_iter().partition(|&i| i < corrente)
+        } else {
+            (Vec::new(), resto)
+        };
+        self.shuffle = !self.shuffle;
+        self.order_pos = Some(prima.len());
+        let mut order = prima;
+        order.push(corrente);
+        order.extend(fila);
+        order.extend(dopo);
+        self.order = order;
+    }
+
+    /// Accende Smart Shuffle: lo shuffle, con `consigliati` in mezzo al
+    /// contesto, uno ogni [`CONSIGLIATI_OGNI`] brani dopo la fila dell'utente.
+    ///
+    /// I proposti li sceglie chi ha la libreria; qui si decide solo dove vanno.
+    /// Se ce n'erano già, quelli non ancora sentiti lasciano il posto ai nuovi.
+    pub fn accendi_smart(&mut self, consigliati: &[i64], seed: u64) {
+        if !self.shuffle {
+            self.toggle_shuffle(seed);
+        }
+        self.togli_i_consigliati();
+        self.smart = true;
+        let Some(pos) = self.order_pos else {
+            return;
+        };
+        let mut dove = pos.saturating_add(1).saturating_add(self.in_coda());
+        for &id in consigliati {
+            dove = dove.saturating_add(CONSIGLIATI_OGNI);
+            if dove > self.order.len() {
+                break;
+            }
+            self.inserisci(dove, &[id], Origine::Consigliata);
+            dove = dove.saturating_add(1);
+        }
+    }
+
+    /// Spegne Smart Shuffle, lasciando acceso lo shuffle: i proposti non
+    /// ancora sentiti se ne vanno.
+    pub fn spegni_smart(&mut self) {
+        self.smart = false;
+        self.togli_i_consigliati();
+    }
+
+    /// Toglie i proposti di Smart Shuffle che devono ancora suonare.
+    fn togli_i_consigliati(&mut self) {
+        let Some(pos) = self.order_pos else {
+            return;
+        };
+        let mut via: Vec<usize> = self
+            .order
+            .iter()
+            .skip(pos.saturating_add(1))
+            .copied()
+            .filter(|&i| self.origine(i) == Origine::Consigliata)
+            .collect();
+        // Dall'ultimo indice al primo: `remove` ricompatta quelli che seguono.
+        via.sort_unstable_by(|a, b| b.cmp(a));
+        for indice in via {
+            self.remove(indice);
+        }
+    }
+
+    // ── le due parti ────────────────────────────────────────────────────────
+
+    /// Dopo che il corrente è cambiato: vedi «Due parti» in testa al modulo.
+    fn dopo_lo_spostamento(&mut self) {
+        self.consuma_il_corrente();
+        self.ricompatta();
+    }
+
+    /// Un brano dell'utente che diventa il corrente è sentito: torna del
+    /// contesto. «In coda» è quel che manca, come su Spotify.
+    fn consuma_il_corrente(&mut self) {
+        let Some(indice) = self.current_index() else {
+            return;
+        };
+        if let Some(origine) = self.origini.get_mut(indice)
+            && *origine == Origine::Utente
+        {
+            *origine = Origine::Contesto;
+        }
+    }
+
+    /// Rimette in fila, subito dopo il corrente, i brani dell'utente che non
+    /// ci sono: chi ha saltato avanti o è tornato indietro li ritrova dopo il
+    /// brano nuovo, nell'ordine in cui li aveva messi.
+    fn ricompatta(&mut self) {
+        let Some(pos) = self.order_pos else {
+            return;
+        };
+        if !self.origini.contains(&Origine::Utente) {
+            return;
+        }
+        let Some(&corrente) = self.order.get(pos) else {
+            return;
+        };
+        let mut prima = Vec::with_capacity(pos);
+        let mut fila = Vec::new();
+        let mut dopo = Vec::with_capacity(self.order.len().saturating_sub(pos));
+        for (passo, &indice) in self.order.iter().enumerate() {
+            if passo == pos {
+                continue;
+            }
+            if self.origine(indice) == Origine::Utente {
+                fila.push(indice);
+            } else if passo < pos {
+                prima.push(indice);
+            } else {
+                dopo.push(indice);
+            }
+        }
+        self.order_pos = Some(prima.len());
+        let mut order = prima;
+        order.push(corrente);
+        order.extend(fila);
+        order.extend(dopo);
+        self.order = order;
     }
 
     /// Passa al modo di ripetizione successivo, e lo restituisce.
@@ -521,6 +882,8 @@ impl Queue {
             order_pos: self.order_pos,
             shuffle: self.shuffle,
             repeat: self.repeat,
+            origini: self.origini.clone(),
+            smart: self.smart,
         }
     }
 
@@ -540,6 +903,8 @@ impl Queue {
             order_pos,
             shuffle,
             repeat,
+            origini,
+            smart,
         } = snapshot;
         let valido = order.len() == tracks.len() && {
             let mut visti = vec![false; tracks.len()];
@@ -557,13 +922,25 @@ impl Queue {
             (0..tracks.len()).collect()
         };
         let order_pos = order_pos.filter(|&p| p < order.len());
-        Self {
+        // Le origini: una versione di prima non le scrive, e una lunghezza che
+        // non torna è una coda scritta male. Tutto contesto, cioè la coda
+        // piatta di prima.
+        let origini = if origini.len() == tracks.len() {
+            origini
+        } else {
+            vec![Origine::Contesto; tracks.len()]
+        };
+        let mut coda = Self {
             tracks,
             order,
             order_pos,
             shuffle,
             repeat,
-        }
+            origini,
+            smart: smart && shuffle,
+        };
+        coda.dopo_lo_spostamento();
+        coda
     }
 }
 
@@ -584,6 +961,11 @@ pub struct QueueSnapshot {
     pub shuffle: bool,
     /// Come si ripeteva.
     pub repeat: RepeatMode,
+    /// Da dove veniva ogni brano, allineata a `tracks`. Vuota — una versione
+    /// di prima — vuol dire tutto contesto.
+    pub origini: Vec<Origine>,
+    /// Smart Shuffle era acceso.
+    pub smart: bool,
 }
 
 /// Una permutazione di `0..len` che comincia da `first`.
@@ -970,6 +1352,7 @@ mod prove {
             order_pos: Some(2),
             shuffle: true,
             repeat: RepeatMode::All,
+            ..QueueSnapshot::default()
         });
         assert_eq!(ripresa.in_play_order(), vec![1, 2, 3]);
         assert_eq!(ripresa.current(), Some(3));
@@ -983,6 +1366,7 @@ mod prove {
             order_pos: Some(7),
             shuffle: false,
             repeat: RepeatMode::Off,
+            ..QueueSnapshot::default()
         });
         assert_eq!(ripresa.position(), None);
         assert_eq!(ripresa.current(), None);
@@ -999,5 +1383,279 @@ mod prove {
         q.reorder(0, 1);
         q.toggle_shuffle(1);
         assert!(q.is_empty());
+    }
+
+    // ── le due parti ────────────────────────────────────────────────────────
+
+    use Origine::{Consigliata, Contesto, Utente};
+
+    /// Quel che deve valere dopo ogni gesto: vedi «Due parti».
+    fn invarianti(q: &Queue, dopo: &str) {
+        let mut visti = q.order.clone();
+        visti.sort_unstable();
+        assert_eq!(
+            visti,
+            (0..q.tracks.len()).collect::<Vec<_>>(),
+            "permutazione, dopo {dopo}"
+        );
+        assert_eq!(
+            q.origini.len(),
+            q.tracks.len(),
+            "origini allineate, dopo {dopo}"
+        );
+        if let Some(pos) = q.order_pos {
+            assert!(pos < q.order.len(), "posizione valida, dopo {dopo}");
+            let origini = q.origini_in_play_order();
+            assert_ne!(
+                origini.get(pos),
+                Some(&Utente),
+                "il corrente è sentito, dopo {dopo}"
+            );
+            let utenti = origini.iter().filter(|o| **o == Utente).count();
+            assert_eq!(
+                q.in_coda(),
+                utenti,
+                "la fila dell'utente subito dopo il corrente, dopo {dopo}"
+            );
+        } else {
+            assert!(
+                q.tracks.is_empty() || !q.origini.contains(&Utente),
+                "nessun corrente, dopo {dopo}"
+            );
+        }
+    }
+
+    #[test]
+    fn accodare_mette_in_fila_dopo_il_corrente_e_prima_del_contesto() {
+        let mut q = coda(4);
+        q.accoda(&[10]);
+        q.accoda(&[11]);
+        assert_eq!(q.in_play_order(), vec![1, 10, 11, 2, 3, 4]);
+        assert_eq!(q.in_coda(), 2);
+        // «Riproduci dopo» va in testa alla fila.
+        q.metti_dopo(&[12]);
+        assert_eq!(q.in_play_order(), vec![1, 12, 10, 11, 2, 3, 4]);
+        assert_eq!(q.in_coda(), 3);
+        invarianti(&q, "accoda");
+        // Sentiti, se ne vanno da «In coda».
+        q.advance(true);
+        assert_eq!(q.current(), Some(12));
+        assert_eq!(q.in_coda(), 2);
+        q.advance(true);
+        q.advance(true);
+        assert_eq!(q.current(), Some(11));
+        assert_eq!(q.in_coda(), 0);
+        assert_eq!(q.peek_next(), Some(2));
+        invarianti(&q, "avanti");
+    }
+
+    #[test]
+    fn un_contesto_nuovo_tiene_la_fila_dell_utente() {
+        let mut q = coda(3);
+        q.accoda(&[10, 11]);
+        q.play_tracks(vec![20, 21, 22], 1, 0);
+        assert_eq!(q.current(), Some(21));
+        assert_eq!(q.in_play_order(), vec![20, 21, 10, 11, 22]);
+        assert_eq!(q.in_coda(), 2);
+        invarianti(&q, "contesto nuovo");
+        // Con lo shuffle: il brano scelto, la fila, poi il resto mescolato.
+        let mut q = coda(3);
+        q.toggle_shuffle(1);
+        q.accoda(&[10]);
+        q.play_tracks((20..30).collect(), 4, 9);
+        let ordine = q.in_play_order();
+        assert_eq!(ordine.first(), Some(&24));
+        assert_eq!(ordine.get(1), Some(&10));
+        invarianti(&q, "contesto nuovo mescolato");
+    }
+
+    #[test]
+    fn saltare_avanti_o_tornare_indietro_ritrova_la_fila_dopo_il_brano_nuovo() {
+        let mut q = coda(5);
+        q.accoda(&[10, 11]);
+        // Un tocco su un brano del contesto più in là.
+        q.play_at(4);
+        assert_eq!(q.current(), Some(3));
+        assert_eq!(q.in_play_order(), vec![1, 2, 3, 10, 11, 4, 5]);
+        invarianti(&q, "salto avanti");
+        // Indietro: la fila resta subito dopo.
+        assert_eq!(q.previous(0), Step::Track(2));
+        assert_eq!(q.peek_next(), Some(10));
+        invarianti(&q, "indietro");
+    }
+
+    #[test]
+    fn lo_shuffle_non_mescola_la_fila_dell_utente() {
+        let mut q = coda(20);
+        q.accoda(&[100, 101, 102]);
+        q.toggle_shuffle(77);
+        let ordine = q.in_play_order();
+        assert_eq!(ordine.get(..4), Some(&[1, 100, 101, 102][..]));
+        assert_eq!(q.in_coda(), 3);
+        invarianti(&q, "shuffle acceso");
+        q.toggle_shuffle(77);
+        assert_eq!(q.in_play_order().get(..4), Some(&[1, 100, 101, 102][..]));
+        invarianti(&q, "shuffle spento");
+    }
+
+    #[test]
+    fn trascinare_dentro_o_fuori_dalla_fila_cambia_la_parte() {
+        let mut q = coda(5);
+        q.accoda(&[10, 11]);
+        // [1, 10, 11, 2, 3, 4, 5]: il 4 trascinato fra 10 e 11 diventa dell'utente.
+        q.reorder(5, 2);
+        assert_eq!(q.in_play_order(), vec![1, 10, 4, 11, 2, 3, 5]);
+        assert_eq!(q.in_coda(), 3);
+        // Il 10 portato in fondo esce dalla fila.
+        q.reorder(1, 6);
+        assert_eq!(q.in_coda(), 2);
+        assert_eq!(q.origini_in_play_order().last(), Some(&Contesto));
+        invarianti(&q, "trascina");
+    }
+
+    #[test]
+    fn smart_shuffle_mette_un_proposto_ogni_tre_e_spento_li_toglie() {
+        let mut q = coda(10);
+        q.accoda(&[50]);
+        q.accendi_smart(&[90, 91, 92, 93], 3);
+        assert!(q.smart() && q.shuffle());
+        let origini = q.origini_in_play_order();
+        assert_eq!(origini.get(1), Some(&Utente));
+        // Dopo la fila, tre del contesto e poi un proposto.
+        assert_eq!(
+            origini.get(2..6),
+            Some(&[Contesto, Contesto, Contesto, Consigliata][..])
+        );
+        assert_eq!(origini.iter().filter(|o| **o == Consigliata).count(), 3);
+        invarianti(&q, "smart");
+        q.spegni_smart();
+        assert!(!q.smart() && q.shuffle());
+        assert!(!q.origini_in_play_order().contains(&Consigliata));
+        assert_eq!(q.len(), 11);
+        invarianti(&q, "smart spento");
+        // Spegnere lo shuffle spegne anche Smart Shuffle.
+        q.accendi_smart(&[90], 3);
+        q.toggle_shuffle(3);
+        assert!(!q.smart() && !q.shuffle());
+        assert!(!q.origini_in_play_order().contains(&Consigliata));
+    }
+
+    #[test]
+    fn una_coda_di_prima_senza_origini_e_tutta_contesto() {
+        let ripresa = Queue::restore(QueueSnapshot {
+            tracks: vec![1, 2, 3],
+            order: vec![0, 1, 2],
+            order_pos: Some(0),
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            ..QueueSnapshot::default()
+        });
+        assert_eq!(ripresa.origini_in_play_order(), vec![Contesto; 3]);
+        // Lunghe sbagliate: lo stesso.
+        let storta = Queue::restore(QueueSnapshot {
+            tracks: vec![1, 2, 3],
+            order: vec![0, 1, 2],
+            order_pos: Some(0),
+            origini: vec![Utente],
+            smart: true,
+            ..QueueSnapshot::default()
+        });
+        assert_eq!(storta.in_coda(), 0);
+        // Smart Shuffle senza shuffle non esiste.
+        assert!(!storta.smart());
+        // E una coda con la fila si ritrova uguale.
+        let mut q = coda(4);
+        q.accoda(&[9]);
+        q.accendi_smart(&[8], 1);
+        assert_eq!(Queue::restore(q.snapshot()), q);
+    }
+
+    #[test]
+    fn togliere_il_corrente_consuma_il_seguente_dell_utente() {
+        let mut q = coda(3);
+        q.accoda(&[10, 11]);
+        q.remove_at(0);
+        assert_eq!(q.current(), Some(10));
+        assert_eq!(q.in_coda(), 1);
+        invarianti(&q, "togli il corrente");
+    }
+
+    #[test]
+    fn mille_gesti_a_caso_tengono_gli_invarianti() {
+        // Senza dipendenze: lo stesso generatore dello shuffle, con un seme.
+        for seme in 0..40_u64 {
+            let mut stato = seme;
+            let mut q = Queue::new();
+            for passo in 0..250 {
+                let r = prossimo(&mut stato);
+                let n = u64::try_from(q.len()).unwrap_or(0).saturating_add(1);
+                let a = usize::try_from(prossimo(&mut stato) % n).unwrap_or(0);
+                let b = usize::try_from(prossimo(&mut stato) % n).unwrap_or(0);
+                let id = i64::try_from(r % 50).unwrap_or(1).saturating_add(1);
+                let gesto = match r % 16 {
+                    0 => {
+                        q.play_tracks((1..=8).map(|x| x * id).collect(), a % 8, r);
+                        "play_tracks"
+                    }
+                    1 | 2 => {
+                        q.accoda(&[id]);
+                        "accoda"
+                    }
+                    3 => {
+                        q.metti_dopo(&[id, id + 1]);
+                        "metti_dopo"
+                    }
+                    4 => {
+                        q.enqueue_come(&[id], Origine::Autoplay);
+                        "autoplay"
+                    }
+                    5 => {
+                        q.advance(r.is_multiple_of(2));
+                        "advance"
+                    }
+                    6 => {
+                        q.previous(r % 5000);
+                        "previous"
+                    }
+                    7 => {
+                        q.play_at(a);
+                        "play_at"
+                    }
+                    8 => {
+                        q.remove_at(a);
+                        "remove_at"
+                    }
+                    9 => {
+                        q.reorder(a, b);
+                        "reorder"
+                    }
+                    10 => {
+                        q.toggle_shuffle(r);
+                        "toggle_shuffle"
+                    }
+                    11 => {
+                        q.accendi_smart(&[id, id + 7], r);
+                        "accendi_smart"
+                    }
+                    12 => {
+                        q.spegni_smart();
+                        "spegni_smart"
+                    }
+                    13 => {
+                        q.remove_tracks(&[id]);
+                        "remove_tracks"
+                    }
+                    14 => {
+                        q.cycle_repeat();
+                        "cycle_repeat"
+                    }
+                    _ => {
+                        q = Queue::restore(q.snapshot());
+                        "restore"
+                    }
+                };
+                invarianti(&q, &format!("{gesto} (seme {seme}, passo {passo})"));
+            }
+        }
     }
 }

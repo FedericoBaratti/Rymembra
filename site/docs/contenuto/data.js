@@ -16,7 +16,7 @@
           table: {
             head: ["Path in the data folder", "Contents"],
             rows: [
-              ["`rymembra.db` (+ `-wal`, `-shm`)", "The library: SQLite, schema version 42"],
+              ["`rymembra.db` (+ `-wal`, `-shm`)", "The library: SQLite, schema version 45"],
               ["`rymembra.db.schema-NNN.bak`", "Copy taken before a migration (last two kept; on the phone removed after the first successful start)"],
               ["`rymembra.db.schema-NNN.ripristinata.bak`", "A copy that “Go back to the copy from before the update” has already used, renamed so the next update makes a new one (kept until removed by hand)"],
               ["`rymembra.db.messa-da-parte.bak`", "The library set aside by “Go back to the copy from before the update” (kept until removed by hand)"],
@@ -64,7 +64,7 @@
     },
     {
       id: "schema",
-      title: "The schema (version 42)",
+      title: "The schema (version 45)",
       src: ["core/rymembra-app/src/db/schema", "core/rymembra-app/src/db/schema/001_baseline.sql", "core/rymembra-app/src/db/schema/026_brani_di_catalogo.sql", "core/rymembra-app/src/db/schema/030_libreria_leggera.sql", "core/rymembra-app/src/db/schema/035_insieme.sql", "core/rymembra-app/src/db/schema/036_nuvola.sql", "core/rymembra-app/src/db/schema/037_nuvola_app.sql"],
       body: [
         "Times are milliseconds since the epoch, durations milliseconds. There are no views. The central table is `tracks`; almost everything else hangs off `tracks.id` (with `ON DELETE CASCADE`) or off a stable key.",
@@ -100,7 +100,13 @@
               ["`tracks_fts`", "FTS5 external-content index on title, artist, album, album_artist, genre; tokenizer `unicode61 remove_diacritics 2`"],
               ["`cover_art`", "One row per stored cover: `hash`, size, `source`"],
               ["`albums`, `artists`", "Aggregates rebuilt from `tracks` — see [Albums](#albums)"],
-              ["`playlists`, `playlist_tracks`", "`playlist_key` UNIQUE, smart `rules` as JSON; members keyed by `(playlist_id, position)`"],
+              ["`playlists`, `playlist_tracks`", "`playlist_key` UNIQUE, smart `rules` as JSON, `cover_art_hash` (the playlist's own cover, set by hand), `cartella` (the key of its playlist folder, NULL = the root, no foreign key so the way back can drop it — migration 044); members keyed by `(playlist_id, position)`"],
+              ["`playlist_cartelle`", "Playlist folders (migration 044): a random `chiave`, `nome`, `at_ms`, `tolta`. Flat — a folder holds playlists, not folders. A deleted folder stays as a tombstone (`tolta = 1`) so sync carries the deletion; its playlists go back to the root"],
+              ["`raccolta_fissati`", "Items pinned to the top of the phone's Library (migration 044): `(tipo, chiave)` — `playlist` by `playlist_key`, `cartella_playlist`, `album` by `album_key`, `artista` by name, `preferiti` — `fissato` (0 is an «unpin» kept as a tombstone) and `at_ms`. «Favorites» is born pinned with `at_ms = 0`, so any real choice, here or on another device, wins over it. At most 20 shown; one that leads nowhere here is hidden, not deleted. Deleting a playlist writes its unpin; renaming moves the pin to the new key in the same transaction"],
+              ["`raccolte_scaricate`", "Collections with «Download» on, on this device (migration 045): `(tipo, chiave)` — `playlist` by `playlist_key`, `album` by `album_key`, `preferiti` with the empty key — and `at_ms`. A smart playlist is refused. Renaming a playlist moves it in the same transaction; deleting one removes it, and «Undo» puts it back. Local only"],
+              ["`file_scaricati`", "The files written for those collections (migration 045): `percorso` (the key), `dispositivo` and `id_remoto` of the track they came from, `dimensione` and `modificato_ms` as written. A file is removed only when no collection holds its track, the other device still has it, it is unchanged and it has no plays here; otherwise the row is just forgotten. «Download here» files are never in it. Local only"],
+              ["`contesti_ascoltati`", "Where music was started from — album, playlist (by `id`), artist, Favorites, disk folder — and when last (migration 044): the recent tiles on the phone's Home and the «Recents» order of its Library. Local only; a trigger removes the context of a deleted playlist"],
+              ["`lontano_cataloghi`, `lontano_secchi`, `lontano_brani`, `dispositivi_posta`", "The single library (migration 043): per linked device, the catalog state, the 500-id buckets with their last fingerprint, what a mirror row (`lontano://<key>/<id>`) has more than a real one, and the mail waiting for an owner who does not answer (a rating, a like, a corrected lyric). `tracks.copia_di` says which row stands for a group of copies in «All»"],
               ["`play_history`", "One row per counted listen; `played_at` is the start; UNIQUE `(track_id, played_at)`; `source` local/spotify"],
               ["`settings`", "Key/value preferences — see [Settings](#settings-store)"],
               ["`sync_tombstones`, `sync_ascolti`, `sync_dispositivi`, `sync_sequenza`, `sync_posizioni`", "Device sync state — see [Sync](#sync)"],
@@ -131,7 +137,7 @@
       title: "Migrations and the pre-migration copy",
       src: ["core/rymembra-app/src/db/migrations.rs", "core/rymembra-app/src/db/mod.rs", "core/rymembra-app/src/db/manutenzione.rs", "CHANGELOG.md"],
       body: [
-        "`MIGRATIONS` is an ordered list of 42 `Migration { version, name, sql, ricostruisce }`, each SQL file embedded with `include_str!`. `LATEST_VERSION` is computed from the list in a `const` block; a test checks that versions are consecutive from 1 and that every `.sql` file is listed.",
+        "`MIGRATIONS` is an ordered list of 45 `Migration { version, name, sql, ricostruisce }`, each SQL file embedded with `include_str!`. `LATEST_VERSION` is computed from the list in a `const` block; a test checks that versions are consecutive from 1 and that every `.sql` file is listed.",
         { h: "Forward only" },
         "There are no down migrations. A database whose `user_version` is greater than `LATEST_VERSION` is refused with `db.versionAhead` (fatal) rather than opened with queries that ignore half its columns. Going back to an older Rymembra means restoring the copy below.",
         { h: "One transaction per migration" },

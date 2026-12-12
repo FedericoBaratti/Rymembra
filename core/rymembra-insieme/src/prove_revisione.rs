@@ -290,6 +290,51 @@ fn inoltra_non_ruba_il_gettone_di_un_file_dell_host() {
     assert_eq!(byte, contenuto);
 }
 
+#[test]
+fn chi_ospita_manda_la_copia_leggera_a_chi_la_chiede_e_il_file_agli_altri() {
+    let (host_rete, _eventi, indirizzo) = host(Tempi::default());
+    let (membro, _eventi_membro) = vera(Tempi::default());
+    let cartella = Cartella::nuova("revisione-copia");
+    let contenuto = byte_di_prova(1_000);
+    let copia = vec![9_u8; 300];
+    let (con_copia, senza) = (Gettone([4; 16]), Gettone([5; 16]));
+    let mut file = cartella.file("con-copia.flac", &contenuto);
+    file.brano = Some(7);
+    host_rete.servi(con_copia, file);
+    host_rete.servi(senza, cartella.file("senza.flac", &contenuto));
+    let per_il_copiatore = copia.clone();
+    host_rete.fornisci_copie(std::sync::Arc::new(
+        move |file: &crate::FileServito, da, quanti| {
+            // Solo i file con la loro riga: un brano che non si copia.
+            file.brano?;
+            let da = usize::try_from(da).ok()?.min(per_il_copiatore.len());
+            let fine = da
+                .saturating_add(usize::try_from(quanti).ok()?)
+                .min(per_il_copiatore.len());
+            Some((per_il_copiatore[da..fine].to_vec(), 300))
+        },
+    ));
+    host_rete.pari(vec![membro.pubblica()], Vec::new());
+    ammetti(&host_rete, &[membro.pubblica()]);
+    let lettore = membro.lettore(Dove::Lan(indirizzo), host_rete.pubblica());
+    let mai = || false;
+
+    let letta = lettore
+        .pezzo_scelto(&con_copia, 100, 1_000, true, &mai)
+        .expect("la copia");
+    assert_eq!(letta, (vec![9_u8; 200], 300, true));
+    // Chi non la chiede ha il file, anche se la copia c'è.
+    let letta = lettore
+        .pezzo_scelto(&con_copia, 0, 1_000, false, &mai)
+        .expect("il file");
+    assert_eq!(letta, (contenuto.clone(), 1_000, false));
+    // Chiesta, ma il copiatore non la dà: il file, e lo si dice.
+    let letta = lettore
+        .pezzo_scelto(&senza, 0, 1_000, true, &mai)
+        .expect("il file al posto della copia");
+    assert_eq!(letta, (contenuto, 1_000, false));
+}
+
 // ── 4. la coda d'uscita ────────────────────────────────────────────────────
 
 /// Un capo grezzo fidato con una connessione di lettura, e un file da
@@ -334,6 +379,7 @@ fn chi_non_legge_le_risposte_non_fa_accumulare_piu_di_otto_mega() {
             gettone,
             da: u64::from(i) * DUE_MEGA,
             quanti: DUE_MEGA,
+            leggera: false,
         });
     }
     std::thread::sleep(Duration::from_millis(500));
@@ -394,6 +440,7 @@ fn una_terza_connessione_di_lettura_manda_via_quella_ferma_e_non_quella_che_lavo
             gettone,
             da: u64::from(i) * DUE_MEGA,
             quanti: DUE_MEGA,
+            leggera: false,
         });
     }
     std::thread::sleep(Duration::from_millis(300));
@@ -793,6 +840,7 @@ fn la_revoca_ferma_anche_i_dati_gia_in_coda() {
             gettone,
             da: u64::from(i) * DUE_MEGA,
             quanti: DUE_MEGA,
+            leggera: false,
         });
     }
     std::thread::sleep(Duration::from_millis(500));

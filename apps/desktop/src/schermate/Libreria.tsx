@@ -356,18 +356,12 @@ export function testaLibreria({
   vista,
   numeri,
   cartelle,
-  playlist = 0,
   ordinamento,
 }: {
   vista: VistaLibreria;
   numeri: Avvio["numeri"] | undefined;
   /** Quante cartelle si sorvegliano. */
   cartelle: number;
-  /**
-   * Quante playlist ci sono: le conta solo la pillola Playlist del telefono,
-   * l'unica pagina che ne è l'elenco.
-   */
-  playlist?: number | undefined;
   /** Solo sui Brani, l'unica vista che si ordina. */
   ordinamento?: { etichetta: string; onApri: (e: React.MouseEvent) => void } | undefined;
 }) {
@@ -380,7 +374,8 @@ export function testaLibreria({
     // punto potrebbe non essere ancora stato costruito.
     cartelle: [t("nav.folders"), t("page.folders.sub", { n: cartelle })],
     preferiti: [t("nav.favorites"), t("page.library.liked", { n: numeri?.liked ?? 0 })],
-    playlist: [t("playlist.group"), t("page.library.playlists", { n: playlist })],
+    // La lista unica del telefono: di tutto un po', e si conta quel che si ascolta.
+    raccolta: [t("nav.library"), t("page.library.inLibrary", { n: numeri?.tracks ?? 0 })],
   };
   const [titolo, sotto] = titoli[vista];
   return {

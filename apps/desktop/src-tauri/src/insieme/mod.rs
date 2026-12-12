@@ -36,9 +36,12 @@
 mod fasi;
 mod fiducia;
 mod filo;
-mod flusso;
+// Visibile nel crate per il banco di prova dello streaming
+// (`riproduzione/banco.rs`), che mette una linea finta sotto `DaPari`.
+pub(crate) mod flusso;
 mod gesti;
 mod ipc;
+mod offerte;
 mod preparazione;
 mod segui;
 pub mod strada;
@@ -64,6 +67,8 @@ pub use ipc::{
     AssociazioneIpc, AvvisoIpc, FaseIpc, FidatoIpc, InsiemeNelLettore, InvitoIpc, PersonaIpc,
     ProprietarioIpc, RichiestaIpc, SessioneIpc, SincroniaIpc, StatoInsiemeIpc, VicinoIpc,
 };
+#[cfg(mobile)]
+pub use offerte::senza_aspettare;
 pub use strada::{Gesto, Instradato, Regola, Ruolo, VociCreate};
 
 /// Quanto un comando aspetta il filo della sessione.
@@ -259,7 +264,9 @@ pub fn ruolo(app: &Nucleo) -> Ruolo {
 ///
 /// Per [`Regola::LocaleConVoci`] i brani di libreria diventano voci della
 /// sessione qui, prima che il comando li metta in coda: il comando prosegue
-/// con le maniglie al posto degli id. Per [`Regola::Inoltra`] (fase 2) il
+/// con le maniglie al posto degli id. Un brano che sta solo sul dispositivo di
+/// un membro lo offre lui, e il gesto aspetta la sua risposta: vedi
+/// `offerte`. Per [`Regola::Inoltra`] (fase 2) il
 /// gesto diventa una o più azioni per l'host ([`gesti::traduci`]), che il filo
 /// della sessione manda: il comando torna subito, senza aspettare l'esito —
 /// `pausa` gira sul filo della finestra.
@@ -268,12 +275,16 @@ pub fn instrada(app: &Nucleo, gesto: &Gesto) -> Instradato {
     match strada::regola(ruolo(app), gesto) {
         Regola::Locale => Instradato::Locale,
         Regola::LocaleConVoci => {
-            let ids: &[i64] = match gesto {
-                Gesto::Suona { ids, .. } | Gesto::Accoda { ids } | Gesto::Dopo { ids } => ids,
-                _ => &[],
+            let (ids, suona): (&[i64], Option<usize>) = match gesto {
+                Gesto::Suona { ids, da } => (ids, Some(*da)),
+                Gesto::Accoda { ids } | Gesto::Dopo { ids } => (ids, None),
+                _ => (&[], None),
             };
-            match crate::riproduzione::insieme::voci_da_libreria(app, ids) {
-                Ok(voci) => Instradato::ConVoci(voci),
+            match offerte::voci_di_chi_ospita(app, ids, suona) {
+                Ok(Some(voci)) => Instradato::ConVoci(voci),
+                // Superato mentre aspettava i brani di un membro: il comando
+                // torna senza fare niente, come per un gesto fatto altrove.
+                Ok(None) => Instradato::Inoltrato,
                 Err(err) => Instradato::Rifiutato(err),
             }
         }
@@ -290,9 +301,12 @@ pub fn instrada(app: &Nucleo, gesto: &Gesto) -> Instradato {
 /// Chi segue: il gesto tradotto e affidato al filo della sessione.
 ///
 /// Lo specchio si legge qui, senza lucchetti in mano (è la regola di
-/// `instrada`), e i brani da aggiungere si descrivono qui: `brani_di_questo`
-/// legge il database e il disco, e i comandi che aggiungono girano già in
-/// disparte, mentre il filo della sessione deve restare libero per le ancore.
+/// `instrada`), e i brani da aggiungere si descrivono qui:
+/// `brani_per_la_sessione` legge il database e il disco, e i comandi che
+/// aggiungono girano già in disparte, mentre il filo della sessione deve
+/// restare libero per le ancore. Sempre qui si riconoscono i brani di chi
+/// ospita fra le righe della libreria unica, con la sua chiave: così un «no»
+/// (brani solo di un terzo dispositivo) torna subito alla finestra.
 fn inoltra(app: &Nucleo, gesto: &Gesto) -> Instradato {
     let Some(stato) = app.try_state::<StatoInsieme>() else {
         return Instradato::Rifiutato(AppError::new(ErrorCode::InternalAborted {
@@ -315,7 +329,14 @@ fn inoltra(app: &Nucleo, gesto: &Gesto) -> Instradato {
             Instradato::Inoltrato
         }
         Ok(gesti::Traduzione::Aggiungi { ids, dove, suona }) => {
-            match crate::riproduzione::insieme::brani_di_questo(app, &ids) {
+            let per = *stato
+                .comune
+                .chi_ospita
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let chiave = per.map(|chiave| chiave.in_testo());
+            match crate::riproduzione::insieme::brani_per_la_sessione(app, &ids, chiave.as_deref())
+            {
                 // Non è rimasto niente da aggiungere (righe sparite, file che
                 // non si leggono): un no, invece di un gesto che non fa niente.
                 Ok(brani) if brani.is_empty() => {
@@ -325,9 +346,19 @@ fn inoltra(app: &Nucleo, gesto: &Gesto) -> Instradato {
                 }
                 Ok(brani) => {
                     // Parte solo il brano cliccato: se è lui che manca, gli
-                    // altri si aggiungono e basta (vedi `gesti::traduci`).
-                    let suona = suona && brani.first().map(|b| b.track_id) == ids.first().copied();
-                    let _ = stato.posta.send(Posta::Aggiungi { brani, dove, suona });
+                    // altri si aggiungono e basta (vedi `gesti::traduci`). Si
+                    // confronta la riga chiesta, non quella che entra: una
+                    // riga della libreria unica entra con la copia di qui o
+                    // con l'id di chi ospita.
+                    let suona =
+                        suona && brani.first().map(|(chiesta, _)| *chiesta) == ids.first().copied();
+                    let brani = brani.into_iter().map(|(_, brano)| brano).collect();
+                    let _ = stato.posta.send(Posta::Aggiungi {
+                        brani,
+                        dove,
+                        suona,
+                        per,
+                    });
                     Instradato::Inoltrato
                 }
                 Err(err) => Instradato::Rifiutato(err),

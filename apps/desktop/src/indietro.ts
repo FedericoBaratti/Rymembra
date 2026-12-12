@@ -4,8 +4,9 @@
  * Su Android Indietro è il gesto più usato dopo il tocco, e vuol dire quel che
  * sul computer vuol dire Escape: chiudi quel che è aperto, un livello alla
  * volta. Per questo la sua strada è la stessa — la scala di `tastiera.ts` —
- * con davanti quel che solo il telefono ha, come il cassetto della
- * navigazione.
+ * con davanti quel che solo il telefono ha: i fogli dal basso, il pannello
+ * laterale (`parti/PannelloLaterale.tsx`), e dopo la scala la risalita fra le
+ * schede (`passoIndietroTelefono` in `schedeTelefono.ts`).
  *
  * L'attività Kotlin (`MainActivity.kt`) chiama `window.rymembraIndietro()` e
  * guarda la risposta: `true` se qualcosa si è chiuso; `false` se non c'era

@@ -298,6 +298,60 @@ fn si_ritenta_solo_quel_che_si_puo_ritentare() {
     assert_eq!(esito, Ok(3));
 }
 
+/// `ritenta_se_chiesto` ripete solo chi ha detto quanto aspettare: un guasto
+/// ritentabile ma muto — niente rete, un `503` senza tempo — esce al primo
+/// tentativo.
+#[test]
+fn si_ritenta_solo_chi_ha_chiesto_di_aspettare() {
+    let rete = Rete::nuova("musicbrainz", Duration::from_secs(1));
+
+    for muto in [
+        ErrorCode::NetOffline { url: None },
+        ErrorCode::NetHttp {
+            status: 503,
+            url: None,
+        },
+        ErrorCode::NetUnavailable {
+            service: None,
+            retry_after_ms: None,
+        },
+    ] {
+        assert!(AppError::new(muto.clone()).is_retryable(), "{muto:?}");
+        let mut volte = 0;
+        let esito: Result<(), AppError> = rete.ritenta_se_chiesto(3, || {
+            volte += 1;
+            Err(AppError::new(muto.clone()))
+        });
+        assert!(esito.is_err());
+        assert_eq!(volte, 1, "{muto:?} non ha chiesto niente");
+    }
+
+    let mut volte = 0;
+    let esito: Result<u32, AppError> = rete.ritenta_se_chiesto(3, || {
+        volte += 1;
+        if volte < 3 {
+            return Err(AppError::new(ErrorCode::NetUnavailable {
+                service: None,
+                retry_after_ms: Some(0),
+            }));
+        }
+        Ok(volte)
+    });
+    assert_eq!(esito, Ok(3));
+
+    // Oltre l'attesa massima non si aspetta: il tempo esce con l'errore.
+    let mut volte = 0;
+    let esito: Result<(), AppError> = rete.ritenta_se_chiesto(3, || {
+        volte += 1;
+        Err(AppError::new(ErrorCode::NetUnavailable {
+            service: None,
+            retry_after_ms: Some(3_600_000),
+        }))
+    });
+    assert!(esito.is_err());
+    assert_eq!(volte, 1);
+}
+
 #[test]
 fn un_testo_lungo_si_accorcia_senza_spaccare_un_carattere() {
     let lungo = "à".repeat(100);

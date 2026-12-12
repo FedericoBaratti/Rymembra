@@ -560,7 +560,10 @@ mod prove {
         assert!(crudo.get("capacita").is_none(), "non va nella busta");
         assert_eq!(
             crudo.pointer("/content/capacita"),
-            Some(&serde_json::json!([documento::CAPACITA_VOCI_ASSENTI]))
+            Some(&serde_json::json!([
+                crate::raccolta::CAPACITA_RACCOLTA,
+                documento::CAPACITA_VOCI_ASSENTI
+            ]))
         );
         assert_eq!(crudo.get("version"), Some(&serde_json::json!(1)));
     }

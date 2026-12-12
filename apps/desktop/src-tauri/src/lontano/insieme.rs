@@ -109,8 +109,33 @@ impl Strada for StradaLontana {
         // Il nodo per il tempo dell'apertura e basta: il flusso tiene la sua
         // connessione, non il nodo (vedi `Comune::nodo`).
         let nodo = comune.nodo().ok_or_else(spento)?;
-        let flusso = nodo
-            .apri_insieme(chiave, entro)
+        let inizio = std::time::Instant::now();
+        let aperta = nodo.apri_insieme(chiave, entro);
+        // Quanto costa aprire un flusso di «Ascolta insieme» via internet, e
+        // da che strada passa: ogni connessione di lettura ne apre uno, e una
+        // lettura annullata butta la sua. Né la chiave né l'indirizzo: la
+        // strada è quella della connessione che si ha già con quel
+        // dispositivo, se c'è.
+        let strada = nodo.via(chiave).map_or_else(
+            || "strada=?".to_owned(),
+            |(via, rtt)| {
+                let nome = match via {
+                    rymembra_lontano::Via::Diretta => "diretta",
+                    rymembra_lontano::Via::Relay => "relay",
+                };
+                format!("strada={nome} rtt_ms={}", rtt.as_millis())
+            },
+        );
+        crate::nota!(
+            "[insieme] flusso via internet: {} {strada} in_ms={}",
+            if aperta.is_ok() {
+                "aperto"
+            } else {
+                "non aperto"
+            },
+            inizio.elapsed().as_millis(),
+        );
+        let flusso = aperta
             .map_err(|err| Error::new(ErrorKind::ConnectionRefused, err.code().kind().code()))?;
         drop(nodo);
         Ok(Box::new(PresaLontana(flusso)))
@@ -121,22 +146,6 @@ impl Strada for StradaLontana {
 #[must_use]
 pub fn strada(app: &Nucleo) -> Arc<dyn Strada> {
     Arc::new(StradaLontana { app: app.clone() })
-}
-
-/// «Solo Wi-Fi» per una sessione di «Ascolta insieme» via internet: la stessa
-/// regola dei brani di «Sfoglia» (`sfoglia::dati_permessi`), perché la musica
-/// di una sessione pesa come quella. A collegamento spento non c'è niente da
-/// chiedere: non c'è nemmeno la connessione.
-///
-/// # Errori
-///
-/// `lontano.reteAConsumo` sui dati mobili senza il sì; la finestra chiede
-/// come per «Sfoglia» (`gestoLontano`).
-pub fn dati_permessi(app: &Nucleo) -> Result<(), rymembra_domain::errors::AppError> {
-    match comune(app) {
-        Ok(comune) => super::sfoglia::dati_permessi(&comune),
-        Err(_) => Ok(()),
-    }
 }
 
 /// I dispositivi collegati che adesso ospitano una sessione, con la loro

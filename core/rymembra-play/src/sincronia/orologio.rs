@@ -63,8 +63,15 @@
 //!
 //! # Quando fidarsi
 //!
-//! - Lo scarto si dà dopo **5 punti** (dieci secondi): uno solo potrebbe
-//!   essere quello sbagliato.
+//! - Lo scarto si dà dopo **5 punti**: uno solo potrebbe essere quello
+//!   sbagliato. Nei primi **5 s** i secchi sono da **500 ms** (`secchio_avvio_ns`,
+//!   `durata_avvio_ns`), e i 5 punti arrivano in due secondi e mezzo: con i
+//!   secchi da 2 s erano dieci secondi fissi, qualunque fosse la rete, prima
+//!   che chi entra in una sessione potesse sentire una nota (il 4 dicembre,
+//!   attraverso il relay, 10 s su 22 d'ingresso). Ogni secchio corto tiene
+//!   comunque il migliore dei suoi due scambi (un ping ogni 250 ms
+//!   all'avvio), e il filtro dell'rtt vale identico; i punti corti restano
+//!   nella finestra come gli altri, e i secchi di dopo sono da 2 s.
 //! - La deriva solo con **20 s** di dati: su un intervallo più corto la
 //!   pendenza la decide il rumore. Prima, lo scarto è la media pesata e la
 //!   deriva vale zero.
@@ -127,6 +134,12 @@ pub struct Stima {
     pub deriva_ppb: i64,
     /// Di quanto la stima può sbagliare: `max(rtt_min/2, 2σ)`.
     pub incertezza_ns: u64,
+    /// La parte dell'incertezza che viene dal rumore: `2σ`. L'altra,
+    /// `rtt_min/2`, è l'asimmetria possibile fra andata e ritorno, che nessuno
+    /// scambio misura e che aspettare non riduce: via relay vale decine di
+    /// millisecondi per sempre. Chi segue via internet si dice agganciato su
+    /// questa (`insieme::segui`).
+    pub rumore_ns: u64,
     /// Su quanti punti (uno per secchio) si regge l'adattamento finale.
     pub punti: u32,
 }
@@ -206,6 +219,11 @@ pub enum Perche {
 pub struct Taratura {
     /// La larghezza di un secchio: 2 s.
     pub secchio_ns: u64,
+    /// La larghezza di un secchio all'avvio: 500 ms. Vedi «Quando fidarsi».
+    pub secchio_avvio_ns: u64,
+    /// Per quanto, dal primo scambio (o da quando si ricomincia), i secchi
+    /// sono quelli dell'avvio: 5 s.
+    pub durata_avvio_ns: u64,
     /// La finestra della regressione: 120 s.
     pub finestra_ns: u64,
     /// L'rtt oltre il quale uno scambio si scarta comunque: 100 ms.
@@ -240,6 +258,8 @@ impl Default for Taratura {
     fn default() -> Self {
         Self {
             secchio_ns: 2_000_000_000,
+            secchio_avvio_ns: 500_000_000,
+            durata_avvio_ns: 5_000_000_000,
             finestra_ns: 120_000_000_000,
             rtt_tetto_ns: 100_000_000,
             rtt_fattore: 2,
@@ -258,7 +278,9 @@ impl Default for Taratura {
 /// Il rappresentante di un secchio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Punto {
-    /// Quale secchio: l'istante locale diviso per la sua larghezza.
+    /// Quale secchio: l'istante locale in cui comincia. Un istante e non un
+    /// numero d'ordine, perché i secchi dell'avvio sono più corti degli
+    /// altri, e l'ordine deve valere fra tutti e due.
     secchio: u64,
     /// L'istante locale dello scambio: il punto medio fra `t1` e `t4`.
     x: u64,
@@ -274,7 +296,7 @@ impl Punto {
         clippy::integer_division,
         reason = "il punto medio al nanosecondo: il mezzo nanosecondo perso non conta"
     )]
-    fn di(s: &Scambio, secchio_ns: u64) -> Option<Self> {
+    fn di(s: &Scambio) -> Option<Self> {
         let andata_e_ritorno = i128::from(s.t4) - i128::from(s.t1);
         let presso_l_ospite = i128::from(s.t3) - i128::from(s.t2);
         if andata_e_ritorno < 0 || presso_l_ospite < 0 {
@@ -286,7 +308,7 @@ impl Punto {
         // Il punto medio, senza sommare due u64 che potrebbero traboccare.
         let x = s.t1 + (s.t4 - s.t1) / 2;
         Some(Self {
-            secchio: x.checked_div(secchio_ns).unwrap_or(x),
+            secchio: x,
             x,
             scarto,
             rtt,
@@ -304,6 +326,10 @@ pub struct Orologio {
     /// L'istante locale più recente visto, anche in uno scambio scartato:
     /// la finestra scorre con quello.
     ultimo: Option<u64>,
+    /// L'istante locale del primo scambio — o di quello da cui si è
+    /// ricominciato —: fino a [`Taratura::durata_avvio_ns`] dopo, i secchi
+    /// sono quelli dell'avvio.
+    avvio: Option<u64>,
     /// Quanti residui oltre la soglia di fila.
     salti: u32,
     /// L'adattamento corrente, anche sotto i punti minimi: serve a giudicare
@@ -321,6 +347,7 @@ impl Orologio {
             taratura: t,
             secchi: VecDeque::new(),
             ultimo: None,
+            avvio: None,
             salti: 0,
             adattamento: None,
         }
@@ -359,9 +386,11 @@ impl Orologio {
 
     fn valuta(&mut self, s: &Scambio) -> Esito {
         let t = self.taratura;
-        let Some(punto) = Punto::di(s, t.secchio_ns) else {
+        let Some(mut punto) = Punto::di(s) else {
             return Esito::Scartato(Perche::Incoerente);
         };
+        let avvio = *self.avvio.get_or_insert(punto.x);
+        punto.secchio = secchio(punto.x, avvio, &t);
         let ultimo = self.ultimo.map_or(punto.x, |u| u.max(punto.x));
         self.ultimo = Some(ultimo);
         let inizio = ultimo.saturating_sub(t.finestra_ns);
@@ -410,6 +439,10 @@ impl Orologio {
             if self.salti < t.salti_di_fila {
                 return Esito::Scartato(Perche::Salto);
             }
+            // Da capo anche i secchi corti: la stima nuova si fa presto come
+            // la prima.
+            self.avvio = Some(punto.x);
+            punto.secchio = secchio(punto.x, punto.x, &t);
             self.secchi.clear();
             self.secchi.push_back(punto);
             self.salti = 0;
@@ -458,6 +491,19 @@ fn soglia_del_salto(stima: &Stima, punto: &Punto, t: &Taratura) -> u64 {
     t.salto_ns
         .max(punto.rtt)
         .max(stima.incertezza_ns.saturating_add(punto.rtt / 2))
+}
+
+/// L'istante in cui comincia il secchio di `x`: largo
+/// [`Taratura::secchio_avvio_ns`] nei primi [`Taratura::durata_avvio_ns`] da
+/// `avvio`, poi [`Taratura::secchio_ns`].
+fn secchio(x: u64, avvio: u64, t: &Taratura) -> u64 {
+    let larghezza = if x < avvio.saturating_add(t.durata_avvio_ns) {
+        t.secchio_avvio_ns
+    } else {
+        t.secchio_ns
+    };
+    x.checked_div(larghezza)
+        .map_or(x, |quanti| quanti.saturating_mul(larghezza))
 }
 
 /// L'rtt oltre il quale uno scambio ha fatto coda.
@@ -598,7 +644,8 @@ fn adatta(secchi: &VecDeque<Punto>, t: &Taratura, aveva_stima: bool) -> Option<(
         .sum::<f64>()
         / pesi)
         .sqrt();
-    let incertezza = (minimo / 2).max(intero(2.0 * sigma).and_then(|v| u64::try_from(v).ok())?);
+    let rumore = intero(2.0 * sigma).and_then(|v| u64::try_from(v).ok())?;
+    let incertezza = (minimo / 2).max(rumore);
 
     let riferimento = i128::from(primo.x) + intero(finale.xm)?;
     let scarto = i128::from(primo.scarto) + intero(finale.a)?;
@@ -607,6 +654,7 @@ fn adatta(secchi: &VecDeque<Punto>, t: &Taratura, aveva_stima: bool) -> Option<(
         scarto_ns: i64::try_from(scarto).ok()?,
         deriva_ppb: i64::try_from(intero(finale.b * 1e9)?).ok()?,
         incertezza_ns: incertezza,
+        rumore_ns: rumore,
         punti: u32::try_from(usati.len()).unwrap_or(u32::MAX),
     };
     Some((stima, u32::try_from(buoni.len()).unwrap_or(u32::MAX)))
@@ -790,7 +838,11 @@ mod prove {
     #[test]
     fn prima_di_cinque_punti_non_c_e_stima() {
         let mut rete = Rete::nuova(1_000_000.0, 0.0);
-        let mut o = Orologio::nuovo(Taratura::default());
+        // Senza i secchi corti dell'avvio, per vedere quelli da 2 s.
+        let mut o = Orologio::nuovo(Taratura {
+            durata_avvio_ns: 0,
+            ..Taratura::default()
+        });
         assert_eq!(o.stima(), None);
         assert_eq!(o.locale_da_ospite(SECONDO), None);
         // Quattro secchi da 2 s: sedici scambi al mezzo secondo.
@@ -799,6 +851,53 @@ mod prove {
         // Il quinto.
         rete.scambia(&mut o, 8 * SECONDO, 4);
         assert!(o.stima().is_some());
+    }
+
+    #[test]
+    fn all_avvio_la_stima_arriva_in_due_secondi_anche_con_le_code() {
+        // Attraverso un relay, 90 ms di andata e ritorno, un ping ogni 250 ms
+        // come all'avvio del trasporto; e uno scambio su due fa 60 ms di coda,
+        // come mentre arrivano le copie delle prime voci.
+        let mut rete = Rete::nuova(7_000_000_000.0, 0.0);
+        rete.andata = 45_000_000.0;
+        rete.ritorno = 45_000_000.0;
+        let mut o = Orologio::nuovo(Taratura {
+            rtt_tetto_ns: 400_000_000,
+            ..Taratura::default()
+        });
+        let mut prima = None;
+        for i in 0..40_u64 {
+            rete.coda = if i % 2 == 1 {
+                60_000_000.0
+            } else {
+                2_000_000.0
+            };
+            o.aggiungi(rete.scambio(i * 250_000_000));
+            if prima.is_none() && o.stima().is_some() {
+                prima = Some(i);
+            }
+        }
+        // Cinque secchi da mezzo secondo: lo scambio a 2 s. Con quelli da 2 s
+        // sarebbe stato quello a 8 s.
+        assert_eq!(prima, Some(8));
+        // E giusta entro metà dell'rtt minimo, come sempre.
+        let stima = o.stima().unwrap();
+        assert!(errore(&o, &rete, 10 * SECONDO).abs() < 50e6);
+        assert!(stima.incertezza_ns >= 45_000_000, "almeno rtt_min/2");
+    }
+
+    #[test]
+    fn dopo_l_avvio_i_secchi_tornano_da_due_secondi() {
+        let mut rete = Rete::nuova(1_000_000.0, 0.0);
+        let mut o = Orologio::nuovo(Taratura::default());
+        // Dieci scambi in un secchio corto ciascuno, uno ogni mezzo secondo.
+        let esiti = rete.scambia(&mut o, 0, 10);
+        assert!(esiti.iter().all(|e| *e == Esito::Accettato), "{esiti:?}");
+        // Da 5 s in là due scambi nello stesso secchio da 2 s: il secondo
+        // tiene il posto del primo o resta fuori, ma non fa un punto suo.
+        let prima = o.stima().unwrap().punti;
+        rete.scambia(&mut o, 6 * SECONDO, 2);
+        assert_eq!(o.stima().unwrap().punti, prima + 1);
     }
 
     #[test]
@@ -935,6 +1034,26 @@ mod prove {
             );
             assert!(o.stima().is_some(), "a {secondo} s la stima è sparita");
         }
+    }
+
+    #[test]
+    fn via_relay_l_incertezza_resta_alta_ma_il_rumore_no() {
+        // Un relay: trenta millisecondi all'andata e trenta al ritorno, con
+        // qualche millisecondo di coda. L'incertezza non scende sotto metà
+        // dell'rtt minimo, che aspettare non riduce; il rumore della stima sì.
+        let mut rete = Rete::nuova(42_000_000_000.0, 0.0);
+        rete.andata = 30_000_000.0;
+        rete.ritorno = 30_000_000.0;
+        rete.coda = 3_000_000.0;
+        let mut o = Orologio::nuovo(Taratura {
+            rtt_tetto_ns: 400_000_000,
+            ..Taratura::default()
+        });
+        rete.scambia(&mut o, 0, 60);
+        let stima = o.stima().expect("una stima");
+        assert!(stima.incertezza_ns >= 30_000_000, "{stima:?}");
+        assert!(stima.rumore_ns < 10_000_000, "{stima:?}");
+        assert!(stima.incertezza_ns >= stima.rumore_ns, "{stima:?}");
     }
 
     #[test]

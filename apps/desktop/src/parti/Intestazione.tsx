@@ -36,7 +36,7 @@ export function Intestazione({
   /**
    * L'immagine a sinistra del titolo, dove la pagina ne ha una.
    *
-   * Ce l'ha solo l'album aperto. Non è un banner: novantasei pixel accanto al
+   * Ce l'hanno l'album aperto e la playlist che ha una copertina sua. Non è un banner: novantasei pixel accanto al
    * titolo, non trecento sopra — la pagina di un album è l'elenco dei suoi
    * brani, e un'immagine che spinge il primo brano sotto la piega ha invertito
    * il rapporto fra la copertina e quel che c'è dentro.

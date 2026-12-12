@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 
 /*
  * Prove sui sorgenti delle schermate, dove la regola sta nel cablaggio: chi
@@ -43,6 +43,33 @@ test("il posto del contenuto è il punto di riferimento main della finestra", ()
   assert.match(impaginazione, /<Involucro className=\{classi\(nodo\)\} data-nodo=\{nodo\.at\}>/);
 });
 
+test("Attività sta in tutte e due le forme della navigazione del computer", () => {
+  // Con una skin senza barra laterale la navigazione è `bottom-nav`: senza la
+  // voce, Attività non si apriva da nessuna parte.
+  const impaginazione = sorgente("Impaginazione.tsx");
+  for (const widget of ["  navigation: {", '  "bottom-nav": {']) {
+    const inizio = impaginazione.indexOf(widget);
+    assert.ok(inizio >= 0, widget);
+    const corpo = impaginazione.slice(inizio, impaginazione.indexOf("\n  },", inizio));
+    assert.match(corpo, /attivita=\{ctx\.attivita\}/, widget);
+  }
+  assert.doesNotMatch(sorgente("parti/Navigazione.tsx"), /!inFondo && attivita/);
+});
+
+test("i tasti di testo sono `bottone`: `btn` non lo disegna nessuno", () => {
+  // «Ascolta qui» e «Fai suonare lì» di Connect avevano `btn`, che il foglio di
+  // stile usava solo per dividere la riga: uscivano col tasto grigio di sistema,
+  // alti 19 px sul telefono, e spenti uguali ad accesi.
+  const cartella = new URL("../src/", import.meta.url);
+  const file = readdirSync(cartella, { recursive: true, encoding: "utf8" }).filter((f) =>
+    f.endsWith(".tsx"),
+  );
+  assert.ok(file.length > 50);
+  for (const f of file) {
+    assert.doesNotMatch(sorgente(f), /className="(?:[^"]*\s)?btn(?:\s[^"]*)?"/, f);
+  }
+});
+
 test("cuore e muto: nome fisso e stato in aria-pressed, mai tutti e due che cambiano", () => {
   // R16-11. «Togli dai preferiti, premuto»: lo stato detto due volte, in due
   // modi che si contraddicono.
@@ -75,7 +102,7 @@ test("prima di sapere se è il primo avvio la Home non dice «Riprendi da dove e
     app,
     /const testaDellaHome = avvio === null \? \{ titolo: t\("list\.loading"\) \} : testaHome\(\);/,
   );
-  assert.match(app, /<BarraAlta grande \{\.\.\.testaDellaHome\} azioni=\{cerca\} \/>/);
+  assert.match(app, /<BarraAlta grande \{\.\.\.testaDellaHome\} inizio=\{pannello\} azioni=\{cerca\} \/>/);
   assert.match(app, /<Intestazione \{\.\.\.testaDellaHome\} query=\{query\} onQuery=\{setQuery\} \/>/);
   assert.doesNotMatch(app, /titolo=\{t\("home\.title"\)\}/);
 });

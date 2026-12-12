@@ -306,5 +306,11 @@ mod prove {
             path: r"C:\Musica\a.flac".to_owned(),
         }));
         assert!(altro.values.is_empty(), "{:?}", altro.values);
+        // Il tetto delle voci fissate arriva alla frase che lo nomina.
+        let fissati = ErroreIpc::from(AppError::new(ErrorCode::LibraryTooManyPins { massimo: 20 }));
+        assert_eq!(
+            fissati.values.get("massimo").map(String::as_str),
+            Some("20")
+        );
     }
 }

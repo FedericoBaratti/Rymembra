@@ -13,7 +13,8 @@
  *   della build di rilascio le toglie: `res/raw/keep.xml` le tiene.
  * - **Le metriche della WebView** (R11-7): Rymembra non manda niente a nessuno,
  *   e la WebView di sistema lo farebbe per lei senza l'opt-out del manifesto.
- * - **Il verso** (R14b-13, D-77): il telefono in verticale, per questo rilascio.
+ * - **Il verso** (R14b-13, D-77): il telefono in verticale; tablet e pieghevoli
+ *   aperti liberi, coi fogli, le notifiche e la terza colonna dentro i bordi.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -88,10 +89,46 @@ test("la WebView di sistema non manda metriche d'uso a nome di Rymembra", () => 
   );
 });
 
-test("il telefono resta in verticale (D-77)", () => {
+test("il telefono resta in verticale, tablet e pieghevoli aperti girano (D-77)", () => {
+  // Il manifesto dice «verticale»: un telefono non parte mai di lato.
   const attivita = /<activity\b[^>]*android:name="\.MainActivity"[^>]*>/.exec(manifesto)?.[0] ?? "";
   assert.ok(attivita, "MainActivity non c'è");
   assert.match(attivita, /android:screenOrientation="portrait"/);
+  // Un pieghevole che si apre non ricrea l'attività: il verso si rifà nel cambio di configurazione.
+  assert.match(attivita, /android:configChanges="[^"]*\bsmallestScreenSize\b/);
+  // Lo scanner del QR resta in verticale ovunque.
+  const scanner = /<activity\b[^>]*android:name="\.ScansioneQr"[^>]*>/.exec(manifesto)?.[0] ?? "";
+  assert.match(scanner, /android:screenOrientation="portrait"/);
+
+  // Libero da 600 dp sul lato corto, la soglia di Android per gli schermi grandi.
+  const codice = leggi(`${KOTLIN}MainActivity.kt`).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  assert.match(codice, /SCHERMO_GRANDE_DP = 600\b/);
+  assert.match(
+    codice,
+    /smallestScreenWidthDp >= SCHERMO_GRANDE_DP\) ActivityInfo\.SCREEN_ORIENTATION_UNSPECIFIED\s+else ActivityInfo\.SCREEN_ORIENTATION_PORTRAIT/,
+  );
+  // Prima di disegnare, e a ogni cambio di configurazione.
+  const nascita = /override fun onCreate\(savedInstanceState: Bundle\?\) \{[\s\S]*?super\.onCreate\(/.exec(codice)?.[0] ?? "";
+  assert.match(nascita, /scegliIlVerso\(resources\.configuration\)/);
+  assert.match(
+    codice,
+    /override fun onConfigurationChanged\(newConfig: Configuration\) \{\s*super\.onConfigurationChanged\(newConfig\)\s*scegliIlVerso\(newConfig\)/,
+  );
+
+  // Di lato il ritaglio della fotocamera sta su un fianco: chi galleggia ne tiene conto.
+  const fogli = leggi("../src/stile/telefono-fogli.css");
+  const foglio = /:root\[data-forma="telefono"\] \.foglio \{[^}]*\}/.exec(fogli)?.[0] ?? "";
+  assert.match(foglio, /left: var\(--riquadro-sinistra, 0px\)/);
+  assert.match(foglio, /right: var\(--riquadro-destra, 0px\)/);
+  assert.match(foglio, /max-width: 640px/);
+  const telefono = leggi("../src/stile/telefono.css");
+  const pila = /:root\[data-forma="telefono"\] \.pila-toast \{[^}]*\}/.exec(telefono)?.[0] ?? "";
+  assert.match(pila, /left: calc\(var\(--riquadro-sinistra, 0px\)/);
+  assert.match(pila, /right: calc\(var\(--riquadro-destra, 0px\)/);
+  // La terza colonna, sul tablet, è il lettore: fissa a destra, fuori dalle barre.
+  const colonna = /:root\[data-forma="telefono"\] \.posto-column \{[^}]*\}/.exec(telefono)?.[0] ?? "";
+  assert.match(colonna, /position: fixed/);
+  assert.match(colonna, /var\(--riquadro-alto, 0px\) var\(--riquadro-destra, 0px\) var\(--riquadro-basso, 0px\)/);
 });
 
 // ── «Resta attiva in sottofondo» (F6, `Presenza.kt`) ─────────────────────────
@@ -203,8 +240,82 @@ test("il ricevitore dei tasti è dichiarato, spento di serie, e fa partire il se
   assert.match(classe, /class RicevitoreTasti : MediaButtonReceiver\(\)/);
   assert.match(
     classe,
-    /override fun shouldStartForegroundService\(context: Context, intent: Intent\): Boolean =\s*Nucleo\.pronto && Presenza\.voluto\(context\)/,
+    /override fun shouldStartForegroundService\(context: Context, intent: Intent\): Boolean =\s*puoPartireDaFuori\(context\)/,
   );
+  // La regola sta lì, una volta sola: la usano anche il widget e il riquadro.
+  assert.match(
+    classe,
+    /fun puoPartireDaFuori\(contesto: Context\): Boolean = Nucleo\.pronto && Presenza\.voluto\(contesto\)/,
+  );
+});
+
+// ── widget e riquadro delle Impostazioni rapide (tappa 5) ──────────────────
+
+test("il widget è dichiarato col suo provider, e i suoi tasti vanno a un ricevitore non esportato", () => {
+  const widget = ricevitore("WidgetLettore");
+  assert.match(widget, /android:exported="true"/);
+  assert.match(widget, /<action android:name="android\.appwidget\.action\.APPWIDGET_UPDATE" \/>/);
+  assert.match(widget, /android:resource="@xml\/widget_lettore"/);
+  // Un'altra app non deve poter comandare la musica: i tasti li riceve un
+  // componente che solo i `PendingIntent` di Rymembra raggiungono.
+  assert.doesNotMatch(widget, /widget\.(RIPRENDI|PAUSA|AVANTI|INDIETRO)/);
+  const tasti = ricevitore("TastiWidget");
+  assert.match(tasti, /android:exported="false"/);
+  assert.doesNotMatch(tasti, /<intent-filter/);
+
+  const codice = kotlin("WidgetLettore.kt");
+  // Niente servizio in primo piano da un tasto senza nucleo: la lezione di `RicevitoreTasti`.
+  assert.doesNotMatch(codice, /startForegroundService|startService/);
+  assert.match(codice, /RicevitoreTasti\.puoPartireDaFuori\(contesto\)/);
+  assert.match(codice, /PendingIntent\.FLAG_IMMUTABLE/);
+  assert.doesNotMatch(codice, /FLAG_MUTABLE/);
+  // Nessun timer: lo ridisegnano la sessione e il nucleo.
+  assert.match(leggi(`${APP}src/main/res/xml/widget_lettore.xml`), /android:updatePeriodMillis="0"/);
+  assert.match(kotlin("Sessione.kt"), /WidgetLettore\.aggiorna\(contesto, scheda\)/);
+  assert.match(kotlin("Nucleo.kt"), /WidgetLettore\.rinfresca\(contesto\)/);
+});
+
+test("le scorciatoie dell'icona sono tutte dinamiche, e arrivano all'attività che c'è", () => {
+  // Una scorciatoia del manifesto parte sempre con `CLEAR_TASK`: distruggerebbe la finestra.
+  assert.doesNotMatch(manifesto, /android\.app\.shortcuts/);
+  const scorciatoie = kotlin("Scorciatoie.kt");
+  assert.match(scorciatoie, /addFlags\(Intent\.FLAG_ACTIVITY_SINGLE_TOP or Intent\.FLAG_ACTIVITY_CLEAR_TOP\)/);
+  assert.doesNotMatch(scorciatoie, /CLEAR_TASK/);
+  // «Cerca» in testa, sempre, e pubblicata dall'attività appena nasce.
+  assert.match(scorciatoie, /setDynamicShortcuts\(listOf\(cerca\(contesto\)\) \+ elenco\)/);
+  const attivita = kotlin("MainActivity.kt");
+  assert.match(attivita, /Scorciatoie\.pubblicaCerca\(this\)/);
+  // Come un link: una volta all'avvio, e a ogni intento nuovo che non viene dalle Recenti.
+  const nuovo = /override fun onNewIntent[\s\S]*?\n  }\n/.exec(attivita)?.[0] ?? "";
+  assert.ok(nuovo.indexOf("if (dalleRecenti(sano)) return") < nuovo.indexOf("apriDaIntento(sano)"));
+  assert.match(attivita, /if \(savedInstanceState == null && !dalleRecenti\(intent\)\) \{[\s\S]*?apriDaIntento\(intent\)/);
+  for (const lingua of ["values", "values-it"]) {
+    const testi = leggi(`${APP}src/main/res/${lingua}/strings.xml`);
+    for (const nome of ["scorciatoia_cerca", "scorciatoia_cerca_lunga"]) {
+      assert.match(testi, new RegExp(`<string name="${nome}">[^<]+</string>`), `${lingua}: manca ${nome}`);
+    }
+  }
+});
+
+test("il riquadro delle Impostazioni rapide lo lega solo il sistema, e segue la stessa regola", () => {
+  const servizio =
+    /<service\b[^>]*android:name="\.RiquadroLettore"[^>]*>[\s\S]*?<\/service>/.exec(manifesto)?.[0] ?? "";
+  assert.ok(servizio, "il servizio .RiquadroLettore non c'è nel manifesto");
+  assert.match(servizio, /android:permission="android\.permission\.BIND_QUICK_SETTINGS_TILE"/);
+  assert.match(servizio, /<action android:name="android\.service\.quicksettings\.action\.QS_TILE" \/>/);
+  const codice = kotlin("RiquadroLettore.kt");
+  assert.match(codice, /RicevitoreTasti\.puoPartireDaFuori\(this\)/);
+  // Da Android 14 l'intento semplice non si accetta più: il `PendingIntent`.
+  assert.match(codice, /SDK_INT >= Build\.VERSION_CODES\.UPSIDE_DOWN_CAKE\)[\s\S]*?startActivityAndCollapse\(Sessione\.ritorno\(this\)\)/);
+  assert.match(codice, /if \(isLocked\) unlockAndRun\(esegui\)/);
+  for (const lingua of ["values", "values-it"]) {
+    const testi = leggi(`${APP}src/main/res/${lingua}/strings.xml`);
+    for (const nome of ["widget_descrizione", "widget_niente", "widget_suona", "widget_pausa", "widget_avanti", "widget_indietro"]) {
+      assert.match(testi, new RegExp(`<string name="${nome}">[^<]+</string>`), `${lingua}: manca ${nome}`);
+    }
+    // Un apostrofo senza la barra rovescia davanti non si compila: aapt ferma la build, come è successo alla frase inglese del widget.
+    assert.doesNotMatch(testi, /<string name="[^"]+">(?!")[^<]*?(?<!\\)'/, `${lingua}: un apostrofo senza barra`);
+  }
 });
 
 test("solo il sottofondo accende il ricevitore, da un posto solo, e Biblioteca non dice più che manca", () => {

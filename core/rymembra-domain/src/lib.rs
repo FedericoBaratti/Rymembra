@@ -78,7 +78,7 @@ pub use keys::{ContentKey, ContentKeyInput, PlaylistKey, TrackKey, TrackKeyInput
 pub use listen::{Listen, ListenTracker, counts_as_play};
 pub use merge::{TrackStats, merge_stats};
 pub use paths::PathRules;
-pub use queue::{Queue, QueueSnapshot, RepeatMode, Step};
+pub use queue::{Origine, Queue, QueueSnapshot, RepeatMode, Step};
 pub use restore::{
     PlaylistChange, PlaylistState, RestoreInput, RestorePlan, RootToAdd, TrackChange, plan_restore,
 };

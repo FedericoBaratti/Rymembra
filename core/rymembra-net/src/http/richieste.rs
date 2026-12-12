@@ -87,20 +87,50 @@ pub(super) fn leggi_fino_a(
     // quanto arriverà vorrebbe dire fidarsi di un numero che nessuno ha
     // controllato. Quattro megabyte bastano a qualunque finestra del flusso.
     let mut byte = Vec::with_capacity(tetto.min(4 * 1024 * 1024));
+    leggi_a_tratti(lettore, quanti, avanti, &mut |tratto| {
+        byte.extend_from_slice(tratto);
+    })?;
+    Ok(byte)
+}
+
+/// Come [`leggi_fino_a`], ma ogni blocco si consegna appena arriva, e non si
+/// tiene: è il corpo di tutte e due.
+///
+/// Serve a chi suona mentre scarica: su una linea lenta i primi kilobyte di
+/// una finestra da due megabyte ci sono dopo un istante, e aspettare l'ultimo
+/// per usare il primo era un silenzio che la rete non aveva chiesto.
+///
+/// Restituisce quanti byte ha consegnato. Lo stesso tetto, e per la stessa
+/// ragione: arrivati a `quanti` si smette di leggere.
+///
+/// # Errori
+///
+/// Quelli di [`leggi_fino_a`].
+pub(super) fn leggi_a_tratti(
+    lettore: &mut dyn std::io::Read,
+    quanti: u64,
+    avanti: &dyn Fn() -> bool,
+    arriva: &mut dyn FnMut(&[u8]),
+) -> Result<u64, AppError> {
+    let tetto = usize::try_from(quanti).unwrap_or(usize::MAX);
+    let mut letti = 0_usize;
     let mut blocco = vec![0_u8; BLOCCO_PRELIEVO];
-    while byte.len() < tetto {
+    while letti < tetto {
         if !avanti() {
             return Err(AppError::new(ErrorCode::InternalAborted {
                 what: Some("lettura di un intervallo".to_owned()),
             }));
         }
-        let resta = tetto.saturating_sub(byte.len()).min(blocco.len());
+        let resta = tetto.saturating_sub(letti).min(blocco.len());
         let Some(dove) = blocco.get_mut(..resta) else {
             break;
         };
         match lettore.read(dove) {
             Ok(0) => break,
-            Ok(n) => byte.extend_from_slice(dove.get(..n).unwrap_or(&[])),
+            Ok(n) => {
+                arriva(dove.get(..n).unwrap_or(&[]));
+                letti = letti.saturating_add(n);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => {
                 return Err(AppError::new(ErrorCode::DownloadNetwork)
@@ -108,7 +138,7 @@ pub(super) fn leggi_fino_a(
             }
         }
     }
-    Ok(byte)
+    Ok(u64::try_from(letti).unwrap_or(u64::MAX))
 }
 
 impl Rete {
@@ -748,7 +778,122 @@ impl Rete {
                 err.is_retryable() && !matches!(err.code(), ErrorCode::DownloadBadResponse)
             },
             Some(std::time::Instant::now() + BILANCIO_INTERVALLO),
-            || self.intervallo_una_volta(url, da, quanti, avanti, intestazioni, None),
+            || self.intervallo_una_volta(url, da, quanti, avanti, intestazioni, None, None),
+        )
+    }
+
+    /// Come [`Self::intervallo_finche`], ma i byte si consegnano mentre
+    /// arrivano: `arriva` riceve ogni blocco del corpo, con la lunghezza del
+    /// file quando il servizio l'ha dichiarata.
+    ///
+    /// Il [`Pezzo`] che torna non porta byte — sono già stati consegnati — ma
+    /// la lunghezza e l'indirizzo a cui si è arrivati. Vedi
+    /// [`Self::intervallo_verso`], di cui è la forma più semplice.
+    ///
+    /// # Errori
+    ///
+    /// Quelli di [`Self::intervallo_finche`].
+    pub fn intervallo_a_tratti(
+        &self,
+        url: &str,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Pezzo, AppError> {
+        self.intervallo_verso(
+            url,
+            da,
+            quanti,
+            avanti,
+            &[],
+            None,
+            &mut Consegna::a_tratti(arriva),
+        )
+    }
+
+    /// Una richiesta di intervallo coi byte che vanno dove dice `consegna`:
+    /// raccolti nel [`Pezzo`] che torna, o consegnati a tratti mentre arrivano.
+    ///
+    /// È la forma che usa chi ha **più di un tentativo** da fare con le sue
+    /// regole — un permesso scaduto da rinfrescare, un indirizzo firmato da
+    /// richiedere — e vuole scriverle una volta sola, per tutte e due le
+    /// consegne. `intestazioni` e `traduci` come in [`Self::intervallo_con`] e
+    /// [`Self::intervallo_tradotto`].
+    ///
+    /// # Un tentativo dopo un guasto riprende, non ricomincia
+    ///
+    /// A tratti, i byte consegnati sono già di chi li ha ricevuti. Per questo
+    /// `consegna` ricorda quanti ne ha dati: un tentativo dopo — uno dei tre
+    /// di qui dentro, o una seconda chiamata con la **stessa** consegna —
+    /// chiede l'intervallo da dove si era arrivati, e non di nuovo
+    /// dall'inizio. È un megabyte in meno da riscaricare su una linea che ha
+    /// appena mostrato di non reggere.
+    ///
+    /// # Errori
+    ///
+    /// Quelli di [`Self::intervallo_con`], o di `traduci` per gli stati
+    /// d'errore.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "è la richiesta di intervallo con tutte le sue scelte, per chi                   le deve fare tutte: le forme sopra esistono perché gli altri                   non debbano"
+    )]
+    pub fn intervallo_verso(
+        &self,
+        url: &str,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        intestazioni: &[(&str, &str)],
+        traduci: Option<Traduttore<'_>>,
+        consegna: &mut Consegna<'_>,
+    ) -> Result<Pezzo, AppError> {
+        self.ripeti(
+            TENTATIVI_INTERVALLO,
+            avanti,
+            &|err: &AppError| {
+                err.is_retryable() && !matches!(err.code(), ErrorCode::DownloadBadResponse)
+            },
+            Some(std::time::Instant::now() + BILANCIO_INTERVALLO),
+            || {
+                let Some(arriva) = consegna.arriva.as_deref_mut() else {
+                    return self.intervallo_una_volta(
+                        url,
+                        da,
+                        quanti,
+                        avanti,
+                        intestazioni,
+                        traduci,
+                        None,
+                    );
+                };
+                let gia = consegna.consegnati;
+                let resta = quanti.saturating_sub(gia);
+                if resta == 0 && gia > 0 {
+                    // Un tentativo di prima aveva già consegnato tutto, ed è
+                    // caduto chiudendo: non c'è altro da chiedere.
+                    return Ok(Pezzo {
+                        byte: Vec::new(),
+                        totale: None,
+                        url_finale: None,
+                    });
+                }
+                let consegnati = &mut consegna.consegnati;
+                let mut conta = |tratto: &[u8], totale: Option<u64>| {
+                    *consegnati =
+                        consegnati.saturating_add(u64::try_from(tratto.len()).unwrap_or(0));
+                    arriva(tratto, totale);
+                };
+                self.intervallo_una_volta(
+                    url,
+                    da.saturating_add(gia),
+                    resta,
+                    avanti,
+                    intestazioni,
+                    traduci,
+                    Some(&mut conta),
+                )
+            },
         )
     }
 
@@ -785,7 +930,17 @@ impl Rete {
                 err.is_retryable() && !matches!(err.code(), ErrorCode::DownloadBadResponse)
             },
             Some(std::time::Instant::now() + BILANCIO_INTERVALLO),
-            || self.intervallo_una_volta(url, da, quanti, avanti, intestazioni, Some(traduci)),
+            || {
+                self.intervallo_una_volta(
+                    url,
+                    da,
+                    quanti,
+                    avanti,
+                    intestazioni,
+                    Some(traduci),
+                    None,
+                )
+            },
         )
     }
 
@@ -890,7 +1045,21 @@ impl Rete {
     }
 
     /// Una richiesta di intervallo, senza tentativi: il corpo di
-    /// [`Self::intervallo_con`] e di [`Self::intervallo_tradotto`].
+    /// [`Self::intervallo_con`], di [`Self::intervallo_tradotto`] e di
+    /// [`Self::intervallo_a_tratti`].
+    ///
+    /// Con `arriva` il corpo si consegna a blocchi mentre arriva e il
+    /// [`Pezzo`] torna senza byte; senza, li porta lui, tutti insieme. I
+    /// controlli sulla risposta sono gli stessi nei due casi, e vengono
+    /// **prima** del primo byte consegnato: un `206` che comincia altrove non
+    /// arriva a nessuno.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "è la richiesta di intervallo in tutte le sue forme — con le \
+                  intestazioni, col traduttore degli stati, a blocchi — e le \
+                  tre strade pubbliche sopra esistono proprio perché nessuno \
+                  debba passarle tutte"
+    )]
     fn intervallo_una_volta(
         &self,
         url: &str,
@@ -899,6 +1068,7 @@ impl Rete {
         avanti: &dyn Fn() -> bool,
         intestazioni: &[(&str, &str)],
         traduci: Option<Traduttore<'_>>,
+        arriva: Option<Arriva<'_>>,
     ) -> Result<Pezzo, AppError> {
         let fino = da.saturating_add(quanti.max(1)).saturating_sub(1);
         let intervallo = format!("bytes={da}-{fino}");
@@ -980,7 +1150,18 @@ impl Rete {
         }
 
         let totale = totale_da(risposta.headers(), stato == 206);
-        let byte = leggi_fino_a(&mut risposta.body_mut().as_reader(), quanti, avanti)?;
+        let byte = match arriva {
+            Some(arriva) => {
+                leggi_a_tratti(
+                    &mut risposta.body_mut().as_reader(),
+                    quanti,
+                    avanti,
+                    &mut |tratto| arriva(tratto, totale),
+                )?;
+                Vec::new()
+            }
+            None => leggi_fino_a(&mut risposta.body_mut().as_reader(), quanti, avanti)?,
+        };
         // L'indirizzo nuovo è passato **dallo stesso cancello** di quello
         // chiesto, e prima che gli si chiedesse un byte: un rimando è pur
         // sempre qualcuno che dice «vai là», e seguirlo senza ricontrollare
@@ -1165,6 +1346,38 @@ impl Rete {
         self.ripeti(tentativi, avanti, &AppError::is_retryable, None, operazione)
     }
 
+    /// Come [`Self::ritenta`], ma si ripete **solo** quando il servizio ha detto
+    /// quanto aspettare ([`attesa_chiesta`]): un `429` o un `503` col loro
+    /// `Retry-After`, aspettato per intero. Un guasto senza tempo — niente
+    /// rete, un nome che non si risolve, un `503` muto — si racconta subito,
+    /// come senza questa funzione: lì ripetere costerebbe secondi a ogni
+    /// passata, e chi chiama riprova comunque più tardi.
+    ///
+    /// È il ritentativo di chi interroga un archivio pubblico a un ritmo suo.
+    /// Al PC di prova MusicBrainz rispondeva `503` chiedendo un secondo
+    /// (`net.unavailable riprova_fra_s=1`, il 3 dicembre): il suo limite è per
+    /// indirizzo, e un indirizzo condiviso può averlo già speso. La passata si
+    /// fermava a quella risposta e tornava mezz'ora dopo, ogni volta, dal 28
+    /// novembre.
+    ///
+    /// # Errori
+    ///
+    /// L'ultimo errore ottenuto. Se il servizio non aveva detto quanto
+    /// aspettare, o chiedeva più di [`ATTESA_MASSIMA`], è anche il primo.
+    pub fn ritenta_se_chiesto<T>(
+        &self,
+        tentativi: u32,
+        operazione: impl FnMut() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.ripeti(
+            tentativi,
+            &|| true,
+            &|err: &AppError| attesa_chiesta(err).is_some(),
+            None,
+            operazione,
+        )
+    }
+
     /// Il ciclo di tutti i tentativi, con il predicato che decide quali errori
     /// si ripetono.
     ///
@@ -1197,7 +1410,7 @@ impl Rete {
                     // ritentava: un `Retry-After` rispettato a metà vale un
                     // altro `429`, e la finestra che il servizio aveva chiesto
                     // di lasciare libera si riempiva di richieste (R28-4).
-                    if chiesto(&err).is_some_and(|tempo| tempo > ATTESA_MASSIMA) {
+                    if attesa_chiesta(&err).is_some_and(|tempo| tempo > ATTESA_MASSIMA) {
                         return Err(err);
                     }
                     let pausa = quanto_aspettare(&err, attesa);
@@ -1240,6 +1453,54 @@ fn dormi_finche(quanto: Duration, avanti: &dyn Fn() -> bool) -> bool {
             return true;
         }
         std::thread::sleep(fine.saturating_duration_since(adesso).min(PASSO_ATTESA));
+    }
+}
+
+/// Chi riceve i byte di un intervallo mentre arrivano: il tratto, e la
+/// lunghezza totale del file quando la risposta l'ha detta.
+type Arriva<'a> = &'a mut dyn FnMut(&[u8], Option<u64>);
+
+/// Dove vanno i byte di un intervallo: vedi [`Rete::intervallo_verso`].
+pub struct Consegna<'a> {
+    /// Chi riceve i tratti; `None` se i byte si raccolgono nel [`Pezzo`].
+    arriva: Option<Arriva<'a>>,
+    /// Quanti byte sono già stati consegnati, da tutti i tentativi fatti con
+    /// questa consegna.
+    consegnati: u64,
+}
+
+impl std::fmt::Debug for Consegna<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Consegna")
+            .field("a_tratti", &self.arriva.is_some())
+            .field("consegnati", &self.consegnati)
+            .finish()
+    }
+}
+
+impl<'a> Consegna<'a> {
+    /// I byte tutti insieme, nel [`Pezzo`] che torna.
+    #[must_use]
+    pub const fn raccolta() -> Self {
+        Self {
+            arriva: None,
+            consegnati: 0,
+        }
+    }
+
+    /// I byte a `arriva`, mentre arrivano.
+    #[must_use]
+    pub fn a_tratti(arriva: &'a mut dyn FnMut(&[u8], Option<u64>)) -> Self {
+        Self {
+            arriva: Some(arriva),
+            consegnati: 0,
+        }
+    }
+
+    /// Quanti byte sono già stati consegnati a tratti.
+    #[must_use]
+    pub const fn consegnati(&self) -> u64 {
+        self.consegnati
     }
 }
 
@@ -1387,11 +1648,15 @@ fn intestazione(intestazioni: &ureq::http::HeaderMap, nome: &str) -> Option<Stri
 /// lungo [`Rete::ripeti`] non lo aspetta affatto, e lo racconta (R28-4).
 #[must_use]
 pub(super) fn quanto_aspettare(err: &AppError, predefinita: Duration) -> Duration {
-    chiesto(err).unwrap_or(predefinita).min(ATTESA_MASSIMA)
+    attesa_chiesta(err)
+        .unwrap_or(predefinita)
+        .min(ATTESA_MASSIMA)
 }
 
-/// Il tempo che il servizio ha chiesto di aspettare, se l'errore lo porta.
-fn chiesto(err: &AppError) -> Option<Duration> {
+/// Il tempo che il servizio ha chiesto di aspettare, se l'errore lo porta: un
+/// `429` o un `503` col loro `Retry-After`, l'interruttore aperto col suo.
+#[must_use]
+pub fn attesa_chiesta(err: &AppError) -> Option<Duration> {
     match err.code() {
         ErrorCode::NetRateLimited {
             retry_after_ms: Some(ms),

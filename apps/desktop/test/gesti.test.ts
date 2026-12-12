@@ -9,6 +9,7 @@ import {
   asseDelGesto,
   elastico,
   esitoStrisciata,
+  esitoVersoDestra,
   esitoTrascinamento,
   velocitaDa,
 } from "../src/gesti";
@@ -83,4 +84,14 @@ test("l'elastico cede sempre meno e non arriva al limite", () => {
   assert.ok(tanto > poco && tanto < 60);
   assert.equal(elastico(-400, 60), -tanto);
   assert.equal(elastico(10, 0), 0);
+});
+
+test("la strisciata a destra vale oltre un quarto, o con un colpo, ma non dal bordo", () => {
+  const riga = { larghezza: 400, partenzaX: 100 };
+  assert.ok(esitoVersoDestra({ ...riga, dx: 120, vx: 0 }));
+  assert.ok(esitoVersoDestra({ ...riga, dx: 30, vx: 0.9 }));
+  assert.ok(!esitoVersoDestra({ ...riga, dx: 60, vx: 0 }));
+  assert.ok(!esitoVersoDestra({ ...riga, dx: -200, vx: -0.9 }), "verso sinistra no");
+  // Dal bordo sinistro il dito è del gesto Indietro di Android.
+  assert.ok(!esitoVersoDestra({ ...riga, partenzaX: 10, dx: 300, vx: 1 }));
 });

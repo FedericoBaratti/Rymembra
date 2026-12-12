@@ -27,7 +27,7 @@
  * - il palco: la copertina, grande quanto ci sta, oppure il pannello aperto
  *   — la coda o il testo — al suo posto. Uno alla volta, e nessuno all'apertura:
  *   chi apre questa schermata è venuto a guardare la copertina;
- * - chi suona, col cuore accanto;
+ * - chi suona, col «+» accanto (il cuore di Spotify: `parti/Salva.tsx`);
  * - il cursore, il trasporto, e in fondo i due tasti dei pannelli con le
  *   stelle in mezzo.
  *
@@ -69,11 +69,14 @@ import { dopoLaTransizione } from "../foglio";
 import { titoloAlbum } from "../formato";
 import { elastico, esitoStrisciata, esitoTrascinamento } from "../gesti";
 import { useSuIndietro } from "../indietro";
+import { Salva } from "../parti/Salva";
 import { branoDaMostrare, gestoPermesso, idDiLibreria } from "../insieme";
 import { ipc, type Brano, type StatoRiproduzione } from "../ipc";
 import { t } from "../lingue";
 import { Attribuzione } from "../parti/Attribuzione";
+import { Formato } from "../parti/Formato";
 import { NomeArtista } from "../parti/NomeArtista";
+import { BottoneConnect } from "../parti/Connect";
 import { Icona } from "../parti/Icone";
 import { Scrubber } from "../parti/Scrubber";
 import { Testo } from "../parti/Testo";
@@ -277,6 +280,7 @@ export function InRiproduzioneTelefono({
   stato: StatoRiproduzione;
   /** Il foglio è sceso: lo si smonta. */
   onChiudi: () => void;
+  /** Il «+»: vuoto salva nei preferiti, pieno apre «Salvato in». */
   onPreferito: (brano: Brano) => void;
   onVoto: (brano: Brano, stelle: number) => void;
   /** Il menu del brano, dal ⋮ in cima. */
@@ -439,17 +443,22 @@ export function InRiproduzioneTelefono({
             <NomeArtista brano={brano} onApri={onArtista} />
           </p>
           <Attribuzione brano={brano} onErrore={onErrore} />
+          {/* I dati tecnici del file, sotto chi canta: c'erano solo sul PC, e
+              l'interruttore che li accende si vedeva anche qui senza accendere
+              niente. `Formato` non disegna nulla se il nucleo non li manda,
+              cioè a interruttore spento. */}
+          <Formato formato={stato.formato} classe="formato formato-np" />
         </div>
+        {/* Il «+» di Spotify al posto del cuore: vuoto salva nei preferiti,
+            pieno apre «Salvato in» (`parti/Salva.tsx`). */}
         {diLibreria && (
-          <button
-            type="button"
-            className="tasto-np"
-            aria-pressed={brano.liked}
-            aria-label={t("track.favorite")}
-            onClick={() => onPreferito(brano)}
-          >
-            <Icona nome={brano.liked ? "i-heart-f" : "i-heart"} dim={26} />
-          </button>
+          <Salva
+            salvato={brano.liked}
+            titolo={brano.title}
+            dim={26}
+            classe="tasto-np"
+            onSalva={() => onPreferito(brano)}
+          />
         )}
       </div>
 
@@ -460,15 +469,26 @@ export function InRiproduzioneTelefono({
       <Trasporto stato={stato} taglia="telefono" onErrore={onErrore} />
 
       <footer className="piede-np">
-        <button
-          type="button"
-          className="tasto-np linguetta-np"
-          aria-pressed={mostrato === "coda"}
-          aria-label={t("np.queue.toggle")}
-          onClick={() => alterna("coda")}
-        >
-          <Icona nome="i-queue" dim={22} />
-        </button>
+        {/* A sinistra dove suona e cosa viene dopo, come in Spotify: i
+            dispositivi (Connect) e la coda. */}
+        <div className="piede-np-sinistra">
+          <BottoneConnect
+            insieme={stato.insieme}
+            suonaQui={stato.brano !== null}
+            classe="tasto-np linguetta-np"
+            dim={22}
+            onErrore={onErrore}
+          />
+          <button
+            type="button"
+            className="tasto-np linguetta-np"
+            aria-pressed={mostrato === "coda"}
+            aria-label={t("np.queue.toggle")}
+            onClick={() => alterna("coda")}
+          >
+            <Icona nome="i-queue" dim={22} />
+          </button>
+        </div>
         {diLibreria && <Stelle valore={brano.rating} onVoto={(stelle) => onVoto(brano, stelle)} />}
         {diLibreria && (
           <button

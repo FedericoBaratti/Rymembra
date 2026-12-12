@@ -91,17 +91,23 @@ fn main() {
     let mut applicati = 0usize;
     let mut astenuti = 0usize;
     let mut nessuno = 0usize;
+    let mut rifiutati = 0usize;
 
     for gruppo in &gruppi {
         let decisione = enrich::decidi(&fornitori, gruppo);
-        if decisione.non_raggiungibile {
-            println!("— rete assente, mi fermo qui —");
+        // Il perché, e non «rete assente» per tutto: un `403` e un DNS che non
+        // risponde si curano in due posti diversi. Una domanda rifiutata invece
+        // non ferma niente: la mostra `stampa`, e si va avanti come nella
+        // passata dell'applicazione.
+        if let Some(sigla) = decisione.non_raggiungibile {
+            println!("— nessuna fonte ha risposto ({sigla}), mi fermo qui —");
             break;
         }
         stampa(gruppo, &decisione);
 
         applicati = applicati.saturating_add(decisione.scritture.len());
         astenuti = astenuti.saturating_add(decisione.astensioni.len());
+        rifiutati = rifiutati.saturating_add(decisione.rifiutati.len());
         nessuno = nessuno.saturating_add(
             decisione
                 .astensioni
@@ -135,7 +141,8 @@ fn main() {
     }
 
     println!(
-        "\napplicati {applicati} · astenuti {astenuti} (di cui {nessuno} senza corrispondenza)"
+        "\napplicati {applicati} · astenuti {astenuti} (di cui {nessuno} senza corrispondenza) \
+         · domande rifiutate {rifiutati}"
     );
     if prova {
         println!("niente è stato scritto: rilancia senza --prova per applicare");
@@ -182,5 +189,8 @@ fn stampa(gruppo: &Gruppo, decisione: &enrich::Decisione) {
     }
     for (track_id, verdetto) in &decisione.astensioni {
         println!("   · {track_id} {}", verdetto.as_str());
+    }
+    for (track_id, sigla) in &decisione.rifiutati {
+        println!("   ✗ {track_id} domanda rifiutata ({sigla})");
     }
 }

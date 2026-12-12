@@ -4,7 +4,7 @@
  *
  * # Il difetto
  *
- * Il riquadro con «Annulla» restava a schermo dieci secondi e poi spariva,
+ * Il riquadro con «Annulla» restava a schermo il suo tempo e poi spariva,
  * comunque. Chi usa la tastiera o un lettore di schermo lo trovava lontano dal
  * fuoco — in cima alla pagina, dopo un menù aperto col tasto destro o un Invio
  * su una riga — e per arrivarci servivano molti Tab: spesso il riquadro se ne
@@ -25,26 +25,28 @@
  *
  * # Un posto solo per lo stato
  *
- * Tutti e due i riquadri si disegnano in due posti — nella pagina e sopra
- * «In riproduzione» — e prima ogni copia teneva il suo stato e il suo conto.
- * Con `Ctrl+Z` questo non andava più: il gesto avrebbe chiuso una copia e
- * lasciato l'altra col suo «Annulla» ancora premibile, cioè un secondo
- * ripristino dello stesso gesto. Qui lo stato, il conto e l'offerta a `Ctrl+Z`
- * stanno una volta (`annullaATempo`), e le copie li leggono.
+ * Lo stato, il conto e l'offerta a `Ctrl+Z` stanno una volta
+ * (`annullaATempo`), e chi disegna il riquadro li legge: un gesto che chiude il
+ * riquadro non deve lasciare in giro un secondo «Annulla» dello stesso gesto.
+ * Il riquadro è una riga degli avvisi (`parti/RigaAvviso.tsx`), col conto di
+ * qui al posto del suo (`presa`): superato da un avviso più nuovo se ne va, e
+ * con lui l'«Annulla», come in Spotify.
  *
  * Puro e senza DOM: `test/annullaATempo.test.ts` lo prova con un orologio
  * finto.
  */
 import { creaArchivio, type Leggibile } from "./archivio";
+import { DURATA_CON_GESTO } from "./avvisi";
 
 /**
  * Quanto resta a schermo un «Annulla» che nessuno tiene, in millisecondi.
  *
- * Dieci secondi, più dei sei dell'uscita spostata in `AvvisoAudio`: quello si
- * legge e basta, questo chiede un gesto, e chi si accorge di aver perso la coda
- * se ne accorge quando la musica cambia — un paio di secondi dopo il clic.
+ * Quanto ogni conferma con un tasto (`avvisi.ts`): erano dieci secondi in cima
+ * alla pagina, e coprivano l'elenco per tutto quel tempo. Cinque bastano a chi
+ * se ne accorge quando la musica cambia, e chi ci arriva col fuoco o col
+ * puntatore ferma il conto.
  */
-export const DURATA_ANNULLA = 10_000;
+export const DURATA_ANNULLA = DURATA_CON_GESTO;
 
 /** Il tempo, da fuori: quello della finestra, o uno finto nelle prove. */
 export interface Orologio {
@@ -156,7 +158,7 @@ export interface GestoriPresa {
   onPointerLeave: () => void;
 }
 
-function gestoriDi(conto: ContoAnnulla): GestoriPresa {
+export function gestoriDi(conto: ContoAnnulla): GestoriPresa {
   return {
     onFocus: () => conto.tieni("fuoco"),
     // Il fuoco che passa da «Annulla» alla × resta dentro: non è un lasciare.

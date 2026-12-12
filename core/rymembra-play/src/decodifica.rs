@@ -37,7 +37,7 @@ use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S32LE, CODEC_ID_TTA, CODEC_ID_VORBIS, CODEC_ID_WAVPACK,
 };
 use symphonia::core::codecs::audio::{
-    AudioCodecId, AudioCodecParameters, AudioDecoder, AudioDecoderOptions,
+    AudioCodecId, AudioCodecParameters, AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO,
 };
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::SeekErrorKind;
@@ -45,9 +45,7 @@ use symphonia::core::formats::probe::{Hint, Probe};
 use symphonia::core::formats::well_known::{
     FORMAT_ID_AIFF, FORMAT_ID_CAF, FORMAT_ID_OGG, FORMAT_ID_WAVE,
 };
-use symphonia::core::formats::{
-    FormatId, FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType,
-};
+use symphonia::core::formats::{FormatId, FormatOptions, FormatReader, SeekMode, Track, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Timestamp;
@@ -56,10 +54,12 @@ use crate::Codec;
 use crate::ape::FORMAT_ID_APE;
 
 mod canali;
+mod demultiplatore;
 mod opus;
 mod ricampionatore;
 
 use canali::Matrice;
+use demultiplatore::{Lettore, Preso, Sonda};
 use ricampionatore::Ricampionatore;
 
 /// I codec che sappiamo costruire.
@@ -178,6 +178,24 @@ pub trait Flusso: std::io::Read + std::io::Seek + Send + Sync {
         false
     }
 
+    /// Leggere da qui può aspettare la rete?
+    ///
+    /// # Perché il motore lo vuole sapere
+    ///
+    /// Perché il filo che decodifica è anche quello che esegue i comandi, e
+    /// una lettura che aspetta la rete lo ferma: il volume arriva dopo
+    /// secondi, il cursore non si muove. Per un flusso che risponde di sì il
+    /// motore mette il contenitore su un filo suo, e il filo dei comandi non
+    /// aspetta più nessuno: vedi `decodifica/demultiplatore.rs`.
+    ///
+    /// Non è [`Flusso::remoto`]: quello dice come *saltare*, e una voce di
+    /// «Ascolta insieme» che arriva da un altro PC è in rete ma salta esatta.
+    /// Un file — anche su una condivisione — risponde di no, e per lui non
+    /// cambia niente.
+    fn in_rete(&self) -> bool {
+        false
+    }
+
     /// Riceve la bandiera con cui chi comanda chiede di smettere di aspettare.
     ///
     /// Chi implementa questo metodo la conserva e la guarda mentre aspetta la
@@ -195,6 +213,25 @@ pub trait Flusso: std::io::Read + std::io::Seek + Send + Sync {
     /// - la bandiera non si abbassa qui: la abbassa chi l'ha alzata.
     fn ascolta_annullo(&mut self, annullo: Arc<AtomicBool>) {
         let _ = annullo;
+    }
+
+    /// Riceve la bandiera che il decodificatore tiene alzata **mentre cerca**
+    /// un punto del brano.
+    ///
+    /// # Perché una sorgente di rete la vuole
+    ///
+    /// Perché cercare non è leggere. Un FLAC o un Ogg si cercano per
+    /// bisezione: una decina di letture brevi sparse per il file, ognuna
+    /// buttata un istante dopo per la successiva, e solo l'ultima è il punto
+    /// da cui il brano suonerà. Una sorgente che a ogni salto chiede in
+    /// anticipo quel che viene dopo — come deve fare mentre si suona —
+    /// sprecherebbe la banda su una decina di posti in cui nessuno resterà, e
+    /// la toglierebbe alla sonda dopo. Con la bandiera alzata chiede poco e
+    /// niente in anticipo; abbassata, torna a tenersi avanti.
+    ///
+    /// Di serie non fa niente: per un file cercare costa quanto leggere.
+    fn ascolta_ricerca(&mut self, in_corso: Arc<AtomicBool>) {
+        let _ = in_corso;
     }
 }
 
@@ -685,6 +722,17 @@ fn parametri_audio(traccia: &Track) -> Option<&AudioCodecParameters> {
         .and_then(CodecParameters::audio)
 }
 
+/// La prima traccia audio con un codec che symphonia sa nominare.
+///
+/// È `FormatReader::first_track_known_codec`, scritta sulle tracce invece che
+/// sul contenitore: quando il contenitore sta su un filo suo, di qua restano
+/// le tracce e non lui.
+fn prima_traccia_audio(tracce: &[Track]) -> Option<&Track> {
+    tracce.iter().find(|traccia| {
+        parametri_audio(traccia).is_some_and(|parametri| parametri.codec != CODEC_ID_NULL_AUDIO)
+    })
+}
+
 /// Il contenitore è un Ogg? Vedi [`origine`].
 fn e_ogg(formato: &dyn FormatReader) -> bool {
     formato.format_info().format == FORMAT_ID_OGG
@@ -817,7 +865,7 @@ fn kbps_medi(byte: Option<u64>, fotogrammi: Option<u64>, frequenza: u32) -> Opti
 /// Un brano aperto, che consegna campioni alla frequenza dell'uscita.
 pub struct Decodificatore {
     track_id: i64,
-    formato: Box<dyn FormatReader>,
+    formato: Lettore,
     decodificatore: Box<dyn AudioDecoder>,
     /// L'identificativo che symphonia dà alla traccia dentro il contenitore.
     traccia: u32,
@@ -870,6 +918,18 @@ pub struct Decodificatore {
     origine_ms: u64,
     /// I byte arrivano dalla rete. Vedi [`Flusso::remoto`].
     remoto: bool,
+    /// Leggere può aspettare la rete. Vedi [`Flusso::in_rete`].
+    in_rete: bool,
+    /// L'ultima [`Self::prossimo`] non ha consegnato niente perché i pacchetti
+    /// non sono ancora arrivati, e non perché il brano sia finito. Vedi
+    /// [`Self::affamato`].
+    affamato: bool,
+    /// Il bersaglio di un salto chiesto al filo che legge e non ancora
+    /// arrivato, in millisecondi. Vedi [`Self::in_atterraggio`].
+    in_atterraggio: Option<u64>,
+    /// Alzata mentre il contenitore cerca un punto: la sorgente la guarda.
+    /// Vedi [`Flusso::ascolta_ricerca`].
+    ricerca: Arc<AtomicBool>,
     /// La bandiera dell'annullo, se chi ha aperto ne ha data una.
     annullo: Option<Arc<AtomicBool>>,
     /// Com'è fatto quel che si suona. Vedi [`FormatoSuonato`].
@@ -938,7 +998,10 @@ impl Decodificatore {
         if let Some(bandiera) = annullo.as_ref() {
             sorgente.media.ascolta_annullo(Arc::clone(bandiera));
         }
+        let ricerca = Arc::new(AtomicBool::new(false));
+        sorgente.media.ascolta_ricerca(Arc::clone(&ricerca));
         let remoto = sorgente.media.remoto();
+        let in_rete = sorgente.media.in_rete();
         let lunghezza = sorgente.media.lunghezza();
 
         let guasto = Guasto::default();
@@ -1103,7 +1166,7 @@ impl Decodificatore {
 
         let mut aperto = Self {
             track_id,
-            formato,
+            formato: Lettore::Qui(formato),
             decodificatore,
             traccia: numero_traccia,
             forma,
@@ -1126,6 +1189,10 @@ impl Decodificatore {
             fine_flusso_ms,
             origine_ms: 0,
             remoto,
+            in_rete,
+            affamato: false,
+            in_atterraggio: None,
+            ricerca,
             annullo,
             formato_suonato,
             segmento,
@@ -1150,9 +1217,67 @@ impl Decodificatore {
 
     /// La bandiera dell'annullo, se è stato aperto con una. Vedi
     /// [`Self::apri_con_annullo`].
+    ///
+    /// `None` anche quando il contenitore sta su un filo suo
+    /// ([`Self::su_un_filo_suo`]): lì il filo che decodifica non aspetta mai
+    /// la rete, quindi non c'è niente che un comando debba interrompere — e
+    /// la bandiera la muove chi chiede il salto.
     #[must_use]
     pub fn bandiera(&self) -> Option<Arc<AtomicBool>> {
+        if self.formato.e_altrove() {
+            return None;
+        }
         self.annullo.clone()
+    }
+
+    /// Mette il contenitore su un filo suo, se leggere può aspettare la rete.
+    ///
+    /// Da lì in poi [`Self::prossimo`] e [`Self::cerca`] non aspettano più:
+    /// vedi [`Self::affamato`] e [`Self::in_atterraggio`]. Lo chiama il
+    /// motore, che ha un filo dei comandi da non fermare; chi decodifica un
+    /// brano da capo a fondo e può aspettare — l'analisi, l'impronta — non lo
+    /// chiama, e continua a leggere sul suo filo.
+    ///
+    /// Non fa niente per un file, né per un brano aperto senza bandiera
+    /// d'annullo: senza, il filo che legge non avrebbe modo di lasciare una
+    /// lettura a metà quando arriva un salto.
+    #[must_use]
+    pub fn su_un_filo_suo(mut self) -> Self {
+        if !self.in_rete {
+            return self;
+        }
+        let Some(annullo) = self.annullo.clone() else {
+            return self;
+        };
+        self.formato = self.formato.altrove(annullo, Arc::clone(&self.ricerca));
+        self
+    }
+
+    /// Il contenitore di questo brano sta su un filo suo: vedi
+    /// [`Self::su_un_filo_suo`].
+    #[must_use]
+    pub const fn legge_altrove(&self) -> bool {
+        self.formato.e_altrove()
+    }
+
+    /// L'ultima [`Self::prossimo`] ha risposto `false` perché i pacchetti non
+    /// sono ancora arrivati dalla rete, e non perché il brano sia finito.
+    ///
+    /// Chi chiama non passa al brano dopo e non dichiara niente: torna al suo
+    /// giro, e richiede. Sempre falso per un contenitore che sta sul filo di
+    /// chi decodifica: lì `prossimo` aspetta.
+    #[must_use]
+    pub const fn affamato(&self) -> bool {
+        self.affamato
+    }
+
+    /// Un salto chiesto con [`Self::cerca`] non è ancora arrivato.
+    ///
+    /// Vale solo per un contenitore su un filo suo: lì `cerca` torna subito, e
+    /// l'esito — anche il guasto — lo consegna una [`Self::prossimo`] dopo.
+    #[must_use]
+    pub const fn in_atterraggio(&self) -> bool {
+        self.in_atterraggio.is_some()
     }
 
     /// Quale brano sta decodificando.
@@ -1283,47 +1408,25 @@ impl Decodificatore {
         } else {
             SeekMode::Accurate
         };
-        // L'esito si lega prima: `self.formato` è preso in prestito mutabile
-        // dalla `seek`, e chiamare `self.guasto` dentro il `map_err` vorrebbe
-        // dire prenderlo una seconda volta.
-        let esito = self.formato.seek(
-            modo,
-            SeekTo::Timestamp {
-                ts: self.orologio.ts_nel_file(partenza),
-                track_id: self.traccia,
-            },
-        );
-        if let Err(err) = esito {
-            // 1. L'annullo, che non è un guasto di nessun tipo.
-            if let Some(annullo) = self.annullato() {
-                return Err(annullo);
-            }
-            // 2. La rete, che è ritentabile e non è una fine di brano.
-            if let Some(rete) = se_di_rete(&err) {
-                return Err(rete);
-            }
-            // 3. Il tetto non arriva ovunque — un MP3 senza intestazione Xing
-            //    dichiara `num_frames` per stima, e non ogni contenitore lo
-            //    dichiara: qui il rifiuto si accetta per quello che è, cioè un
-            //    brano finito.
-            if oltre_la_fine(&err) {
-                // …tranne quando dice che un brano d'immagine sta in un anello
-                // dopo di un Ogg concatenato: symphonia cerca solo nell'anello
-                // corrente, e quel brano risulterebbe vuoto senza un perché.
-                // Si dice invece che non lo sappiamo suonare, come quando
-                // l'anello comincia mentre si suona (vedi [`Self::nuovo_anello`]).
-                if self.segmento.is_some()
-                    && e_ogg(self.formato.as_ref())
-                    && self.c_e_un_anello_dopo()?
-                {
-                    self.esaurito = true;
-                    return Err(ogg_concatenato_in_immagine());
+        let ts = self.orologio.ts_nel_file(partenza);
+        // Sul filo di chi decodifica il salto si fa adesso, e l'esito si sa
+        // subito. Su un filo suo si chiede e basta: l'esito arriverà con i
+        // pacchetti, e se è un guasto lo consegnerà [`Self::prossimo`] — vedi
+        // [`Self::in_atterraggio`].
+        match self.formato.salta_qui(modo, self.traccia, ts) {
+            Some(Ok(())) => {}
+            Some(Err(err)) => {
+                if !self.salto_fallito(&err, None, bersaglio)? {
+                    return Ok(());
                 }
-                self.a_fine_flusso(bersaglio);
-                return Ok(());
             }
-            // 4. Tutto il resto è davvero un guasto.
-            return Err(self.guasto(&err));
+            None => {
+                // La sonda dell'anello dopo parte insieme al salto: se il
+                // salto cade oltre la fine, il filo che legge guarda già lì.
+                let sonda = self.sonda_dell_anello();
+                self.formato.chiedi_il_salto(modo, self.traccia, ts, sonda);
+                self.in_atterraggio = Some(bersaglio);
+            }
         }
         // Lo stato interno del decodificatore contiene fotogrammi che
         // appartengono al punto di prima: tenerli produrrebbe uno schiocco.
@@ -1363,43 +1466,94 @@ impl Decodificatore {
     /// `false` anche quando non si riesce a saperlo: si resta al brano vuoto,
     /// che era quel che succedeva prima.
     fn c_e_un_anello_dopo(&mut self) -> Result<bool, AppError> {
-        /// I pacchetti da leggere al massimo: da un secondo prima della fine
-        /// sono qualche decina, e oltre questo qualcosa non va come si crede.
-        const TETTO: usize = 1_000;
-        let fine = self
-            .formato
-            .tracks()
-            .iter()
-            .find(|t| t.id == self.traccia)
-            .and_then(|t| Some((t.start_ts, t.num_frames?)));
-        let Some((inizio, fotogrammi)) = fine else {
+        let Some(sonda) = self.sonda_dell_anello() else {
             return Ok(false);
         };
+        match self.formato.anello_dopo_qui(sonda) {
+            Some(Ok(c_e)) => Ok(c_e),
+            Some(Err(err)) => self.annullo_o_rete(&err).map_or(Ok(false), Err),
+            // Su un filo suo la risposta arriva con l'esito del salto: vedi
+            // [`Self::salto_fallito`].
+            None => Ok(false),
+        }
+    }
+
+    /// Dove guardare se dopo l'anello corrente ne comincia un altro: un
+    /// secondo prima della sua fine. `None` se non serve saperlo — non è un
+    /// brano d'immagine dentro un Ogg — o se il contenitore non dichiara dove
+    /// l'anello finisce.
+    fn sonda_dell_anello(&self) -> Option<Sonda> {
+        if self.segmento.is_none() || !self.formato.e_ogg() {
+            return None;
+        }
+        let (inizio, fotogrammi) = self
+            .formato
+            .tracce()
+            .iter()
+            .find(|t| t.id == self.traccia)
+            .and_then(|t| Some((t.start_ts, t.num_frames?)))?;
         let un_secondo = u64::from(self.orologio.frequenza);
         let ts = Timestamp::new(
             inizio
                 .get()
                 .saturating_add(self.orologio.unita(fotogrammi.saturating_sub(un_secondo))),
         );
-        let esito = self.formato.seek(
-            SeekMode::Accurate,
-            SeekTo::Timestamp {
-                ts,
-                track_id: self.traccia,
-            },
-        );
-        if let Err(err) = esito {
-            return self.annullo_o_rete(&err).map_or(Ok(false), Err);
+        Some(Sonda {
+            traccia: self.traccia,
+            ts,
+        })
+    }
+
+    /// Un salto non è riuscito: che cosa vuol dire?
+    ///
+    /// `Ok(true)` non esce mai: o è un errore da dire a chi sta sopra, o il
+    /// brano è finito lì (`Ok(false)`) e chi ha chiesto il salto non deve fare
+    /// altro. `anello_dopo` è la risposta del filo che legge, quando il
+    /// contenitore sta su un filo suo; `None` vuol dire «guardalo adesso».
+    ///
+    /// # L'ordine dei riconoscimenti
+    ///
+    /// È quello di [`Self::cerca`], e la ragione sta scritta là: l'annullo, poi
+    /// la rete, poi la fine del brano, e solo in fondo il guasto.
+    fn salto_fallito(
+        &mut self,
+        err: &symphonia::core::errors::Error,
+        anello_dopo: Option<bool>,
+        bersaglio: u64,
+    ) -> Result<bool, AppError> {
+        // 1. L'annullo, che non è un guasto di nessun tipo.
+        if let Some(annullo) = self.annullato() {
+            return Err(annullo);
         }
-        for _ in 0..TETTO {
-            match self.formato.next_packet() {
-                Ok(Some(_)) => {}
-                Ok(None) => return Ok(false),
-                Err(symphonia::core::errors::Error::ResetRequired) => return Ok(true),
-                Err(err) => return self.annullo_o_rete(&err).map_or(Ok(false), Err),
+        // 2. La rete, che è ritentabile e non è una fine di brano.
+        if let Some(rete) = se_di_rete(err) {
+            return Err(rete);
+        }
+        // 3. Il tetto non arriva ovunque — un MP3 senza intestazione Xing
+        //    dichiara `num_frames` per stima, e non ogni contenitore lo
+        //    dichiara: qui il rifiuto si accetta per quello che è, cioè un
+        //    brano finito.
+        if oltre_la_fine(err) {
+            // …tranne quando dice che un brano d'immagine sta in un anello
+            // dopo di un Ogg concatenato: symphonia cerca solo nell'anello
+            // corrente, e quel brano risulterebbe vuoto senza un perché.
+            // Si dice invece che non lo sappiamo suonare, come quando
+            // l'anello comincia mentre si suona (vedi [`Self::nuovo_anello`]).
+            if self.segmento.is_some() && self.formato.e_ogg() {
+                let c_e = match anello_dopo {
+                    Some(c_e) => c_e,
+                    None => self.c_e_un_anello_dopo()?,
+                };
+                if c_e {
+                    self.esaurito = true;
+                    return Err(ogg_concatenato_in_immagine());
+                }
             }
+            self.a_fine_flusso(bersaglio);
+            return Ok(false);
         }
-        Ok(false)
+        // 4. Tutto il resto è davvero un guasto.
+        Err(self.guasto(err))
     }
 
     /// L'annullo o la rete, se l'errore è uno dei due: i guasti che nessuna
@@ -1460,7 +1614,14 @@ impl Decodificatore {
     }
 
     /// La bandiera dell'annullo è alzata? Allora ecco l'errore da dire.
+    ///
+    /// Mai, quando il contenitore sta su un filo suo: lì la bandiera la alza
+    /// chi chiede un salto, per fermare la lettura dell'altro filo, e non dice
+    /// niente di quel che questo sta facendo — che non aspetta la rete.
     fn annullato(&self) -> Option<AppError> {
+        if self.formato.e_altrove() {
+            return None;
+        }
         annullato(self.annullo.as_ref())
     }
 
@@ -1539,10 +1700,14 @@ impl Decodificatore {
 
     fn prossimo_dentro(&mut self, fuori: &mut Vec<f32>, lascia: bool) -> Result<bool, AppError> {
         fuori.clear();
-        if self.esaurito {
-            return Ok(false);
-        }
+        self.affamato = false;
         loop {
+            // Dentro il giro, e non solo in testa: l'esito di un salto arrivato
+            // dal filo che legge può dire proprio questo — il bersaglio cadeva
+            // oltre la fine — e allora il brano è finito adesso.
+            if self.esaurito {
+                return Ok(false);
+            }
             // L'annullo si guarda a ogni giro, e non solo sugli errori e alla
             // fine del flusso. Questo ciclo può girare a lungo **senza**
             // consegnare niente: pacchetti che non si decodificano e si
@@ -1563,15 +1728,31 @@ impl Decodificatore {
             if self.al_taglio {
                 return self.fine_del_flusso(fuori, lascia);
             }
-            let pacchetto = match self.formato.next_packet() {
-                Ok(Some(p)) => p,
+            let pacchetto = match self.formato.prendi() {
+                Preso::Pacchetto(p) => p,
+                // I pacchetti non sono ancora arrivati: non è la fine e non è
+                // un guasto. Chi chiama lo legge in [`Self::affamato`] e torna
+                // più tardi.
+                Preso::NonAncora => {
+                    self.affamato = true;
+                    return Ok(false);
+                }
+                // Il salto chiesto al filo che legge è arrivato: da qui i
+                // pacchetti sono quelli del posto nuovo.
+                Preso::Atterrato(esito) => {
+                    let bersaglio = self.in_atterraggio.take().unwrap_or(0);
+                    if let Err(fallito) = esito {
+                        self.salto_fallito(&fallito.errore, Some(fallito.anello_dopo), bersaglio)?;
+                    }
+                    continue;
+                }
                 // La fine del flusso, che in 0.6 si dice così e non più con un
                 // errore di lettura.
-                Ok(None) => return self.fine_del_flusso(fuori, lascia),
+                Preso::Fine => return self.fine_del_flusso(fuori, lascia),
                 // Un Ogg concatenato: comincia un anello nuovo, con i suoi
                 // parametri. Prima era un guasto — il brano si fermava lì e la
                 // coda saltava al successivo, a metà di una registrazione.
-                Err(symphonia::core::errors::Error::ResetRequired) => {
+                Preso::Errore(symphonia::core::errors::Error::ResetRequired) => {
                     if let Err(err) = self.nuovo_anello(fuori) {
                         self.esaurito = true;
                         return Err(err);
@@ -1582,7 +1763,7 @@ impl Decodificatore {
                     self.conta(fuori);
                     return Ok(true);
                 }
-                Err(err) => return self.fine_o_guasto(&err, fuori, lascia),
+                Preso::Errore(err) => return self.fine_o_guasto(&err, fuori, lascia),
             };
 
             if pacchetto.track_id != self.traccia {
@@ -1989,11 +2170,7 @@ impl Decodificatore {
             })
             .with_cause("Ogg concatenato: il nuovo anello non ha tracce audio".to_owned())
         };
-        let Some(traccia) = self
-            .formato
-            .first_track_known_codec(TrackType::Audio)
-            .cloned()
-        else {
+        let Some(traccia) = prima_traccia_audio(self.formato.tracce()).cloned() else {
             return Err(senza_audio());
         };
         let Some(parametri) = parametri_audio(&traccia).cloned() else {
@@ -2033,7 +2210,7 @@ impl Decodificatore {
         )
         .map(|fine| self.origine_ms.saturating_add(fine));
 
-        let ogg = e_ogg(self.formato.as_ref());
+        let ogg = self.formato.e_ogg();
         self.decodificatore = decodificatore;
         self.traccia = numero;
         self.orologio = Orologio::da(&traccia, frequenza, ogg);
@@ -2054,7 +2231,7 @@ impl Decodificatore {
     fn rifai_codec(&mut self) -> Result<(), AppError> {
         let parametri = self
             .formato
-            .tracks()
+            .tracce()
             .iter()
             .find(|t| t.id == self.traccia)
             .and_then(parametri_audio)

@@ -112,6 +112,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -448,6 +449,9 @@ struct Dentro {
     /// Un altro processo tiene la cartella (vedi [`Cache::condivisa`]): la
     /// cache resta spenta, e non si riaccende.
     condivisa: bool,
+    /// Nessuno misura le copie complete (vedi [`Cache::senza_misure`]): non
+    /// si trattengono oltre il tetto.
+    senza_misure: AtomicBool,
     /// Il file di [`BLOCCO`], col lucchetto preso: tenuto aperto finché la
     /// cache vive, che è quel che tiene il lucchetto. `None` se è di un
     /// altro, o se il sistema non sa dare lucchetti.
@@ -577,6 +581,7 @@ impl Cache {
                 tolti: HashMap::new(),
             }),
             libera: Condvar::new(),
+            senza_misure: AtomicBool::new(false),
             avviso: Mutex::new(None),
             lavori: Mutex::new(None),
             condivisa,
@@ -756,6 +761,17 @@ impl Cache {
         (copia.usabile() && copia.completa()).then(|| percorso(&self.dentro.cartella, &nome, DATI))
     }
 
+    /// C'è almeno un pezzo di questa copia, completa o no.
+    #[must_use]
+    pub fn contiene(&self, chiave: &Chiave) -> bool {
+        let stato = self.dentro.blocca();
+        stato.attiva
+            && stato
+                .copie
+                .get(&chiave.nome())
+                .is_some_and(|copia| copia.usabile() && !copia.segmenti.is_empty())
+    }
+
     /// Le copie complete ancora da misurare, dalla meno usata di recente.
     ///
     /// Il segno sta nell'indice e sopravvive a una chiusura, ma l'avviso di
@@ -814,6 +830,33 @@ impl Cache {
                 .aspetta_le_tolte(guardia, |copia| copia.chiave.conto == conto),
         );
         nomi.len()
+    }
+
+    /// Butta la copia di questa chiave: chi la usa in quel momento la finisce,
+    /// e i suoi file se ne vanno con lui. Per chi sa, da fuori, che quei byte
+    /// non sono più buoni — il file dietro è cambiato senza cambiare versione.
+    pub fn scarta(&self, chiave: &Chiave) {
+        let mut guardia = self.dentro.blocca();
+        let stato = &mut *guardia;
+        let nome = chiave.nome();
+        if stato.copie.get(&nome).is_some_and(|copia| !copia.tolta) {
+            self.dentro.togli(stato, &nome);
+        }
+    }
+
+    /// Le copie complete non aspettano nessuna misura, e se ne vanno come le
+    /// altre: per una cache che nessuno misura — i brani degli altri
+    /// dispositivi, che li misura chi li ha. Senza, ogni copia completa
+    /// resterebbe fino al doppio del tetto. Da chiamare subito dopo
+    /// [`Self::apri`].
+    pub fn senza_misure(&self) {
+        self.dentro.senza_misure.store(true, Ordering::Relaxed);
+        let mut guardia = self.dentro.blocca();
+        let stato = &mut *guardia;
+        for copia in stato.copie.values_mut() {
+            copia.da_misurare = false;
+        }
+        self.dentro.fai_posto(stato, None);
     }
 
     /// La copia è stata misurata: da qui in poi se ne va come le altre.
@@ -887,6 +930,11 @@ impl Drop for Cache {
 }
 
 impl Dentro {
+    /// Le copie complete aspettano una misura: vedi [`Cache::senza_misure`].
+    fn si_misura(&self) -> bool {
+        !self.senza_misure.load(Ordering::Relaxed)
+    }
+
     fn blocca(&self) -> MutexGuard<'_, Stato> {
         self.stato.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1148,7 +1196,7 @@ impl Dentro {
                     // posto: quella va ricomposta, dal filo, prima di essere un
                     // file che l'analisi sa aprire.
                     if copia.completa() {
-                        copia.da_misurare = true;
+                        copia.da_misurare = self.si_misura();
                         completata = true;
                         lavori.push(Lavoro::Salva(nome.to_owned()));
                     } else if !copia.ricomponendo {
@@ -1335,7 +1383,7 @@ impl Dentro {
                     pos: 0,
                 }];
                 copia.fine_dati = totale;
-                copia.da_misurare = true;
+                copia.da_misurare = self.si_misura();
                 copia.sporca = true;
                 copia.non_salvati = 0;
                 stato.usati = stato.usati.saturating_sub(prima).saturating_add(totale);
@@ -1492,6 +1540,63 @@ impl Sorgente for ConCache {
             url_finale: None,
             ..pezzo
         })
+    }
+
+    /// Lo stesso pezzo, coi byte consegnati mentre arrivano dal servizio.
+    ///
+    /// Dalla cache arrivano tutti insieme, che dal disco vuol dire subito.
+    /// Dalla rete passano a chi legge **e** si tengono da parte: quando la
+    /// richiesta è arrivata in fondo si scrivono in cache, come sempre, in un
+    /// pezzo solo. Una richiesta caduta o lasciata a metà non si scrive — è la
+    /// regola di prima — ma chi leggeva i suoi primi byte li ha già avuti.
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        let dentro = &self.cache.dentro;
+        let Some(chiave) = self.chiave.as_ref().filter(|_| dentro.attiva()) else {
+            return self.sorgente.pezzo_a_tratti(da, quanti, avanti, arriva);
+        };
+        let nome = chiave.nome();
+        let quanti = match dentro.dal_disco(&nome, da, quanti) {
+            DalDisco::Pezzo(pezzo) => {
+                arriva(&pezzo.byte, pezzo.totale);
+                return Ok(pezzo.totale);
+            }
+            DalDisco::Leggi { tratti, totale } => {
+                let byte = leggi_tratti(&percorso(&dentro.cartella, &nome, DATI), &tratti);
+                dentro.letto(&nome, byte.is_some());
+                match byte {
+                    Some(byte) => {
+                        arriva(&byte, totale);
+                        return Ok(totale);
+                    }
+                    None => quanti,
+                }
+            }
+            DalDisco::Manca(quanti) => quanti,
+        };
+        // La capienza no: `quanti` lo decide chi chiama. Cresce con quel che
+        // arriva, e non supera mai una richiesta del flusso.
+        let mut byte = Vec::new();
+        let mut totale = None;
+        let detto = self
+            .sorgente
+            .pezzo_a_tratti(da, quanti, avanti, &mut |tratto, quanto| {
+                byte.extend_from_slice(tratto);
+                totale = totale.or(quanto);
+                arriva(tratto, quanto);
+            })?;
+        let pezzo = Pezzo {
+            byte,
+            totale: totale.or(detto),
+            url_finale: None,
+        };
+        dentro.scrivi(chiave, self.epoca, da, &pezzo);
+        Ok(pezzo.totale)
     }
 }
 

@@ -52,7 +52,7 @@ use rymembra_domain::errors::{AppError, ErrorCode};
 use rymembra_domain::nuvola::{Cambio, Servizio, VoceRemota, interessa};
 use rymembra_net::flusso::Sorgente;
 use rymembra_net::http::{
-    Cancello, Corpo, DiFila, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, percento,
+    Cancello, Consegna, Corpo, DiFila, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, percento,
 };
 
 use super::lettura::TETTO_LETTURA;
@@ -648,6 +648,41 @@ impl Sorgente for DaWebDav {
         quanti: u64,
         avanti: &dyn Fn() -> bool,
     ) -> Result<Pezzo, AppError> {
+        self.leggi_verso(da, quanti, avanti, &mut Consegna::raccolta())
+    }
+
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        let pezzo = {
+            let mut consegna = Consegna::a_tratti(&mut *arriva);
+            self.leggi_verso(da, quanti, avanti, &mut consegna)?
+        };
+        // Da un server che ignora `Range` i byte arrivano tutti insieme, nel
+        // pezzo: si consegnano adesso.
+        if !pezzo.byte.is_empty() {
+            arriva(&pezzo.byte, pezzo.totale);
+        }
+        Ok(pezzo.totale)
+    }
+}
+
+impl DaWebDav {
+    /// Il corpo di [`Sorgente::pezzo_finche`] e di [`Sorgente::pezzo_a_tratti`]:
+    /// le stesse regole, coi byte raccolti o consegnati mentre arrivano. Un
+    /// server che ignora `Range` si legge di fila, e lì i byte tornano sempre
+    /// nel [`Pezzo`].
+    fn leggi_verso(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        consegna: &mut Consegna<'_>,
+    ) -> Result<Pezzo, AppError> {
         let tradotto = |err: AppError| match err.code() {
             ErrorCode::NetHttp { status: 401, .. } => AppError::new(ErrorCode::CloudAuthExpired {
                 servizio: Servizio::WebDav.nome().to_owned(),
@@ -659,10 +694,15 @@ impl Sorgente for DaWebDav {
             _ => err,
         };
         if !self.senza_intervalli.load(Ordering::Acquire) {
-            match self
-                .flusso
-                .intervallo_con(&self.url, da, quanti, avanti, &self.intestazioni())
-            {
+            match self.flusso.intervallo_verso(
+                &self.url,
+                da,
+                quanti,
+                avanti,
+                &self.intestazioni(),
+                None,
+                consegna,
+            ) {
                 // Un `200` a una richiesta da metà file: il server ignora
                 // `Range`, e il brano si legge di fila da qui in poi.
                 Err(err) if da > 0 && matches!(err.code(), ErrorCode::DownloadBadResponse) => {

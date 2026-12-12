@@ -201,6 +201,8 @@ const ATTESE_MOVIMENTO = {
     "Il luccichio dei segnaposto. È una posizione di sfondo che si muove, non uno pseudo-elemento, perché `skeleton` promette il suo `::after` alle skin. Spento da `.skeleton { animation: none }`: resta il riquadro — quello che dice «qui arriverà qualcosa» — e sparisce solo la banda.",
   "lettura-scorre":
     "La barra indeterminata della lettura di un collegamento: quante pagine saranno non si sa, e la barra non lo stima. Spenta da `.lettura-link .barra[data-indeterminata] .riempimento`, che resta ferma al 30% — cioè quel che quella barra vuol dire anche mentre si muove.",
+  "giro-attivita":
+    "L'anellino di Attività attorno al segno che la apre: gira finché c'è un lavoro lungo — una scansione, un download, una lettura — e fermo direbbe «sta succedendo qualcosa» con lo stesso disegno di «si è bloccato». Spento da `.anello-attivita { animation: none }`, sia con `prefers-reduced-motion` sia con «Riduci tutto» (`movimento.css`): l'anello resta, chiuso, e dice che c'è un lavoro anche senza girare.",
   "aggiornamento-respiro":
     "L'icona della scheda di aggiornamento, che respira mentre scarica, verifica o installa: ferma direbbe «non sta succedendo niente». Spenta da `.aggiornamento .icona-fase[data-attiva] svg { animation: none }`, sia con `prefers-reduced-motion` (`libreria.css`) sia con «Riduci tutto» (`movimento.css`): l'icona resta, e il passo lo dice la fila di parole.",
 };
@@ -245,6 +247,8 @@ const ATTESE_FOGLIO = {
   "posto-page-header": "Come `posto-content`: il posto `page-header`, nello scafale del telefono.",
   "posto-phone-nav":
     "Come `posto-content`: il posto `phone-nav`, che esiste solo nello scafale del telefono.",
+  "posto-column":
+    "Come `posto-content`: il posto `column`, la terza colonna, che sul tablet è il lettore fisso a destra (`telefono.css`).",
 };
 
 /*

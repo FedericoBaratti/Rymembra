@@ -311,6 +311,149 @@ pub async fn playlist_togli(
         .await
 }
 
+/// Toglie un brano da una playlist ovunque ci sia: il gesto di «Salvato in»,
+/// dove si toglie la spunta a una playlist e non a una riga.
+#[tauri::command]
+pub async fn playlist_togli_il_brano(
+    app: tauri::AppHandle,
+    id: i64,
+    brano: i64,
+) -> Esito<PlaylistSummary> {
+    LIBRERIA
+        .comanda("brano tolto da una playlist", move || {
+            let stato = stato_di::<Stato>(&app)?;
+            let esito = con_libreria(&stato, |libreria| {
+                playlists::togli_il_brano(&mut libreria.connection, id, brano)
+            })
+            .map_err(errore);
+            crate::nuvola::se_riuscito(&app, esito)
+        })
+        .await
+}
+
+/// Le playlist fatte a mano che contengono il brano: le spunte di «Salvato in».
+#[tauri::command]
+pub async fn playlist_con_il_brano(app: tauri::AppHandle, brano: i64) -> Esito<Vec<i64>> {
+    leggi_la_libreria(app, "playlist di un brano", move |libreria| {
+        playlists::con_il_brano(&libreria.connection, brano)
+    })
+    .await
+    .map_err(errore)
+}
+
+/// Scrive la descrizione di una playlist; vuota la toglie.
+#[tauri::command]
+pub async fn playlist_descrivi(
+    app: tauri::AppHandle,
+    id: i64,
+    descrizione: Option<String>,
+) -> Esito<PlaylistSummary> {
+    LIBRERIA
+        .comanda("descrizione di una playlist", move || {
+            let stato = stato_di::<Stato>(&app)?;
+            let esito = con_libreria(&stato, |libreria| {
+                playlists::descrivi(&libreria.connection, id, descrizione.as_deref())
+            })
+            .map_err(errore);
+            crate::nuvola::se_riuscito(&app, esito)
+        })
+        .await
+}
+
+/// Quanto può pesare l'immagine scelta come copertina di una playlist: venti
+/// mebibyte, una foto del telefono con margine.
+const COPERTINA_MASSIMA_MIB: u32 = 20;
+
+/// Legge l'immagine scelta, entro [`COPERTINA_MASSIMA_MIB`].
+///
+/// Il percorso non va nel diario: l'errore lo porta come parametro del codice,
+/// e la causa è solo il tipo del guasto.
+fn leggi_l_immagine(percorso: &Path) -> Result<Vec<u8>, AppError> {
+    use std::io::Read as _;
+    let limite = u64::from(COPERTINA_MASSIMA_MIB) * 1024 * 1024;
+    let guasto = |err: &std::io::Error| {
+        AppError::new(ErrorCode::FsReadFailed {
+            path: percorso.display().to_string(),
+            detail: None,
+        })
+        .with_cause(err.kind().to_string())
+    };
+    let file = std::fs::File::open(percorso).map_err(|err| guasto(&err))?;
+    let mut byte = Vec::new();
+    file.take(limite + 1)
+        .read_to_end(&mut byte)
+        .map_err(|err| guasto(&err))?;
+    if u64::try_from(byte.len()).unwrap_or(u64::MAX) > limite {
+        return Err(AppError::new(ErrorCode::LibraryCoverTooLarge {
+            limite_mib: COPERTINA_MASSIMA_MIB,
+        }));
+    }
+    Ok(byte)
+}
+
+/// Dà a una playlist la copertina letta da `percorso`, o la toglie con `null`:
+/// torna il mosaico.
+///
+/// L'immagine si legge e si decodifica fuori dal lucchetto della libreria: una
+/// foto da dodici megapixel costa qualche decimo di secondo, e la libreria
+/// intanto deve rispondere. Sul telefono il percorso è la copia che il
+/// selettore di file ha fatto nella cache.
+#[tauri::command]
+pub async fn playlist_copertina(
+    app: tauri::AppHandle,
+    id: i64,
+    percorso: Option<String>,
+) -> Esito<PlaylistSummary> {
+    LIBRERIA
+        .comanda("copertina di una playlist", move || {
+            let stato = stato_di::<Stato>(&app)?;
+            let scelta = match percorso {
+                None => None,
+                Some(percorso) => {
+                    let negozio = con_libreria(&stato, |libreria| Ok(libreria.covers.clone()))
+                        .map_err(errore)?;
+                    let byte = leggi_l_immagine(Path::new(&percorso)).map_err(errore)?;
+                    Some(
+                        negozio
+                            .store(&byte, rymembra_app::covers::CoverSource::Manual)
+                            .map_err(errore)?,
+                    )
+                }
+            };
+            let esito = con_libreria(&stato, |libreria| {
+                playlists::imposta_copertina(&libreria.connection, id, scelta.as_ref())
+            })
+            .map_err(errore);
+            crate::nuvola::se_riuscito(&app, esito)
+        })
+        .await
+}
+
+/// I brani da proporre in fondo a una playlist fatta a mano. `giro` cambia i
+/// semi: è «Aggiorna».
+///
+/// Solo brani che adesso partono: i dispositivi che non rispondono restano
+/// fuori, come per la radio.
+#[tauri::command]
+pub async fn playlist_consigliati(
+    app: tauri::AppHandle,
+    id: i64,
+    giro: u32,
+) -> Esito<Vec<TrackSummary>> {
+    let origine = crate::lontano::origine_che_suona(&app);
+    leggi_la_libreria(app, "consigliati di una playlist", move |libreria| {
+        rymembra_app::autoplay::consigliati(
+            &libreria.connection,
+            id,
+            giro,
+            crate::stato::adesso_ms(),
+            &origine,
+        )
+    })
+    .await
+    .map_err(errore)
+}
+
 /// Sposta un brano dentro una playlist.
 ///
 /// `brano` è quello che la finestra vedeva in `da`, con la stessa regola di

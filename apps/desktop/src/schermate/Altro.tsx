@@ -1,13 +1,13 @@
 /**
- * Altro: la quarta scheda del telefono.
+ * Il contenuto del pannello laterale del telefono.
  *
  * Quel che sul computer sta ai margini della finestra — «Ascolta insieme» nella
- * barra del lettore, le Impostazioni e le donazioni in fondo alla barra
- * laterale, le importazioni dietro un toast — sul telefono non ha un margine in
- * cui stare. Prima stava in un cassetto che scorreva da sinistra: una seconda
- * navigazione, nascosta dietro la prima, che si apriva sopra la pagina e la
- * copriva. Adesso è una pagina, con le sue righe raggruppate per cosa fanno, e
- * Indietro ne esce come da ogni altra scheda.
+ * barra del lettore, la cronologia nella colonna di destra, le Impostazioni e
+ * le donazioni in fondo alla barra laterale, le importazioni dietro un toast —
+ * sul telefono non ha un margine in cui stare. È stato una quarta scheda,
+ * «Altro»; adesso le schede sono tre, come quelle di Spotify, e queste righe
+ * stanno nel pannello che entra da sinistra toccando il segno di Rymembra in
+ * alto a sinistra (`parti/PannelloLaterale.tsx`), raggruppate per cosa fanno.
  *
  * Le righe sono grandi — cinquantasei pixel, un'icona su una tessera, una riga
  * che dice a cosa serve — perché qui si viene di rado, e chi ci viene deve
@@ -61,17 +61,11 @@ function Gruppo({ titolo, children }: { titolo: string; children: ReactNode }) {
   );
 }
 
-export function Altro({
-  onInsieme,
-  onImportazioni,
-  onIncollaLink,
-  onCartelle,
-  onImpostazioni,
-  onDona,
-  onDispositivo,
-  onCollega,
-}: {
+/** Quel che fanno le righe del pannello. */
+export interface AzioniAltro {
   onInsieme: () => void;
+  /** Apre «Recenti»: gli ascolti, dal più recente. */
+  onRecenti: () => void;
   onImportazioni: () => void;
   onIncollaLink: () => void;
   onCartelle: () => void;
@@ -81,7 +75,25 @@ export function Altro({
   onDispositivo: (chiave: string) => void;
   /** Porta alla scheda «Dispositivi» delle Impostazioni, dove si collega. */
   onCollega: () => void;
-}) {
+  /**
+   * Apre Connect, il lettore degli altri dispositivi. Assente mentre si
+   * ascolta insieme, come il tasto di «In riproduzione»: la riga non c'è.
+   */
+  onConnect?: (() => void) | undefined;
+}
+
+export function Altro({
+  onInsieme,
+  onRecenti,
+  onImportazioni,
+  onIncollaLink,
+  onCartelle,
+  onImpostazioni,
+  onDona,
+  onDispositivo,
+  onCollega,
+  onConnect,
+}: AzioniAltro) {
   // I collegati che non ci hanno dimenticati, anche quelli che adesso non
   // rispondono: la pagina dice da quando, e il telefono è proprio il posto
   // da cui si guarda il PC rimasto a casa.
@@ -97,8 +109,22 @@ export function Altro({
           sotto={t("more.together.sub")}
           onClick={onInsieme}
         />
+        <Riga
+          icona="i-timeline"
+          nome={t("more.recents")}
+          sotto={t("more.recents.sub")}
+          onClick={onRecenti}
+        />
       </Gruppo>
       <Gruppo titolo={t("more.group.devices")}>
+        {onConnect !== undefined && (
+          <Riga
+            icona="i-dispositivi"
+            nome={t("connect.open")}
+            sotto={t("more.connect.sub")}
+            onClick={onConnect}
+          />
+        )}
         {dispositivi.map((d) => (
           <Riga
             key={d.chiave}

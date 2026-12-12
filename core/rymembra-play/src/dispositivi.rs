@@ -85,6 +85,15 @@
 //! dalla callback d'errore; il nome è la seconda strada, per i telefoni che
 //! non lo fanno. Lo stesso nome tiene separata la latenza delle cuffie
 //! Bluetooth da quella dell'altoparlante, che con «Ascolta insieme» contano.
+//!
+//! Con un'eccezione: **l'altoparlante e l'auricolare sono una uscita sola**,
+//! [`ID_DEL_TELEFONO`], col nome che dice Android. Su un telefono vero Android
+//! rispondeva una volta l'uno e una volta l'altro, a pochi secondi di
+//! distanza, senza che niente fosse stato toccato; il sorvegliante vedeva due
+//! nomi e riapriva il motore a ogni giro, buttando il brano in corso e quello
+//! pronto dopo — che da un altro dispositivo vuol dire riscaricarli tutti e
+//! due. Fra le due uscite di dentro non c'è niente da riaprire: il flusso non
+//! è fissato su nessuna, e Android lo porta dove vuole da sé.
 
 #[cfg(not(target_os = "android"))]
 use cpal::traits::DeviceTrait as _;
@@ -221,15 +230,40 @@ pub(crate) fn con_i_device() -> Vec<(Dispositivo, cpal::Device)> {
     let Some(device) = cpal::default_host().default_output_device() else {
         return Vec::new();
     };
-    let nome = uscita_di_android().map_or_else(|| "Android".to_owned(), |uscita| uscita.nome);
+    let uscita = uscita_di_android();
     vec![(
-        Dispositivo {
-            id: nome.clone(),
-            nome,
-            predefinito: true,
-        },
+        riga_di_android(
+            uscita.as_ref().map(|uscita| uscita.nome.as_str()),
+            uscita.as_ref().is_some_and(|uscita| uscita.integrata),
+        ),
         device,
     )]
+}
+
+/// L'identità delle uscite dentro il telefono, l'altoparlante e l'auricolare:
+/// una sola. Vedi «Su Android si segue Android», in testa al modulo.
+pub const ID_DEL_TELEFONO: &str = "telefono";
+
+/// La riga dell'elenco su Android, da quel che Android dice: il nome, e se
+/// l'uscita è dentro il telefono. Senza risposta dal ponte si chiama «Android».
+///
+/// A parte da [`con_i_device`] perché si possa provare anche fuori da un
+/// telefono: è qui che altoparlante e auricolare diventano una uscita sola.
+#[cfg_attr(
+    not(any(target_os = "android", test)),
+    allow(dead_code, reason = "la chiama solo la versione per Android")
+)]
+fn riga_di_android(nome: Option<&str>, integrata: bool) -> Dispositivo {
+    let nome = nome.unwrap_or("Android").to_owned();
+    Dispositivo {
+        id: if integrata {
+            ID_DEL_TELEFONO.to_owned()
+        } else {
+            nome.clone()
+        },
+        nome,
+        predefinito: true,
+    }
 }
 
 /// Vedi la versione per Android, e la documentazione qui sopra.
@@ -363,6 +397,28 @@ mod prove {
                 predefinito: *predefinito,
             })
             .collect()
+    }
+
+    /// L'altoparlante e l'auricolare del telefono sono la stessa uscita: fra
+    /// l'uno e l'altro non si riapre niente. Le cuffie no, e lì si riapre — è
+    /// da lì che passa la pausa quando le cuffie se ne vanno.
+    #[test]
+    fn sul_telefono_altoparlante_e_auricolare_sono_una_uscita() {
+        let altoparlante = riga_di_android(Some("Altoparlante del telefono"), true);
+        let auricolare = riga_di_android(Some("Auricolare del telefono"), true);
+        assert_eq!(altoparlante.id, auricolare.id);
+        assert_eq!(altoparlante.id, ID_DEL_TELEFONO);
+        // A schermo resta il nome che dice Android.
+        assert_eq!(altoparlante.nome, "Altoparlante del telefono");
+        assert_eq!(auricolare.nome, "Auricolare del telefono");
+
+        let cuffie = riga_di_android(Some("Cuffie Bluetooth"), false);
+        assert_eq!(cuffie.id, "Cuffie Bluetooth");
+        assert_ne!(cuffie.id, altoparlante.id);
+
+        let senza_ponte = riga_di_android(None, false);
+        assert_eq!(senza_ponte.id, "Android");
+        assert!(senza_ponte.predefinito && altoparlante.predefinito);
     }
 
     #[test]

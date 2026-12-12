@@ -259,8 +259,9 @@ feature off nothing listens. What is supposed to hold:
   no path: the other device asks for the file by id and Rymembra reads it only
   if it is still shared;
 - **questions that did not exist are behind a capability.** A device declares
-  `catalogo` (`CatalogoRiassunto`, `CatalogoSecchio`, `Valuta`) and `testi`
-  (`Testo`, `TestoScrivi`) in its presence; `Nodo::chiedi` refuses to send one to
+  `catalogo` (`CatalogoRiassunto`, `CatalogoSecchio`, `Valuta`), `testi`
+  (`Testo`, `TestoScrivi`) and, from 3.3.1, `connect` (`ConnectStato`,
+  `ConnectComando`, `ConnectSposta`) in its presence; `Nodo::chiedi` refuses to send one to
   a device that has not declared it — or whose presence it has not seen yet —
   with `lontano.protocollo`, the code an older build would answer with, and the
   connection stays up. The answering side does not trust that: the gate (linked,
@@ -344,6 +345,20 @@ feature off nothing listens. What is supposed to hold:
   writing), a file that ends early does not count as downloaded, two queues
   never write the same part (`<name>.<8 digits>.part`), and a file that
   appears meanwhile is never replaced;
+- **Connect** (from 3.3.1) lets a linked device see what plays on this one,
+  press the buttons of its player and move the music here or there. Its
+  questions pass the same gate as every other, each time; the buttons and the
+  moves count against 120 a minute for each device
+  (`COMANDI_CONNECT_AL_MINUTO`), and a list — the queue the state shows, or the
+  tracks of a move — holds at most 200 tracks (`MASSIMA_FINESTRA_CONNECT`),
+  checked again by the side that receives a move. A track travels as the key
+  of the device that has it and its id there, never a path: the device that
+  receives a move looks each one up in its own library, by the same rules as
+  any other row, and leaves out what it does not have. «Next» and «Previous»
+  carry the track that was playing when they were pressed and act only if it
+  still plays, so a button sent twice does not skip twice. While a device is
+  in «Listen together», hosting or following, every Connect question gets
+  `lontano.inSessione`: a linked device cannot move the music of a session;
 - every frame is size-checked before anything is allocated (1 MiB), and so is
   what it inflates to: 16 KiB for a link request — read before its token is
   checked — 64 KiB for a request from a linked device. An answer is read in two
@@ -587,8 +602,20 @@ zeros, under a name derived from a hash of the cover’s access token — never 
 token, which is a read permission and would end up in a `content://` address —
 and Rust removes them when the session ends; the provider itself would open any
 file of that shape, so what keeps the root narrow is what Rust writes there. The
-file provider shares only two cache folders; the main activity has an empty task
-affinity. The background service (`Presenza`, `connectedDevice`, with the
+file provider shares only three cache folders — the update, the copy of the
+diary and the copy of a shared track — and grants a file only to the app the
+user picks in Android's share sheet, to read. «Share» copies only a file of
+this phone that belongs to the library (`file_da_condividere`): never a track
+of another device, of a cloud folder, of a catalog or of a CD image, and never
+a path that came from outside; the copy replaces the one before. The main activity has an
+empty task affinity, and the action of the icon's shortcuts it accepts from
+anyone carries only a page to open — at most 4,096 characters, read by the
+same code as a page of the window — and plays nothing. The widget's receiver
+is exported for the system's `APPWIDGET_UPDATE`, which only redraws it; its
+buttons go to a receiver that is not exported (`TastiWidget`). The Quick
+Settings tile is a service that only the system can bind
+(`BIND_QUICK_SETTINGS_TILE`). Both resume the music only by the rule of the
+media-button receiver below, and open the session of the music first. The background service (`Presenza`, `connectedDevice`, with the
 permission `FOREGROUND_SERVICE_CONNECTED_DEVICE`) and the service that keeps a
 “Download here” going are not exported. The media-button receiver
 (`RicevitoreTasti`) **is** exported, because the system sends the media key, and

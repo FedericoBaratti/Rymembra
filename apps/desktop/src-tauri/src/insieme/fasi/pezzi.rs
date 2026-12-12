@@ -604,6 +604,41 @@ pub(super) fn ricevuto(
                 fx.push(avviso(chiave, None));
             }
         }
+        // I brani che chi ospita chiede a questo PC: solo dall'host che si
+        // segue. Leggerli e offrirli tocca al filo.
+        Messaggio::RichiestaBrani {
+            richiesta,
+            righe,
+            suona,
+        } => {
+            if matches!(&s.fase, Fase::Membro(seguita) if seguita.host == id) {
+                fx.push(Effetto::OffriBrani {
+                    richiesta,
+                    righe,
+                    suona,
+                });
+            }
+        }
+        // La risposta di un membro: solo da un membro, mentre si ospita. Se la
+        // si aspetta ancora lo sa il filo.
+        Messaggio::BraniOfferti {
+            richiesta,
+            voci,
+            posti,
+        } => {
+            let Fase::Ospita(o) = &s.fase else {
+                return;
+            };
+            if let Some(m) = o.membri.iter().find(|m| m.conn == id) {
+                fx.push(Effetto::BraniOfferti {
+                    da: id,
+                    membro: m.membro,
+                    richiesta,
+                    voci,
+                    posti,
+                });
+            }
+        }
         Messaggio::Esito { codice: None, .. } | Messaggio::Sconosciuto => {}
     }
 }

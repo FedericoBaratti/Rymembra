@@ -447,7 +447,23 @@ enum Comando {
         guadagni: [f32; BANDE],
         attivo: bool,
     },
+    Mono {
+        acceso: bool,
+    },
     Chiudi,
+}
+
+/// Un comando, con l'istante in cui la maniglia l'ha mandato.
+///
+/// L'istante serve a una misura sola: quanto passa fra il gesto e il momento
+/// in cui il filo l'ha eseguito ([`crate::TempiDelFilo`]). È il numero che dice
+/// se il filo dei comandi è rimasto fermo dietro qualcosa — una lettura che
+/// aspettava la rete — ed è quello che chi ascolta chiama «il volume arriva
+/// dopo due secondi».
+struct Spedito {
+    comando: Comando,
+    /// Quando è partito, sull'orologio di [`crate::tempo`].
+    quando_ns: u64,
 }
 
 /// Dove il filo della decodifica lascia i suoi annunci.
@@ -534,7 +550,13 @@ impl BranoAperto {
             formato.frequenza,
             formato.canali,
             Arc::new(AtomicBool::new(false)),
-        )?;
+        )?
+        // Il riconoscimento del contenitore è finito, ed è finito qui, sul filo
+        // di chi apre e dentro la sua scadenza. Da adesso il brano è del
+        // motore, e nel motore chi legge dalla rete lo fa su un filo suo: il
+        // filo dei comandi non deve più aspettare nessuno. Per un file non
+        // cambia niente.
+        .su_un_filo_suo();
         Ok(Self {
             decodificatore,
             durata_ms,
@@ -674,7 +696,7 @@ struct Uscente {
 }
 
 struct Contesto {
-    comandi: Receiver<Comando>,
+    comandi: Receiver<Spedito>,
     produttore: rtrb::Producer<f32>,
     condiviso: Arc<Condiviso>,
     posizione: Arc<std::sync::Mutex<Posizione>>,
@@ -730,6 +752,28 @@ struct Contesto {
     /// decodificato. Con il numero chiesto il cursore e i testi resterebbero
     /// sfasati di quel pacchetto per tutto il resto del brano.
     riallinea_segno: bool,
+    /// Un brano in rete è stato avviato e non ha ancora in mano il suo primo
+    /// blocco — perché il primo pacchetto non è arrivato, o perché è stato
+    /// avviato a metà e il salto non è ancora atterrato: la svolta si conta, e
+    /// la pausa in corso si allinea, **all'arrivo**.
+    ///
+    /// Succede solo con un brano in rete, dove il salto si chiede e non si
+    /// aspetta (vedi `Decodificatore::in_atterraggio`) e il primo pacchetto
+    /// può non esserci ancora (`Decodificatore::affamato`). Su un file il salto è
+    /// già fatto quando `esegui(Suona)` conta la svolta, e fra quel conto e il
+    /// primo campione passano millisecondi; contarla subito anche qui vorrebbe
+    /// dire togliere la pausa con l'anello vuoto per tutto il tempo che la
+    /// rete ci mette — e un avvio programmato (`Motore::riprendi_a`) che cade
+    /// in quel vuoto parte in ritardo invece di saltare la musica dovuta.
+    svolta_sospesa: bool,
+    /// Un blocco del brano corrente già decodificato, che aspetta i campioni
+    /// del brano che entra in dissolvenza: i fotogrammi consegnati dopo di lui
+    /// e quelli in testa che sono ancora del brano prima, come li vuole
+    /// [`Contesto::accoda_il_blocco`]. Vedi [`Contesto::entrante_pronto`].
+    blocco_sospeso: Option<(u64, u64)>,
+    /// Da dove si contano i primi secondi del brano corrente. Vedi
+    /// [`stato_della_fonte`].
+    via_della_fonte: Option<Via>,
     /// I brani che si stanno ancora **sentendo** quando la decodifica è già
     /// passata a quello dopo, nell'ordine in cui la decodifica li ha finiti.
     ///
@@ -872,6 +916,8 @@ struct Contesto {
     eq_passi: u8,
     /// Una curva che l'anello non ha accettato, da riprovare al giro dopo.
     eq_in_attesa: Option<Coefficienti>,
+    /// I canali si sentono tutti uguali: vedi [`anello::in_mono`].
+    mono: bool,
     /// Il campanello del flusso, da suonare prima di ogni svuotamento: vedi
     /// [`Contesto::scarta_in_volo`]. Debole, come ogni campanello: non tiene
     /// aperto un flusso che l'`Uscita` ha lasciato cadere.
@@ -1003,15 +1049,28 @@ fn filo(ctx: &mut Contesto) {
     // dentro fra un giro e l'altro è il comando che ha svegliato il filo a
     // riposo, e va nel lotto con gli altri.
     let mut lotto: Vec<Comando> = Vec::new();
+    // L'invio più vecchio fra i comandi del lotto: la misura del ritardo si
+    // prende su di lui, a lotto eseguito. Vedi [`Spedito`].
+    let mut piu_vecchio: Option<u64> = None;
     loop {
+        let inizio_del_giro = crate::tempo::adesso_ns();
         // I comandi in attesa, tutti, prima di lavorare: fra un «pausa» e un
         // «riprendi» arrivati insieme deve vincere il secondo, non il primo.
         // Si raccolgono e **poi** si eseguono, perché per dire quali contano
         // bisogna averli visti tutti — vedi [`compatta`].
         loop {
             match ctx.comandi.try_recv() {
-                Ok(Comando::Chiudi) | Err(TryRecvError::Disconnected) => return,
-                Ok(comando) => lotto.push(comando),
+                Ok(Spedito {
+                    comando: Comando::Chiudi,
+                    ..
+                })
+                | Err(TryRecvError::Disconnected) => return,
+                Ok(spedito) => {
+                    piu_vecchio = Some(
+                        piu_vecchio.map_or(spedito.quando_ns, |prima| prima.min(spedito.quando_ns)),
+                    );
+                    lotto.push(spedito.comando);
+                }
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -1019,22 +1078,138 @@ fn filo(ctx: &mut Contesto) {
         for comando in lotto.drain(..) {
             ctx.esegui(comando);
         }
+        if let Some(quando_ns) = piu_vecchio.take() {
+            ctx.condiviso
+                .tempi
+                .comando(crate::tempo::adesso_ns().saturating_sub(quando_ns));
+        }
         let lavorato = ctx.riempi();
+        ctx.pubblica_la_fonte();
         ctx.avanza_eq();
         ctx.avanza_sfumatura();
         ctx.aggiorna();
+        // Prima del sonno: il giro che si misura è il lavoro, non l'attesa
+        // che il filo si sceglie da sé.
+        ctx.condiviso
+            .tempi
+            .giro(crate::tempo::adesso_ns().saturating_sub(inizio_del_giro));
         if !lavorato {
             match ctx.attesa() {
-                // Niente da decodificare, o anello pieno: quattro millisecondi
-                // sono molto meno della riserva e molto più di un giro a vuoto.
+                // Qualcosa avanza a passi, o l'anello ha posto e niente da
+                // metterci: quattro millisecondi sono molto meno della riserva
+                // e molto più di un giro a vuoto.
                 Attesa::Passo => std::thread::sleep(PASSO_DEL_FILO),
-                Attesa::Comando => match ctx.comandi.recv_timeout(ATTESA_A_RIPOSO) {
-                    Ok(Comando::Chiudi) | Err(RecvTimeoutError::Disconnected) => return,
-                    Ok(comando) => lotto.push(comando),
-                    Err(RecvTimeoutError::Timeout) => {}
-                },
+                attesa @ (Attesa::AnelloPieno | Attesa::Comando) => {
+                    match ctx.comandi.recv_timeout(attesa.al_piu()) {
+                        Ok(Spedito {
+                            comando: Comando::Chiudi,
+                            ..
+                        })
+                        | Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(spedito) => {
+                            piu_vecchio = Some(spedito.quando_ns);
+                            lotto.push(spedito.comando);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                }
             }
         }
+    }
+}
+
+/// Quanto deve aver consegnato un brano, dal suo inizio o da un salto, perché
+/// un'attesa della rete diventi una pausa netta: vedi [`stato_della_fonte`].
+const AVVIATO_MS: u64 = 2_000;
+
+/// Il brano che il filo sta decodificando, per [`stato_della_fonte`].
+#[derive(Debug, Clone, Copy)]
+struct Fonte {
+    brano: i64,
+    /// L'ultima lettura ha trovato il contenitore senza pacchetti.
+    affamato: bool,
+}
+
+/// I numeri dell'anello, per [`stato_della_fonte`].
+#[derive(Debug, Clone, Copy)]
+struct ContiDellAnello {
+    /// L'epoca dell'anello: cresce a ogni svuotamento, cioè a ogni salto e a
+    /// ogni brano avviato a mano.
+    epoca: u32,
+    /// I fotogrammi spinti nell'anello in questa epoca: tornano a zero con lei.
+    spinti: u64,
+    /// Quanti fotogrammi fanno [`AVVIATO_MS`].
+    avviato: u64,
+}
+
+/// Il via di un brano: l'epoca, il brano, e i fotogrammi spinti quando è
+/// cominciato.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Via {
+    epoca: u32,
+    brano: i64,
+    spinti: u64,
+}
+
+/// Quel che [`stato_della_fonte`] dice alla callback, e il via da ricordare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatoDellaFonte {
+    affamato: bool,
+    esaurito: bool,
+    via: Option<Via>,
+}
+
+/// Le due domande di `uscita::RIFORNIMENTO_MS`: la musica aspetta la rete?
+/// Arriverà ancora qualcosa?
+///
+/// # Affamato
+///
+/// Solo un brano **avviato**: che ha spinto nell'anello almeno [`AVVIATO_MS`]
+/// dal suo via — l'inizio, o l'ultimo salto. Prima, all'avvio, dopo un salto e
+/// al passaggio al brano dopo, la musica parte col primo pacchetto come ha
+/// sempre fatto: vedi «Solo a brano avviato» in `uscita::RIFORNIMENTO_MS`.
+///
+/// Il via si conta sui fotogrammi spinti, che uno svuotamento rimette a zero,
+/// e non su quelli consegnati dal decodificatore: quelli seguono la posizione,
+/// e dopo un salto in avanti balzano al punto nuovo — un salto di un minuto
+/// sarebbe sembrato un brano avviato da un minuto.
+///
+/// # Esaurito
+///
+/// Il filo non sta decodificando niente e non ha niente da spingere: il brano
+/// è finito, e il dopo non c'è ancora — si sta aprendo, o non si apre — o non
+/// c'è proprio. Chi aspettava due secondi suona la coda che c'è.
+///
+/// Prima valeva solo a coda finita e dichiarata, e un'attesa cominciata negli
+/// ultimi secondi di un brano, col brano dopo ancora da aprire, teneva ferma la
+/// coda finché il brano dopo non avesse consegnato due secondi — e se non si
+/// apriva, lo si ritenta quando quello che suona finisce: che non finiva più.
+fn stato_della_fonte(
+    corrente: Option<Fonte>,
+    altro_in_lavorazione: bool,
+    contatori: ContiDellAnello,
+    via: Option<Via>,
+) -> StatoDellaFonte {
+    let Some(corrente) = corrente else {
+        return StatoDellaFonte {
+            affamato: false,
+            esaurito: !altro_in_lavorazione,
+            via: None,
+        };
+    };
+    let via = match via {
+        Some(via) if via.epoca == contatori.epoca && via.brano == corrente.brano => via,
+        _ => Via {
+            epoca: contatori.epoca,
+            brano: corrente.brano,
+            spinti: contatori.spinti,
+        },
+    };
+    let avviato = contatori.spinti.saturating_sub(via.spinti) >= contatori.avviato;
+    StatoDellaFonte {
+        affamato: avviato && corrente.affamato,
+        esaurito: false,
+        via: Some(via),
     }
 }
 
@@ -1042,6 +1217,21 @@ fn filo(ctx: &mut Contesto) {
 /// avanza da sé: l'anello che la callback svuota, una curva
 /// dell'equalizzatore, una sfumatura.
 const PASSO_DEL_FILO: Duration = Duration::from_millis(4);
+
+/// Quanto il filo aspetta un comando, al più, mentre suona ad anello pieno.
+///
+/// Cinquanta millisecondi. L'anello tiene almeno [`crate::uscita::RISERVA_MS`]
+/// nel caso peggiore e circa tre secondi a 48 kHz stereo: svegliarsi ogni
+/// cinquanta per rimetterci i cinquanta che la callback ha consumato lo tiene
+/// pieno come prima. Quel che cambia è quante volte: venti al secondo invece di
+/// duecentocinquanta — il filo si svegliava ogni quattro millisecondi per
+/// aggiungere i pochi fotogrammi di una chiamata della callback, e su un
+/// telefono che suona a schermo spento erano duecentocinquanta risvegli al
+/// secondo per un lavoro che si fa in una volta sola. Un comando lo sveglia
+/// comunque all'istante; un annuncio — l'`Iniziato` del brano dopo — arriva al
+/// più cinquanta millisecondi dopo, un quinto del passo dell'orologio che lo
+/// mostra.
+const PASSO_AD_ANELLO_PIENO: Duration = Duration::from_millis(50);
 
 /// Quanto il filo a riposo aspetta un comando prima di fare comunque un giro.
 ///
@@ -1068,12 +1258,50 @@ enum Attesa {
     /// Il passo di [`PASSO_DEL_FILO`]: qualcosa avanza da sé, e il filo deve
     /// tornare presto a guardarlo.
     Passo,
+    /// Suona e l'anello è pieno, e a parte la callback che lo svuota niente
+    /// avanza da sé: il filo aspetta un comando, al più
+    /// [`PASSO_AD_ANELLO_PIENO`].
+    AnelloPieno,
     /// Niente avanza da sé: il primo lavoro utile lo porta un comando, e il
     /// filo lo aspetta bloccato sul canale — al più [`ATTESA_A_RIPOSO`].
     Comando,
 }
 
 impl Contesto {
+    /// Dice alla callback se la musica aspetta la rete, e se arriverà ancora
+    /// qualcosa: le due domande di `uscita::RIFORNIMENTO_MS`.
+    ///
+    /// Dopo ogni riempimento, che si ferma ad anello pieno o a decodificatore
+    /// senza pacchetti: lì `affamato` del brano dice quale delle due.
+    ///
+    /// Affamato vale solo per un brano **avviato**: che ha consegnato almeno
+    /// [`AVVIATO_MS`] dal suo inizio, o dall'ultimo salto. Prima, all'avvio, dopo
+    /// un salto, al passaggio al brano dopo e in una dissolvenza, la musica parte
+    /// col primo pacchetto come ha sempre fatto: vedi «Solo a brano avviato» in
+    /// `uscita::RIFORNIMENTO_MS`.
+    fn pubblica_la_fonte(&mut self) {
+        let fonte = stato_della_fonte(
+            self.corrente.as_ref().map(|corrente| Fonte {
+                brano: corrente.track_id(),
+                affamato: corrente.affamato(),
+            }),
+            self.entrante.is_some() || self.blocco_sospeso.is_some() || !self.resto.is_empty(),
+            ContiDellAnello {
+                epoca: self.condiviso.epoca.load(Ordering::Relaxed),
+                spinti: self.spinti,
+                avviato: fotogrammi_da_ms(AVVIATO_MS, self.formato.frequenza),
+            },
+            self.via_della_fonte,
+        );
+        self.via_della_fonte = fonte.via;
+        self.condiviso
+            .affamato
+            .store(fonte.affamato, Ordering::Relaxed);
+        self.condiviso
+            .esaurito
+            .store(fonte.esaurito, Ordering::Relaxed);
+    }
+
     /// Come aspettare a fine giro: vedi [`Attesa`].
     ///
     /// # Quando niente avanza da sé
@@ -1095,6 +1323,14 @@ impl Contesto {
     /// sempre: è lui che tiene l'anello pieno e gli annunci puntuali, cioè il
     /// gapless.
     fn attesa(&self) -> Attesa {
+        // Un brano avviato a metà che sta atterrando: la pausa in corso è
+        // ancora alzata, ma non è un riposo — appena il salto arriva la svolta
+        // va contata e la pausa allineata, e chi ha programmato l'avvio conta
+        // i millisecondi. È uno stato di passaggio, lungo quanto la rete ci
+        // mette, e non il filo fermo per ore del difetto R21-1.
+        if self.svolta_sospesa {
+            return Attesa::Passo;
+        }
         if self.condiviso.in_pausa.load(Ordering::SeqCst) {
             return Attesa::Comando;
         }
@@ -1103,14 +1339,46 @@ impl Contesto {
             && self.prossimo.is_none()
             && self.entrante.is_none()
             && self.resto.is_empty();
-        if !vuoto {
-            return Attesa::Passo;
-        }
         let sfuma = self.sfumatura.is_some_and(|sfumatura| !sfumatura.finita);
-        if self.eq_passi > 0 || self.eq_in_attesa.is_some() || sfuma {
+        let a_passi = self.eq_passi > 0 || self.eq_in_attesa.is_some() || sfuma;
+        if !vuoto {
+            return if !a_passi && self.anello_pieno_e_basta() {
+                Attesa::AnelloPieno
+            } else {
+                Attesa::Passo
+            };
+        }
+        if a_passi {
             return Attesa::Passo;
         }
         Attesa::Comando
+    }
+
+    /// L'anello è pieno, e non c'è nessun passaggio in corso che vada guardato
+    /// presto.
+    ///
+    /// Pieno vuol dire che quel che è già decodificato aspetta in `resto`
+    /// perché nell'anello non ci sta. Non vale con uno svuotamento chiesto e
+    /// non ancora fatto — anche lì `resto` aspetta, ma è la stretta di mano di
+    /// un salto, che conta i millisecondi —, con un brano che entra in
+    /// dissolvenza o con un blocco sospeso che lo aspetta.
+    fn anello_pieno_e_basta(&self) -> bool {
+        !self.resto.is_empty()
+            && !self.condiviso.svuota.load(Ordering::Acquire)
+            && self.entrante.is_none()
+            && self.blocco_sospeso.is_none()
+    }
+}
+
+impl Attesa {
+    /// Quanto aspettare un comando, al più: per [`Attesa::Passo`] non si
+    /// aspetta un comando, si dorme.
+    const fn al_piu(self) -> Duration {
+        match self {
+            Self::Passo => PASSO_DEL_FILO,
+            Self::AnelloPieno => PASSO_AD_ANELLO_PIENO,
+            Self::Comando => ATTESA_A_RIPOSO,
+        }
     }
 }
 

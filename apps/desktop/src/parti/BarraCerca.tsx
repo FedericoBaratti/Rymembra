@@ -31,6 +31,8 @@ export function BarraCerca({
   onSegmento,
   sottotitolo,
   sotto,
+  inizio,
+  onInvio,
 }: {
   query: string;
   onQuery: (testo: string) => void;
@@ -44,10 +46,15 @@ export function BarraCerca({
    * commento in cima), e un'altra fila fuori da lei la rifarebbe da capo.
    */
   sotto?: ReactNode;
+  /** Il segno di Rymembra che apre il pannello: vedi `BarraAlta`. */
+  inizio?: ReactNode;
+  /** L'Invio nel campo: la ricerca si ricorda fra le recenti. */
+  onInvio?: (() => void) | undefined;
 }) {
   return (
     <header className="barra-alta barra-cerca" data-grande>
       <div className="riga-barra">
+        {inizio}
         <div className="titoli-barra">
           <h1 className="titolo-barra">{t("nav.search")}</h1>
         </div>
@@ -66,7 +73,9 @@ export function BarraCerca({
           value={query}
           onChange={(e) => onQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") e.currentTarget.blur();
+            if (e.key !== "Enter") return;
+            e.currentTarget.blur();
+            onInvio?.();
           }}
           spellCheck={false}
           autoCapitalize="none"

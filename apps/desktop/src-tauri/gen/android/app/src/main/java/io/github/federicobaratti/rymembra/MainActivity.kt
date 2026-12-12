@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.SearchManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
@@ -128,6 +130,8 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    // Prima di disegnare: un tablet tenuto di lato non passa dal verticale.
+    scegliIlVerso(resources.configuration)
     // Prima di chiunque lo legga: `WryActivity` ne legge un extra già in
     // `super.onCreate`. Vedi [leggibile].
     intent?.let { setIntent(leggibile(it)) }
@@ -154,6 +158,8 @@ class MainActivity : TauriActivity() {
     }
     controllore = MediaController.Builder(this, SessionToken(this, ComponentName(this, ServizioMusica::class.java)))
       .buildAsync()
+    // «Cerca» fra le scorciatoie dell'icona, da subito (vedi `Scorciatoie`).
+    Scorciatoie.pubblicaCerca(this)
     // L'intento con cui l'attività è nata si esegue una volta sola. Non quando
     // rinasce dallo stato salvato — il processo morto e l'attività riaperta
     // dalle Recenti, che Android ricrea con l'intento di allora — e non quando
@@ -164,7 +170,36 @@ class MainActivity : TauriActivity() {
     if (savedInstanceState == null && !dalleRecenti(intent)) {
       cercaDaIntento(intent)
       collegaDaIntento(intent)
+      apriDaIntento(intent)
+      Ripartenza.daIntento(this, intent)
     }
+  }
+
+  /**
+   * Il verso dello schermo (D-77): in verticale sul telefono, libero su tablet
+   * e pieghevoli aperti — almeno [SCHERMO_GRANDE_DP] sul lato corto, la soglia
+   * di Android per gli schermi grandi.
+   *
+   * Il manifesto dice «verticale», così un telefono non parte mai di lato; qui
+   * lo si libera dove lo schermo è grande. Si rifà a ogni cambio di
+   * configurazione: un pieghevole che si apre o si chiude non ricrea
+   * l'attività (`configChanges` porta `smallestScreenSize`), e il lato corto
+   * cambia lì. In orizzontale su uno schermo grande la barra di sistema resta
+   * in basso, e il ritaglio della fotocamera arriva alla pagina coi riquadri
+   * (`displayCutout`, vedi sopra): la pagina ne tiene conto (`telefono.css`).
+   */
+  private fun scegliIlVerso(configurazione: Configuration) {
+    val voluto =
+      if (configurazione.smallestScreenWidthDp >= SCHERMO_GRANDE_DP) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    if (requestedOrientation != voluto) requestedOrientation = voluto
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    scegliIlVerso(newConfig)
+    // Una lingua nuova non fa rinascere l'attività: «Cerca» si ridice qui.
+    Scorciatoie.pubblicaCerca(this)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -173,6 +208,8 @@ class MainActivity : TauriActivity() {
     if (dalleRecenti(sano)) return
     cercaDaIntento(sano)
     collegaDaIntento(sano)
+    apriDaIntento(sano)
+    Ripartenza.daIntento(this, sano)
   }
 
   /**
@@ -221,6 +258,20 @@ class MainActivity : TauriActivity() {
     val link = intento.data ?: return
     if (link.scheme != "rymembra" || link.host != "collega") return
     Sessione.collega(link.toString())
+  }
+
+  /**
+   * Una scorciatoia dell'icona ([Scorciatoie]): la voce va a Rust, e la
+   * finestra ci va. L'attività è esportata, e un'altra app può mandarle
+   * quest'azione: la voce la controlla la finestra (`scorciatoie.ts`), e al più
+   * apre una pagina.
+   */
+  private fun apriDaIntento(intento: Intent?) {
+    if (intento?.action != Scorciatoie.AZIONE) return
+    val voce = intento.getStringExtra(Scorciatoie.VOCE) ?: return
+    if (voce.isEmpty() || voce.length > Scorciatoie.VOCE_MASSIMA) return
+    Scorciatoie.usata(this, voce)
+    Sessione.apri(voce)
   }
 
   /**
@@ -317,6 +368,9 @@ class MainActivity : TauriActivity() {
   companion object {
     /** Quanto si aspetta una persona davanti a un selettore, prima di rinunciare. */
     private const val ATTESA_MINUTI = 10L
+
+    /** Il lato corto da cui uno schermo è grande, e ruota: la soglia di Android. */
+    private const val SCHERMO_GRANDE_DP = 600
 
     /** Il segnale alla pagina che i riquadri sono cambiati: vedi `riquadri.ts`. */
     private const val RIQUADRI = "window.dispatchEvent(new Event('rymembra:riquadri'))"

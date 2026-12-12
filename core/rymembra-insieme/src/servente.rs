@@ -55,6 +55,19 @@ pub(crate) const COPERTINA_MASSIMA: usize = 1024 * 1024;
 /// lettura, come [`leggi_file`] lo fa sul disco.
 pub type Lettore = Arc<dyn Fn(u64, u64) -> Result<(Vec<u8>, u64), ErrorCodeKind> + Send + Sync>;
 
+/// Chi fa e legge le copie leggere dei file serviti: vedi
+/// `Rete::fornisci_copie`.
+///
+/// `(file, da, quanti) → (byte, totale)` della copia, o `None` per mandare il
+/// file: un brano che non si copia, una copia non riuscita o non pronta in
+/// tempo. Come [`Lettore`], qui resta una funzione: la copia la fa il
+/// desktop, con la sua cache. Può aspettare che la copia si finisca: la
+/// chiama il filo che legge quella connessione di lettura, e i battiti e
+/// l'orologio passano da un'altra. Il controllo «è ancora lo stesso file» lo
+/// fa lei.
+pub type Copiatore =
+    Arc<dyn Fn(&crate::FileServito, u64, u64) -> Option<(Vec<u8>, u64)> + Send + Sync>;
+
 /// Un [`Lettore`], col suo `Debug`: una chiusura non sa stamparsi.
 #[derive(Clone)]
 pub(crate) struct LettoreServito(pub(crate) Lettore);
@@ -87,6 +100,9 @@ pub(crate) enum Chiesto {
         da: u64,
         /// Quanti, al più [`LETTURA_MASSIMA`].
         quanti: u64,
+        /// Si vuole la copia leggera, se chi serve sa farla: vedi
+        /// [`Copiatore`].
+        leggera: bool,
     },
     /// La copertina intera.
     Copertina,
@@ -101,6 +117,8 @@ pub(crate) enum Risposta {
         totale: u64,
         /// I byte chiesti; meno di quelli chiesti alla fine del file.
         byte: Vec<u8>,
+        /// Sono della copia leggera.
+        leggera: bool,
     },
     /// Un rifiuto, col suo codice.
     Rifiutata(ErrorCodeKind),
@@ -235,14 +253,16 @@ pub(crate) fn leggi_copertina(byte: &[u8], chiesto: Chiesto) -> Risposta {
         Chiesto::Copertina => Risposta::Byte {
             totale,
             byte: byte.to_vec(),
+            leggera: false,
         },
-        Chiesto::Byte { da, quanti } => {
+        Chiesto::Byte { da, quanti, .. } => {
             let da = usize::try_from(da).unwrap_or(usize::MAX).min(byte.len());
             let quanti = usize::try_from(quanti.min(LETTURA_MASSIMA)).unwrap_or(0);
             let fine = da.saturating_add(quanti).min(byte.len());
             Risposta::Byte {
                 totale,
                 byte: byte.get(da..fine).map(<[u8]>::to_vec).unwrap_or_default(),
+                leggera: false,
             }
         }
     }
@@ -395,21 +415,38 @@ pub(crate) mod prove {
             leggi_copertina(&byte, Chiesto::Copertina),
             Risposta::Byte {
                 totale: 100,
-                byte: byte.clone()
+                byte: byte.clone(),
+                leggera: false,
             }
         );
         assert_eq!(
-            leggi_copertina(&byte, Chiesto::Byte { da: 90, quanti: 50 }),
+            leggi_copertina(
+                &byte,
+                Chiesto::Byte {
+                    da: 90,
+                    quanti: 50,
+                    leggera: true,
+                }
+            ),
             Risposta::Byte {
                 totale: 100,
-                byte: byte.get(90..).expect("dentro").to_vec()
+                byte: byte.get(90..).expect("dentro").to_vec(),
+                leggera: false,
             }
         );
         assert_eq!(
-            leggi_copertina(&byte, Chiesto::Byte { da: 500, quanti: 5 }),
+            leggi_copertina(
+                &byte,
+                Chiesto::Byte {
+                    da: 500,
+                    quanti: 5,
+                    leggera: false,
+                }
+            ),
             Risposta::Byte {
                 totale: 100,
-                byte: Vec::new()
+                byte: Vec::new(),
+                leggera: false,
             }
         );
     }

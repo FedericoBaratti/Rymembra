@@ -6,10 +6,12 @@
 //! copia migliore — locale o in rete — **sempre**: il gruppo di una riga è il
 //! suo rappresentante e le righe che gli stanno dietro. Fra quelle che si
 //! possono suonare adesso vince la migliore ([`Qualita`]), a parità la locale.
-//! Una copia in rete si può suonare se il dispositivo risponde **e** l'impostazione
-//! «Dati mobili» lo consente (`ammessa`, che decide chi chiama: da qui la rete
-//! non si vede). Il ripiego sulla copia locale vale quando la copia migliore è
-//! di un dispositivo che non risponde, o su dati mobili con «No».
+//! Una copia in rete si può suonare se il dispositivo risponde, su ogni rete:
+//! dalla 3.3.1 i dati mobili non la fermano più, come su Spotify (vedi
+//! `dispositivi::DatiMobili`). Il ripiego sulla copia locale vale quando la
+//! copia migliore è di un dispositivo che non risponde, e quando la linea verso
+//! di lui è lenta — una rete a consumo, o il relay —: vedi
+//! [`scegli_con_la_rete_pigra`].
 //!
 //! Se non c'è niente da suonare, il messaggio è «<PC> non raggiungibile»:
 //! [`Scelta::NonRaggiungibile`] dice di quale dispositivo.
@@ -21,7 +23,7 @@ use rymembra_domain::errors::{AppError, ErrorCode};
 
 use super::doppioni::Qualita;
 use super::parti;
-use crate::dispositivi::DatiMobili;
+use crate::dispositivi::{Livello, Qualita as QualitaInStreaming};
 use crate::library::db_error;
 
 /// Quel che serve ad aprire una riga specchio dalla rete.
@@ -42,6 +44,9 @@ pub struct RigaRemota {
     pub inizio_cd: Option<i64>,
     /// E dove finisce.
     pub fine_cd: Option<i64>,
+    /// Il bitrate del file in kbit/s, se il catalogo lo dice: per decidere se
+    /// su una linea lenta chiedere la versione leggera.
+    pub kbps: Option<i64>,
 }
 
 /// La riga remota di una riga di `tracks`, se lo è.
@@ -53,8 +58,9 @@ pub fn riga_remota(connection: &Connection, track_id: i64) -> Result<Option<Riga
     connection
         .query_row(
             "SELECT l.dispositivo, l.id_remoto, l.estensione, l.versione, l.album_impronta,
-                    l.inizio_cd, l.fine_cd
-               FROM lontano_brani l WHERE l.track_id = ?1",
+                    l.inizio_cd, l.fine_cd, t.bitrate
+               FROM lontano_brani l LEFT JOIN tracks t ON t.id = l.track_id
+              WHERE l.track_id = ?1",
             [track_id],
             |r| {
                 Ok(RigaRemota {
@@ -65,6 +71,7 @@ pub fn riga_remota(connection: &Connection, track_id: i64) -> Result<Option<Riga
                     album_impronta: r.get(4)?,
                     inizio_cd: r.get(5)?,
                     fine_cd: r.get(6)?,
+                    kbps: r.get::<_, Option<i64>>(7)?.filter(|kbps| *kbps > 0),
                 })
             },
         )
@@ -193,48 +200,106 @@ pub fn copia_da_suonare(
     })
 }
 
-/// La rete su cui si suona, per l'impostazione «Dati mobili».
+/// La rete su cui si suona.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rete {
     /// Wi-Fi, cavo: una copia in rete costa niente.
     Libera,
-    /// Dati mobili, o una rete a consumo: vale la scelta della persona.
-    AConsumo(DatiMobili),
+    /// Dati mobili, o una rete a consumo: si suona lo stesso, ma una copia di
+    /// qui vince su una migliore in rete.
+    AConsumo,
 }
 
-/// La riga da suonare al posto di `id`, con la rete di adesso: vedi il `//!` e
-/// l'impostazione «Dati mobili».
+/// La riga da suonare al posto di `id`, con la rete di adesso: vedi il `//!`.
 ///
-/// - **Sì**, o una rete libera: sempre la migliore.
-/// - **No**, su rete a consumo: una copia in rete vale come irraggiungibile, e si
-///   suona quella di qui; senza, è `lontano.reteAConsumo`.
-/// - **Chiedi**, su rete a consumo, quando la migliore è in rete: la domanda di
-///   oggi, una volta — `lontano.reteAConsumo`, che la finestra trasforma nella
-///   domanda, e la risposta diventa l'impostazione. Se la migliore è di qui, si
-///   suona senza chiedere niente.
+/// - Una rete libera: la migliore.
+/// - Su rete a consumo, se il gruppo ha una copia di qui: quella (vedi
+///   [`scegli_con_la_rete_pigra`]).
+/// - Su rete a consumo e senza copia di qui: la migliore, in rete. Se è pesante
+///   arriva in versione leggera, ma questo lo decide chi apre.
 ///
-/// `presenti` sono i dispositivi che rispondono adesso.
+/// `presenti` sono i dispositivi che rispondono adesso. Qui la strada verso un
+/// dispositivo non si guarda: chi la sa usa [`scegli_con_la_rete_pigra`].
 ///
 /// # Errori
 ///
 /// `lontano.irraggiungibile` se tutte le copie sono di dispositivi che non
-/// rispondono; `lontano.reteAConsumo` come sopra; quelli del database.
+/// rispondono; quelli del database.
 pub fn scegli_con_la_rete(
     connection: &Connection,
     id: i64,
     presenti: &HashSet<String>,
     rete: Rete,
 ) -> Result<i64, AppError> {
-    scegli_con_la_rete_pigra(connection, id, presenti, || rete)
+    scegli_con_la_rete_pigra(
+        connection,
+        id,
+        presenti,
+        || rete,
+        |_| false,
+        QualitaInStreaming::default(),
+    )
+    .map(|s| s.riga)
 }
 
-/// [`scegli_con_la_rete`], con la rete **chiesta solo se serve**.
+/// Perché, fra una copia di qui e una in rete migliore, si suona quella che si
+/// suona: per il diario di chi sceglie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FraDue {
+    /// La linea verso il dispositivo è veloce: la migliore, in rete.
+    InRete,
+    /// Quella di qui: il dispositivo si raggiunge solo attraverso il relay.
+    DiQuiPerIlRelay,
+    /// Quella di qui: la rete è a consumo.
+    DiQuiPerLaReteAConsumo,
+    /// La migliore, in rete, su una linea lenta: la persona ha chiesto la
+    /// qualità originale anche lì.
+    InReteSempreOriginale,
+}
+
+/// La copia scelta da [`scegli_con_la_rete_pigra`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scelto {
+    /// La riga da suonare.
+    pub riga: i64,
+    /// Se il gruppo aveva una copia di qui **e** una in rete migliore, quale
+    /// ha vinto e perché; `None` quando la scelta non dipendeva dalla linea.
+    pub fra_due: Option<FraDue>,
+}
+
+impl Scelto {
+    const fn sola(riga: i64) -> Self {
+        Self {
+            riga,
+            fra_due: None,
+        }
+    }
+}
+
+/// [`scegli_con_la_rete`], con la rete **chiesta solo se serve**, e con la
+/// strada verso ogni dispositivo.
 ///
 /// Sapere su che rete si è può costare — su Android è una chiamata JNI — e per
 /// quasi ogni brano non serve: senza righe di altri dispositivi, o con la copia
 /// migliore di qui, la risposta non dipende dalla rete. `rete` si chiama dopo
 /// la `EXISTS` che dice che di righe remote ce ne sono, e solo se la copia scelta
-/// è in rete.
+/// è in rete. `via_relay` dice se un dispositivo, dalla sua chiave, si raggiunge
+/// solo attraverso il relay.
+///
+/// # Su una linea lenta, prima la copia di qui
+///
+/// Se la migliore è in rete ma il gruppo ha anche una copia di qui, e la linea
+/// è lenta — la rete è a consumo, o quel dispositivo passa dal relay —, si
+/// suona quella di qui. Il 2 dicembre, in
+/// macchina, il telefono sceglieva il FLAC del PC a 1,8 Mbit/s attraverso un
+/// relay da un megabit, con l'MP3 dello stesso brano già nella sua memoria:
+/// una copia di qui non costa dati, non si ferma e non tiene accesa la radio,
+/// e dal PC su quella linea sarebbe arrivata al più la versione leggera.
+///
+/// Non se su quella rete si è scelto il livello «Originale» (`qualita`, vedi
+/// `dispositivi::Qualita`): chi l'ha scelto vuole il file migliore anche lì,
+/// e una copia peggiore di qui non lo è. Fino alla 3.3.0 era «Qualità
+/// originale anche sulle linee lente».
 ///
 /// # Errori
 ///
@@ -244,14 +309,16 @@ pub fn scegli_con_la_rete_pigra(
     id: i64,
     presenti: &HashSet<String>,
     rete: impl FnOnce() -> Rete,
-) -> Result<i64, AppError> {
+    via_relay: impl Fn(&str) -> bool,
+    qualita: QualitaInStreaming,
+) -> Result<Scelto, AppError> {
     let ci_sono_righe_remote: bool = connection
         .query_row("SELECT EXISTS (SELECT 1 FROM lontano_brani)", [], |r| {
             r.get(0)
         })
         .map_err(|err| db_error("copia da suonare", &err))?;
     if !ci_sono_righe_remote {
-        return Ok(id);
+        return Ok(Scelto::sola(id));
     }
     let migliore = match copia_da_suonare(connection, id, &|d| presenti.contains(d))? {
         Scelta::Suona(riga) => riga,
@@ -260,24 +327,29 @@ pub fn scegli_con_la_rete_pigra(
                 .with_cause("tutte le copie del brano stanno su dispositivi che non rispondono"));
         }
     };
-    if riga_remota(connection, migliore)?.is_none() {
-        return Ok(migliore);
-    }
-    let Rete::AConsumo(scelta) = rete() else {
-        return Ok(migliore);
+    let Some(remota) = riga_remota(connection, migliore)? else {
+        return Ok(Scelto::sola(migliore));
     };
-    if scelta == DatiMobili::Si {
-        return Ok(migliore);
-    }
-    // Una copia in rete su dati mobili che non si possono usare.
-    let a_consumo = || AppError::new(ErrorCode::LontanoReteAConsumo);
-    match scelta {
-        DatiMobili::Chiedi | DatiMobili::Si => Err(a_consumo()),
-        DatiMobili::No => match copia_da_suonare(connection, id, &|_| false)? {
-            Scelta::Suona(locale) => Ok(locale),
-            Scelta::NonRaggiungibile(_) => Err(a_consumo()),
-        },
-    }
+    let rete = rete();
+    let Some(di_qui) = copia_di_qui(connection, id)? else {
+        // Nessuna copia di qui: la migliore, su ogni rete.
+        return Ok(Scelto::sola(migliore));
+    };
+    let fra_due = |riga, perche| Scelto {
+        riga,
+        fra_due: Some(perche),
+    };
+    let sempre_originale = qualita.per(matches!(rete, Rete::AConsumo)) == Livello::Originale;
+    let lenta = match rete {
+        Rete::AConsumo => Some(FraDue::DiQuiPerLaReteAConsumo),
+        Rete::Libera if via_relay(&remota.dispositivo) => Some(FraDue::DiQuiPerIlRelay),
+        Rete::Libera => None,
+    };
+    Ok(match (lenta, sempre_originale) {
+        (None, _) => fra_due(migliore, FraDue::InRete),
+        (Some(perche), false) => fra_due(di_qui, perche),
+        (Some(_), true) => fra_due(migliore, FraDue::InReteSempreOriginale),
+    })
 }
 
 /// La copia **di qui** del gruppo di `id`, se c'è: il ripiego quando la copia
@@ -474,60 +546,130 @@ mod prove {
     }
 
     #[test]
-    fn sulla_rete_libera_o_con_si_si_suona_sempre_la_migliore() {
-        let c = libreria();
+    fn sulla_rete_libera_si_suona_la_migliore_e_sui_dati_anche_senza_copia_di_qui() {
         let pc = chiave('a');
-        riga_locale(&c, 1, "Mpeg", Some(2));
-        riga_remota_di(&c, 2, &pc, "Flac", None, false);
-        for rete in [Rete::Libera, Rete::AConsumo(DatiMobili::Si)] {
-            assert_eq!(
-                scegli_con_la_rete(&c, 1, &presenti('a'), rete).unwrap(),
-                2,
-                "{rete:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn sui_dati_mobili_con_no_si_suona_la_copia_del_telefono_anche_se_peggiore() {
         let c = libreria();
-        let pc = chiave('a');
         riga_locale(&c, 1, "Mpeg", Some(2));
         riga_remota_di(&c, 2, &pc, "Flac", None, false);
         assert_eq!(
-            scegli_con_la_rete(&c, 2, &presenti('a'), Rete::AConsumo(DatiMobili::No)).unwrap(),
-            1
+            scegli_con_la_rete(&c, 1, &presenti('a'), Rete::Libera).unwrap(),
+            2
         );
-        // E se non c'è, il messaggio dei dati mobili.
+        // Nessuna copia di qui: la migliore anche sui dati mobili, come su
+        // Spotify. Dalla 3.3.1 non si chiede più niente.
         let d = libreria();
         riga_remota_di(&d, 2, &pc, "Flac", None, false);
-        let err =
-            scegli_con_la_rete(&d, 2, &presenti('a'), Rete::AConsumo(DatiMobili::No)).unwrap_err();
         assert_eq!(
-            err.code().kind(),
-            rymembra_domain::errors::ErrorCodeKind::LontanoReteAConsumo
+            scegli_con_la_rete(&d, 2, &presenti('a'), Rete::AConsumo).unwrap(),
+            2
         );
     }
 
     #[test]
-    fn sui_dati_mobili_con_chiedi_si_chiede_solo_se_la_migliore_e_in_rete() {
+    fn sui_dati_mobili_con_una_copia_di_qui_si_suona_lei() {
+        // Il giro in macchina del 2 dicembre: il FLAC del PC migliore dell'MP3
+        // del telefono, sui dati mobili. Si suona l'MP3.
         let c = libreria();
         let pc = chiave('a');
         riga_locale(&c, 1, "Mpeg", Some(2));
         riga_remota_di(&c, 2, &pc, "Flac", None, false);
-        let err = scegli_con_la_rete(&c, 1, &presenti('a'), Rete::AConsumo(DatiMobili::Chiedi))
-            .unwrap_err();
+        let scelto = scegli_con_la_rete_pigra(
+            &c,
+            2,
+            &presenti('a'),
+            || Rete::AConsumo,
+            |_| false,
+            QualitaInStreaming::default(),
+        )
+        .unwrap();
         assert_eq!(
-            err.code().kind(),
-            rymembra_domain::errors::ErrorCodeKind::LontanoReteAConsumo
+            scelto,
+            Scelto {
+                riga: 1,
+                fra_due: Some(FraDue::DiQuiPerLaReteAConsumo)
+            }
         );
-        // Se la migliore è di qui, niente da chiedere.
-        let d = libreria();
-        riga_locale(&d, 1, "Flac", None);
-        riga_remota_di(&d, 2, &pc, "Mpeg", Some(1), false);
+        // Se la migliore è di qui, la rete non c'entra.
+        let e = libreria();
+        riga_locale(&e, 1, "Flac", None);
+        riga_remota_di(&e, 2, &pc, "Mpeg", Some(1), false);
         assert_eq!(
-            scegli_con_la_rete(&d, 2, &presenti('a'), Rete::AConsumo(DatiMobili::Chiedi)).unwrap(),
+            scegli_con_la_rete(&e, 2, &presenti('a'), Rete::AConsumo).unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn attraverso_il_relay_si_suona_la_copia_di_qui_e_in_diretta_la_migliore() {
+        let pc = chiave('a');
+        let c = libreria();
+        riga_locale(&c, 1, "Mpeg", Some(2));
+        riga_remota_di(&c, 2, &pc, "Flac", None, false);
+        let col_relay = |dispositivo: &str| dispositivo == pc;
+        assert_eq!(
+            scegli_con_la_rete_pigra(
+                &c,
+                2,
+                &presenti('a'),
+                || Rete::Libera,
+                col_relay,
+                QualitaInStreaming::default()
+            )
+            .unwrap(),
+            Scelto {
+                riga: 1,
+                fra_due: Some(FraDue::DiQuiPerIlRelay)
+            }
+        );
+        // In diretta, sul Wi-Fi: il FLAC del PC.
+        assert_eq!(
+            scegli_con_la_rete_pigra(
+                &c,
+                2,
+                &presenti('a'),
+                || Rete::Libera,
+                |_| false,
+                QualitaInStreaming::default()
+            )
+            .unwrap(),
+            Scelto {
+                riga: 2,
+                fra_due: Some(FraDue::InRete)
+            }
+        );
+        // Il relay verso un altro dispositivo non conta.
+        let altro = chiave('b');
+        assert_eq!(
+            scegli_con_la_rete_pigra(
+                &c,
+                2,
+                &presenti('a'),
+                || Rete::Libera,
+                |d| d == altro,
+                QualitaInStreaming::default()
+            )
+            .unwrap()
+            .riga,
+            2
+        );
+        // Senza copia di qui, attraverso il relay si suona la copia in rete: la
+        // versione leggera è affare di chi apre.
+        let d = libreria();
+        riga_remota_di(&d, 2, &pc, "Flac", None, false);
+        assert_eq!(
+            scegli_con_la_rete_pigra(
+                &d,
+                2,
+                &presenti('a'),
+                || Rete::Libera,
+                col_relay,
+                QualitaInStreaming::default()
+            )
+            .unwrap(),
+            Scelto {
+                riga: 2,
+                fra_due: None
+            }
         );
     }
 
@@ -552,6 +694,65 @@ mod prove {
     }
 
     #[test]
+    fn con_la_qualita_originale_anche_sulle_linee_lente_si_suona_la_migliore() {
+        let pc = chiave('a');
+        let c = libreria();
+        riga_locale(&c, 1, "Mpeg", Some(2));
+        riga_remota_di(&c, 2, &pc, "Flac", None, false);
+        let sceglie = |rete: Rete, relay: bool| {
+            scegli_con_la_rete_pigra(
+                &c,
+                2,
+                &presenti('a'),
+                || rete,
+                |_| relay,
+                QualitaInStreaming::SEMPRE_ORIGINALE,
+            )
+        };
+        let in_rete = Scelto {
+            riga: 2,
+            fra_due: Some(FraDue::InReteSempreOriginale),
+        };
+        // Attraverso il relay, e sui dati mobili: il FLAC del PC.
+        assert_eq!(sceglie(Rete::Libera, true).unwrap(), in_rete);
+        assert_eq!(sceglie(Rete::AConsumo, false).unwrap(), in_rete);
+        // L'originale solo sul Wi-Fi: sui dati mobili vince la copia di qui,
+        // attraverso il relay sul Wi-Fi il FLAC del PC.
+        let solo_wifi = QualitaInStreaming {
+            wifi: Livello::Originale,
+            mobile: Livello::Automatica,
+        };
+        assert_eq!(
+            scegli_con_la_rete_pigra(
+                &c,
+                2,
+                &presenti('a'),
+                || Rete::AConsumo,
+                |_| false,
+                solo_wifi
+            )
+            .unwrap(),
+            Scelto {
+                riga: 1,
+                fra_due: Some(FraDue::DiQuiPerLaReteAConsumo)
+            }
+        );
+        assert_eq!(
+            scegli_con_la_rete_pigra(&c, 2, &presenti('a'), || Rete::Libera, |_| true, solo_wifi)
+                .unwrap(),
+            in_rete
+        );
+        // In diretta, sul Wi-Fi, come sempre: la migliore.
+        assert_eq!(
+            sceglie(Rete::Libera, false).unwrap(),
+            Scelto {
+                riga: 2,
+                fra_due: Some(FraDue::InRete)
+            }
+        );
+    }
+
+    #[test]
     fn la_rete_si_chiede_solo_se_la_copia_scelta_e_in_rete() {
         use std::cell::Cell;
         let pc = chiave('a');
@@ -564,7 +765,16 @@ mod prove {
         let c = libreria();
         riga_locale(&c, 1, "Mpeg", None);
         assert_eq!(
-            scegli_con_la_rete_pigra(&c, 1, &HashSet::new(), rete).unwrap(),
+            scegli_con_la_rete_pigra(
+                &c,
+                1,
+                &HashSet::new(),
+                rete,
+                |_| false,
+                QualitaInStreaming::default()
+            )
+            .unwrap()
+            .riga,
             1
         );
         assert_eq!(chiamata.get(), 0, "su Android è una chiamata JNI");
@@ -573,7 +783,16 @@ mod prove {
         riga_locale(&d, 1, "Flac", None);
         riga_remota_di(&d, 2, &pc, "Mpeg", Some(1), false);
         assert_eq!(
-            scegli_con_la_rete_pigra(&d, 2, &presenti('a'), rete).unwrap(),
+            scegli_con_la_rete_pigra(
+                &d,
+                2,
+                &presenti('a'),
+                rete,
+                |_| false,
+                QualitaInStreaming::default()
+            )
+            .unwrap()
+            .riga,
             1
         );
         assert_eq!(chiamata.get(), 0);
@@ -582,7 +801,16 @@ mod prove {
         riga_locale(&e, 1, "Mpeg", Some(2));
         riga_remota_di(&e, 2, &pc, "Flac", None, false);
         assert_eq!(
-            scegli_con_la_rete_pigra(&e, 1, &presenti('a'), rete).unwrap(),
+            scegli_con_la_rete_pigra(
+                &e,
+                1,
+                &presenti('a'),
+                rete,
+                |_| false,
+                QualitaInStreaming::default()
+            )
+            .unwrap()
+            .riga,
             2
         );
         assert_eq!(chiamata.get(), 1);

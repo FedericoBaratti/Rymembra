@@ -22,6 +22,13 @@
 export const DURATE_SPEGNIMENTO = [15, 30, 60] as const;
 
 /**
+ * Le durate del foglio del telefono, dal ⋮ di «In riproduzione»: quelle di
+ * Spotify. Le Impostazioni tengono le loro tre linguette, che in una riga ci
+ * stanno; il nucleo accetta da 1 a 1440 minuti.
+ */
+export const DURATE_FOGLIO = [5, 10, 15, 30, 45, 60] as const;
+
+/**
  * La linguetta da accendere: `"spento"`, `"brano"` o una delle durate in
  * stringa.
  *

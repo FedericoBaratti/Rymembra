@@ -29,7 +29,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.3.0"
+version = "3.3.1"
 edition = "2024"
 # Era 1.85, che è il minimo dell'edizione 2024. L'ha alzata prima `opus-pure`,
 # il decodificatore Opus di `rymembra-play`, che ne dichiara 1.88; poi `tauri
@@ -168,25 +168,43 @@ integer_division = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 
-# La cifratura di «Ascolta insieme» ottimizzata anche nelle build di sviluppo.
+# Le dipendenze ottimizzate anche nelle build di sviluppo; il codice di
+# Rymembra no.
 #
-# Solo questi crate, e solo il livello di ottimizzazione: il codice di Rymembra
-# resta in debug come sempre. Senza, ChaCha20-Poly1305 non ottimizzato cifra
-# circa 2,7 MB/s — cento volte meno che in rilascio, misurato su 127.0.0.1 da
-# `rymembra-insieme/tests/due_pari.rs` — e nelle istanze di prova un salto in
-# un MP3 letto in rete, che rilegge il file dall'inizio, costerebbe secondi:
-# si proverebbe un programma più lento di quello che si consegna.
-[profile.dev.package.chacha20poly1305]
+# `"*"` vale per ogni pacchetto che non è del workspace: i diciotto crate di
+# Rymembra restano in debug come sempre, con le asserzioni e i controlli di
+# overflow, e si seguono nel debugger riga per riga. Cambia solo il livello di
+# ottimizzazione di quel che scrivono gli altri.
+#
+# Il perché era già scritto qui per la cifratura di «Ascolta insieme», e vale
+# per tutto: senza, ChaCha20-Poly1305 cifrava circa 2,7 MB/s — cento volte meno
+# che in rilascio, misurato su 127.0.0.1 da `rymembra-insieme/tests/due_pari.rs`
+# — e **si proverebbe un programma più lento di quello che si consegna**. Lo
+# stesso per la decodifica (symphonia), la misura del volume (ebur128), il
+# ricampionamento, la lettura dei tag, QUIC e SQLite, che è C e prende dal
+# pacchetto il suo `-O`. L'APK di prova 3.3.1 l'ha mostrato sul telefono: ogni
+# misura del volume scadeva e si buttava, sei ore di processore per niente. Lo
+# stesso diario ha sette minuti e mezzo per leggere i tag di 1750 file e un
+# lucchetto della libreria tenuto venti secondi dallo specchio, che con ogni
+# probabilità vengono da qui anche loro.
+#
+# Costa la prima build pulita delle dipendenze, più lunga, e nel debugger le
+# dipendenze si seguono peggio. Un `[profile.dev.package.<nome>]` qui sotto
+# toglie l'ottimizzazione a un crate solo, il giorno in cui serve seguirlo.
+[profile.dev.package."*"]
 opt-level = 3
-[profile.dev.package.chacha20]
-opt-level = 3
-[profile.dev.package.poly1305]
-opt-level = 3
-[profile.dev.package.curve25519-dalek]
-opt-level = 3
-[profile.dev.package.sha2]
-opt-level = 3
-[profile.dev.package.snow]
+
+# Il motore audio anche lui, ma con le sue asserzioni e i controlli di
+# overflow, che un `opt-level` da solo non spegne: restano quelli del profilo.
+#
+# Le dipendenze ottimizzate non bastavano, perché il loro codice generico — la
+# conversione dei campioni di symphonia, il ricampionatore, l'anello — si
+# compila dentro chi lo usa, al livello di chi lo usa. Nel diario del telefono
+# del 1° dicembre il filo della decodifica prendeva un terzo di un core per un
+# brano solo, a schermo spento; sul PC lo stesso FLAC si decodificava a venti
+# volte il tempo reale in debug, contro le centinaia del rilascio. Si provava
+# un telefono più caldo di quello che si consegna.
+[profile.dev.package.rymembra-play]
 opt-level = 3
 
 # I profili di rilascio: il nucleo gira anche su telefono, dove ogni MB

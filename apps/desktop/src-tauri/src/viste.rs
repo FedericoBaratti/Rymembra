@@ -30,7 +30,7 @@
 
 use rymembra_app::library::{
     OrdineBraniArtista, Partecipazione, TrackOrder, id_dei_brani, id_dei_brani_artista,
-    id_dei_preferiti, id_della_ricerca, id_delle_partecipazioni,
+    id_dei_preferiti, id_del_genere, id_della_ricerca, id_delle_partecipazioni,
 };
 use rymembra_app::specchio::Origine;
 use rymembra_domain::errors::{AppError, ErrorCode};
@@ -70,6 +70,12 @@ pub enum VistaBrani {
         nome: String,
         /// `esatte` o `euristiche`: le due specie non si confondono mai.
         specie: String,
+    },
+    /// I brani di un genere: la pagina che si apre dai riquadri di Cerca.
+    Genere {
+        /// Il genere com'è scritto in uno dei suoi tag: le grafie che si
+        /// somigliano valgono lo stesso.
+        nome: String,
     },
 }
 
@@ -137,6 +143,7 @@ fn identificativi(
         VistaBrani::Partecipazioni { nome, specie } => {
             id_delle_partecipazioni(connection, origine, nome, specie_di_partecipazione(specie)?)
         }
+        VistaBrani::Genere { nome } => id_del_genere(connection, origine, nome),
     }
 }
 

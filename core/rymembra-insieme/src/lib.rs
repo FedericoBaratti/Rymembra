@@ -73,7 +73,7 @@ pub use rete::{
     CampioneOrologio, Evento, FileServito, IdConnessione, Impostazioni, LettoreRemoto, Rete,
 };
 pub use scoperta::{IndirizziDiQui, indirizzi_di_qui};
-pub use servente::Lettore;
+pub use servente::{Copiatore, Lettore};
 pub use tempi::Tempi;
 
 /// La porta di chi ospita, TCP e UDP. Se è occupata si provano le nove dopo,

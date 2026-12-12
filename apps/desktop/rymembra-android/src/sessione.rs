@@ -64,6 +64,11 @@ pub struct Scheda {
     pub ripeti: String,
     /// Dove sta il brano nella coda, nell'ordine in cui suona.
     pub indice_coda: Option<usize>,
+    /// La rete ha fermato il brano e lo si riprova da soli: la sessione dice
+    /// «in caricamento» con l'intenzione di suonare, e non «fermo». Così il
+    /// servizio resta in primo piano, il fuoco audio resta suo, e il sistema
+    /// non chiude l'app mentre aspetta. Vedi `riapertura::riprendi_da_sola`.
+    pub attesa: bool,
 }
 
 /// Una voce della coda, per la coda che l'auto mostra.
@@ -259,6 +264,9 @@ pub enum Gesto {
     Collega(String),
     /// La rete di sistema è cambiata: per il collegamento via internet.
     CambioDiRete,
+    /// Una scorciatoia dell'icona: `cerca`, o un contesto `tipo:chiave` (una
+    /// playlist, un artista). La finestra ci va; non suona niente.
+    Apri(String),
 }
 
 #[derive(Serialize)]
@@ -311,6 +319,7 @@ fn traduci(arrivato: GestoKotlin) -> Result<Gesto, Errore> {
         "piace" => Gesto::Piace,
         "collega" => Gesto::Collega(arrivato.voce),
         "rete" => Gesto::CambioDiRete,
+        "apri" => Gesto::Apri(arrivato.voce),
         altro => return Err(Errore::nuovo(format!("gesto sconosciuto: {altro}"))),
     })
 }
@@ -368,6 +377,18 @@ mod prove {
             serde_json::to_value(&senza).unwrap(),
             serde_json::json!({ "copertine": "/dati/copertine" }),
             "senza cache la chiave non c'è: Kotlin toglie la seconda radice"
+        );
+    }
+
+    #[test]
+    fn una_scorciatoia_dell_icona_arriva_con_la_sua_voce() {
+        assert_eq!(
+            da(r#"{"gesto":"apri","voce":"cerca"}"#),
+            Ok(Gesto::Apri("cerca".to_owned()))
+        );
+        assert_eq!(
+            da(r#"{"gesto":"apri","voce":"playlist:12"}"#),
+            Ok(Gesto::Apri("playlist:12".to_owned()))
         );
     }
 

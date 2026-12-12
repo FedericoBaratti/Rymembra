@@ -2,15 +2,14 @@
 //! in rete letti dal database e dal disco, con una scadenza sola. Il lettore qui non si tocca.
 
 use crate::nucleo::Nucleo;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rymembra_app::library::TrackSummary;
 use rymembra_app::playback::{Collocazione, SchedaSorgente};
 use rymembra_domain::errors::{AppError, ErrorCode};
-use rymembra_insieme::messaggi::MASSIMO_VOCI;
+use rymembra_insieme::messaggi::{MASSIMO_AGGIUNTE, MASSIMO_VOCI};
 
-use crate::insieme::VociCreate;
 use crate::nota;
 use crate::riproduzione::ospiti::{self, Apertura, Registro, SchedaVoce, Voce};
 use crate::stato::con_libreria;
@@ -75,79 +74,173 @@ pub struct FileDellaVoce {
     pub segmento: Option<(u64, Option<u64>)>,
 }
 
-/// I brani di libreria di questo PC diventano voci di sessione: restituisce le
-/// voci create, ciascuna al posto del brano da cui è nata. È la strada di
-/// `Instradato::ConVoci`.
+/// Una riga di un gesto di chi ospita che sta solo su un altro dispositivo
+/// collegato: una riga della libreria unica senza una copia di qui.
 ///
-/// Al più [`MASSIMO_VOCI`]: oltre, la sessione non le potrebbe mandare.
-/// Quelli che la libreria non ha più si saltano.
+/// Chi ospita non la apre da sé — offrirebbe agli altri un file che raggiunge
+/// solo attraverso un terzo dispositivo (§4.7) —: la chiede al dispositivo che
+/// ce l'ha, se è nella sessione, che la offre come se la aggiungesse lui (vedi
+/// `rymembra_insieme::messaggi::Messaggio::RichiestaBrani`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Altrove {
+    /// Il posto fra gli id chiesti.
+    pub posto: usize,
+    /// Il dispositivo, con la sua chiave del collegamento.
+    pub dispositivo: String,
+    /// La sua chiave di «Ascolta insieme», se l'ha data col QR associandosi:
+    /// è quella con cui sta in una sessione. `None` se non l'ha data, o se il
+    /// collegamento è stato revocato.
+    pub chiave_insieme: Option<String>,
+    /// L'id della riga nella sua libreria.
+    pub riga: i64,
+}
+
+/// Le righe di un gesto di chi ospita, lette dalla libreria e non ancora
+/// diventate voci: vedi [`aperture_da_libreria`].
+#[derive(Debug, Default)]
+pub struct Aperture {
+    /// Al posto di ciascun id chiesto: la riga di qui che la voce aprirà, con
+    /// la sua scheda. `None` dove la riga non c'è (più), dove l'id non è una
+    /// riga della libreria, e dove la riga sta in [`Self::altrove`].
+    pub qui: Vec<Option<(i64, SchedaVoce)>>,
+    /// Le righe che stanno solo su un altro dispositivo, nell'ordine.
+    pub altrove: Vec<Altrove>,
+}
+
+/// Chi ospita: le righe di un gesto (`Suona`, `Accoda`, `Dopo`) lette dalla
+/// libreria, al più [`MASSIMO_VOCI`]: oltre, la sessione non le potrebbe
+/// mandare. Le voci non si creano qui: quelle di qui le crea
+/// [`registra_di_qui`], quelle che stanno [altrove](Altrove) le offre il
+/// dispositivo che le ha. Così un gesto che non si potrà fare non lascia voci
+/// a metà.
 ///
 /// # Errori
 ///
-/// Quelli della libreria; `insieme.braniAltrui` se una riga è di un altro
-/// dispositivo e non ha una copia di qui — vedi [`le_righe_di_qui`].
-pub fn voci_da_libreria(app: &Nucleo, ids: &[i64]) -> Result<VociCreate, AppError> {
-    Ok(VociCreate::allineate(voci_allineate(app, ids)?))
+/// Quelli della libreria.
+pub fn aperture_da_libreria(app: &Nucleo, ids: &[i64]) -> Result<Aperture, AppError> {
+    let ids = ids.get(..ids.len().min(MASSIMO_VOCI)).unwrap_or_default();
+    if !ids.iter().any(|id| ospiti::e_di_libreria(*id)) {
+        return Ok(Aperture {
+            qui: vec![None; ids.len()],
+            altrove: Vec::new(),
+        });
+    }
+    let stato = super::libreria_di(app, "voci di sessione")?;
+    con_libreria(&stato, |libreria| {
+        righe_da_aprire(&libreria.connection, ids)
+    })
 }
 
-/// Come [`voci_da_libreria`], ma allineate agli id chiesti: `None` dove la
-/// riga non c'è. Serve a chi deve ritrovare la voce di un posto preciso — il
-/// brano corrente, entrando; il brano da cui parte un «suona».
+/// Chi ospita: le voci delle righe di qui di [`Aperture::qui`], al loro posto:
+/// la maniglia, o `None` dove non c'era niente da aprire. Il registro si prende
+/// qui, mai col database in mano: è un lucchetto foglia.
 ///
-/// Una riga di un altro dispositivo che ha una copia di qui entra con **la
-/// copia di qui**: è un file di questo PC, e la sessione lo offre e lo conta
-/// come qualunque altro (`da_contare` è la riga della copia). Per questo chi
-/// cerca la voce di un brano non può confrontare gli id: la voce apre una riga
-/// diversa da quella chiesta, e il posto è l'unico dato che non cambia.
-pub(super) fn voci_allineate(app: &Nucleo, ids: &[i64]) -> Result<Vec<Option<i64>>, AppError> {
-    let ids = ids.get(..ids.len().min(MASSIMO_VOCI)).unwrap_or_default();
-    // Prima la libreria, poi il registro, mai insieme: il registro è un
-    // lucchetto foglia e il database non si aspetta con quello in mano.
-    let da_aprire = if ids.iter().any(|id| ospiti::e_di_libreria(*id)) {
-        let stato = super::libreria_di(app, "voci di sessione")?;
-        con_libreria(&stato, |libreria| {
-            righe_da_aprire(&libreria.connection, ids)
-        })?
-    } else {
-        vec![None; ids.len()]
-    };
-    ospiti::con_registro(app, |registro| registra_le_voci(registro, da_aprire)).ok_or_else(|| {
+/// # Errori
+///
+/// `internal.aborted` senza registro.
+pub fn registra_di_qui(
+    app: &Nucleo,
+    qui: Vec<Option<(i64, SchedaVoce)>>,
+) -> Result<Vec<Option<i64>>, AppError> {
+    ospiti::con_registro(app, |registro| registra_le_voci(registro, qui)).ok_or_else(|| {
         AppError::new(ErrorCode::InternalAborted {
             what: Some("voci di sessione".to_owned()),
         })
     })
 }
 
+/// Chi comincia a ospitare: le voci della coda, allineate agli id chiesti —
+/// `None` dove la riga non c'è —, e quante righe restano fuori perché stanno
+/// solo su un altro dispositivo. Serve a chi deve ritrovare la voce di un
+/// posto preciso: il brano corrente, entrando.
+///
+/// Le righe che stanno altrove restano fuori invece di fermare la sessione:
+/// chi le ha non è ancora entrato, e non le può offrire. La coda di prima della
+/// sessione le conserva, e all'uscita tornano.
+///
+/// Una riga di un altro dispositivo che ha una copia di qui entra con **la
+/// copia di qui**: è un file di questo PC, e la sessione lo offre e lo conta
+/// come qualunque altro (`da_contare` è la riga della copia). Per questo chi
+/// cerca la voce di un brano non può confrontare gli id: la voce apre una riga
+/// diversa da quella chiesta, e il posto è l'unico dato che non cambia.
+pub(super) fn voci_allineate(
+    app: &Nucleo,
+    ids: &[i64],
+) -> Result<(Vec<Option<i64>>, usize), AppError> {
+    let aperture = aperture_da_libreria(app, ids)?;
+    let fuori = aperture.altrove.len();
+    Ok((registra_di_qui(app, aperture.qui)?, fuori))
+}
+
 /// Per ogni id chiesto, al suo posto: la riga che la voce aprirà e la sua
-/// scheda, o `None` se la riga non c'è (più) o l'id non è una riga della libreria.
+/// scheda, o la riga che sta [altrove](Altrove). Vedi [`Aperture`].
 ///
 /// La riga che si apre davvero è quella di qui, se la riga chiesta era di un
-/// altro dispositivo: vedi [`voci_allineate`].
+/// altro dispositivo con una copia di qui: vedi [`voci_allineate`].
 ///
 /// # Errori
 ///
-/// Quelli della libreria; `insieme.braniAltrui`, vedi [`le_righe_di_qui`].
+/// Quelli della libreria.
 pub(super) fn righe_da_aprire(
     connection: &rusqlite::Connection,
     ids: &[i64],
-) -> Result<Vec<Option<(i64, SchedaVoce)>>, AppError> {
+) -> Result<Aperture, AppError> {
     let righe: Vec<i64> = ids
         .iter()
         .copied()
         .filter(|id| ospiti::e_di_libreria(*id))
         .collect();
-    let di_qui = le_righe_di_qui(connection, &righe)?;
+    let (di_qui, lontane) = le_righe_di_qui(connection, &righe)?;
     let effettive: Vec<i64> = righe
         .iter()
+        .filter(|id| !lontane.contains_key(id))
         .map(|id| di_qui.get(id).copied().unwrap_or(*id))
         .collect();
     let schede = leggi_schede(connection, &effettive)?;
-    Ok(ids
-        .iter()
-        .map(|id| {
-            let riga = di_qui.get(id).copied().unwrap_or(*id);
-            let scheda = schede.get(&riga)?.clone();
-            Some((riga, scheda))
+    let chiavi = if lontane.is_empty() {
+        HashMap::new()
+    } else {
+        chiavi_insieme_dei_collegati(connection)?
+    };
+    let mut aperture = Aperture {
+        qui: Vec::with_capacity(ids.len()),
+        altrove: Vec::new(),
+    };
+    for (posto, id) in ids.iter().enumerate() {
+        if let Some((dispositivo, riga)) = lontane.get(id) {
+            aperture.altrove.push(Altrove {
+                posto,
+                dispositivo: dispositivo.clone(),
+                chiave_insieme: chiavi.get(&dispositivo.to_ascii_lowercase()).cloned(),
+                riga: *riga,
+            });
+            aperture.qui.push(None);
+            continue;
+        }
+        let riga = di_qui.get(id).copied().unwrap_or(*id);
+        aperture
+            .qui
+            .push(schede.get(&riga).map(|scheda| (riga, scheda.clone())));
+    }
+    Ok(aperture)
+}
+
+/// I dispositivi collegati e non revocati che, associandosi col QR, hanno dato
+/// la loro chiave di «Ascolta insieme»: chiave del collegamento in minuscolo →
+/// chiave di «Ascolta insieme».
+///
+/// # Errori
+///
+/// Quelli della libreria.
+fn chiavi_insieme_dei_collegati(
+    connection: &rusqlite::Connection,
+) -> Result<HashMap<String, String>, AppError> {
+    Ok(rymembra_app::dispositivi::tutti(connection)?
+        .into_iter()
+        .filter(|d| !d.revocato)
+        .filter_map(|d| {
+            let insieme = d.chiave_insieme?;
+            Some((d.chiave.to_ascii_lowercase(), insieme))
         })
         .collect())
 }
@@ -174,39 +267,146 @@ pub(super) fn registra_le_voci(
         .collect()
 }
 
-/// Le righe della libreria unica (`lontano://…`) fra `righe`, ognuna con la sua
-/// copia di qui: `riga specchio → riga di questo PC`.
+/// Le righe specchio che stanno solo sul loro dispositivo: `riga specchio →
+/// (dispositivo, id là)`. Vedi [`le_righe_di_qui`].
+pub(super) type Lontane = HashMap<i64, (String, i64)>;
+
+/// Le righe della libreria unica (`lontano://…`) fra `righe`, divise in due:
+/// quelle con una copia di qui, `riga specchio → riga di questo PC`, e quelle
+/// che stanno solo sul loro dispositivo, `riga specchio → (dispositivo, id
+/// là)`.
 ///
-/// Una sessione non porta righe di un altro dispositivo: chi ospita offrirebbe
-/// agli altri `Apertura::Libreria` per un file che raggiunge solo attraverso un
-/// terzo dispositivo. La restrizione di sempre — le voci di un altro
-/// dispositivo non entrano in una sessione — resta (§4.7), controllata sullo
-/// schema del percorso: con le righe specchio, che hanno un id positivo, il
-/// cancello sulle maniglie non le vedrebbe.
+/// Chi ospita non apre da sé una riga di un altro dispositivo: offrirebbe agli
+/// altri `Apertura::Libreria` per un file che raggiunge solo attraverso un
+/// terzo dispositivo (§4.7). Il controllo sta sullo schema del percorso: con le
+/// righe specchio, che hanno un id positivo, il cancello sulle maniglie non le
+/// vedrebbe. Quelle righe le offre il dispositivo che le ha (vedi
+/// [`Altrove`]).
 ///
 /// Ma un brano che c'è anche qui — la libreria unica mostra una voce sola, e il
 /// suo rappresentante può essere la riga del PC — non è «un brano di un altro
-/// dispositivo»: è un file di questa macchina, e entra con quella riga. Solo le
-/// righe **senza** una copia di qui si rifiutano.
+/// dispositivo»: è un file di questa macchina, e entra con quella riga. Una
+/// riga specchio di cui non si legge il proprietario non sta in nessuna delle
+/// due, e resta fuori come una riga che non c'è.
 ///
 /// # Errori
 ///
-/// `insieme.braniAltrui` se una delle righe è una riga specchio senza copia di
-/// qui — la frase dice che quei brani non entrano in una sessione e di toglierli
-/// o scaricarli —; quelli della libreria.
+/// Quelli della libreria.
 pub(super) fn le_righe_di_qui(
     connection: &rusqlite::Connection,
     righe: &[i64],
-) -> Result<HashMap<i64, i64>, AppError> {
+) -> Result<(HashMap<i64, i64>, Lontane), AppError> {
+    use rymembra_app::specchio::scelta::{copia_di_qui, proprietario_di};
     let specchio = rymembra_app::specchio::archivio::righe_specchio_fra(connection, righe)?;
     let mut di_qui = HashMap::with_capacity(specchio.len());
+    let mut lontane = HashMap::new();
     for id in specchio {
-        let Some(copia) = rymembra_app::specchio::scelta::copia_di_qui(connection, id)? else {
-            return Err(AppError::new(ErrorCode::InsiemeBraniAltrui));
-        };
-        di_qui.insert(id, copia);
+        if let Some(copia) = copia_di_qui(connection, id)? {
+            di_qui.insert(id, copia);
+        } else if let Some((dispositivo, riga)) = proprietario_di(connection, id)?
+            && ospiti::e_di_libreria(riga)
+        {
+            lontane.insert(id, (dispositivo, riga));
+        }
     }
-    Ok(di_qui)
+    Ok((di_qui, lontane))
+}
+
+/// La parte di [`voci_per_un_membro`] che legge il database: per ogni riga, al
+/// suo posto, la riga da aprire con la sua scheda, o `None` per una che non
+/// entra.
+///
+/// # Errori
+///
+/// `insieme.braniAltrui` se il membro non è un dispositivo collegato (o non lo
+/// è più); quelli della libreria.
+pub(super) fn righe_per_un_membro(
+    connection: &rusqlite::Connection,
+    righe: &[i64],
+    chiave_del_membro: &str,
+) -> Result<Vec<Option<(i64, SchedaVoce)>>, AppError> {
+    if collegato_con_la_chiave(connection, chiave_del_membro)?.is_none() {
+        return Err(AppError::new(ErrorCode::InsiemeBraniAltrui));
+    }
+    let mut condivise = Vec::with_capacity(righe.len());
+    for riga in righe {
+        let condivisa = ospiti::e_di_libreria(*riga)
+            && rymembra_app::library::condivisa::brano(connection, *riga)?.is_some();
+        // Lo zero non è una riga della libreria: `righe_da_aprire` gli mette
+        // `None` al suo posto, come a una riga che non c'è.
+        condivise.push(if condivisa { *riga } else { 0 });
+    }
+    // Una riga condivisa è un file di qui: non sta mai altrove.
+    Ok(righe_da_aprire(connection, &condivise)?.qui)
+}
+
+/// Chi segue: i brani propri che chi ospita chiede di offrire alla sessione
+/// (`Messaggio::RichiestaBrani`), ciascuno col suo posto fra le `righe`. Le
+/// righe che non si offrono mancano: vedi [`righe_da_offrire`]. Al più
+/// [`MASSIMO_AGGIUNTE`], come un'aggiunta.
+///
+/// `chi_ospita` è la sua chiave di «Ascolta insieme», in testo: quella che la
+/// stretta Noise ha provato.
+///
+/// # Errori
+///
+/// Quelli della libreria.
+pub fn brani_da_offrire(
+    app: &Nucleo,
+    righe: &[i64],
+    chi_ospita: &str,
+) -> Result<Vec<(u32, BranoDiQuesto)>, AppError> {
+    let righe = righe
+        .get(..righe.len().min(MASSIMO_AGGIUNTE))
+        .unwrap_or_default();
+    if righe.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stato = super::libreria_di(app, "brani da offrire alla sessione")?;
+    let da_offrire = con_libreria(&stato, |libreria| {
+        righe_da_offrire(&libreria.connection, righe, chi_ospita)
+    })?;
+    let ids: Vec<i64> = da_offrire.iter().map(|(_, riga)| *riga).collect();
+    let lette = leggi_brani(app, &ids)?;
+    Ok(da_offrire
+        .into_iter()
+        .zip(lette)
+        .filter_map(|((posto, _), letta)| letta.ok().map(|brano| (posto, brano)))
+        .collect())
+}
+
+/// La parte di [`brani_da_offrire`] che legge il database: le righe che si
+/// offrono, col loro posto.
+///
+/// È la porta di [`righe_per_un_membro`] vista dall'altra parte: si offre solo
+/// a un dispositivo collegato col QR — la libreria di qui la vede già nella
+/// sua libreria unica — e solo i brani che il collegamento gli condivide
+/// (`rymembra_app::library::condivisa`). A un altro host non si offre niente:
+/// la risposta resta vuota, e chi ospita lo dice con `insieme.braniAltrui`.
+///
+/// # Errori
+///
+/// Quelli della libreria.
+pub(super) fn righe_da_offrire(
+    connection: &rusqlite::Connection,
+    righe: &[i64],
+    chi_ospita: &str,
+) -> Result<Vec<(u32, i64)>, AppError> {
+    if collegato_con_la_chiave(connection, chi_ospita)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut da_offrire = Vec::with_capacity(righe.len());
+    for (posto, riga) in righe.iter().enumerate() {
+        let Ok(posto) = u32::try_from(posto) else {
+            break;
+        };
+        if ospiti::e_di_libreria(*riga)
+            && rymembra_app::library::condivisa::brano(connection, *riga)?.is_some()
+        {
+            da_offrire.push((posto, *riga));
+        }
+    }
+    Ok(da_offrire)
 }
 
 /// Le schede di alcune righe, dal database, con un'occhiata sola per tutte
@@ -253,7 +453,7 @@ pub(super) fn scheda_da_riga(riga: &TrackSummary, livello: Option<&SchedaSorgent
 /// I dettagli delle voci che sono brani di questo PC, per mandarle in rete, in
 /// blocco e col perché: per ogni `uid`, nello stesso ordine e uno per uno, il
 /// brano da mandare o la [`Mancanza`]. Legge il database e il disco, come
-/// [`brani_di_questo`]: fuori dal lucchetto del lettore.
+/// [`brani_per_la_sessione`]: fuori dal lucchetto del lettore.
 ///
 /// # Perché in blocco
 ///
@@ -314,9 +514,57 @@ pub(super) fn righe_dei_uid(registro: &ospiti::Registro, uids: &[u64]) -> Vec<(u
         .collect()
 }
 
-/// I dettagli di brani della libreria di questo PC, nell'ordine; quelli che
-/// non ci sono più si saltano. Legge il database e il disco (dimensione e
-/// data del file): fuori dal lucchetto del lettore.
+/// Un brano che chi segue aggiunge alla sessione (fase 2): vedi
+/// [`brani_per_la_sessione`].
+#[derive(Debug, Clone)]
+pub enum DaAggiungere {
+    /// Un brano di questo dispositivo: lo serve chi segue.
+    Mio(BranoDiQuesto),
+    /// Un brano della libreria di chi ospita, che qui è una riga della
+    /// libreria unica (`lontano://…`): chi ospita lo apre dalla sua, e lo
+    /// serve lui.
+    DiChiOspita {
+        /// L'id del brano nella libreria di chi ospita.
+        riga: i64,
+        /// Come lo vede questo dispositivo: chi ospita la rilegge dalla sua.
+        scheda: SchedaVoce,
+    },
+}
+
+/// Dove sta il brano di una riga chiesta da chi segue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Smistata {
+    /// Una riga di questo dispositivo: quella chiesta, o la copia di qui di
+    /// una riga specchio.
+    Qui(i64),
+    /// Una riga specchio di chi ospita, senza copia di qui: l'id là.
+    DiChiOspita(i64),
+    /// Una riga specchio di un terzo dispositivo, senza copia di qui.
+    Altrui,
+}
+
+/// Chi segue (fase 2): i brani da aggiungere alla sessione per le righe
+/// chieste, nell'ordine, ciascuno con la riga chiesta accanto (per sapere se
+/// è quello cliccato); quelli che non ci sono più si saltano. Legge il
+/// database e il disco (dimensione e data del file): fuori dal lucchetto del
+/// lettore.
+///
+/// # Le righe della libreria unica
+///
+/// Una riga specchio (`lontano://…`) è il brano di un altro dispositivo
+/// collegato col QR:
+///
+/// - se ce n'è una copia di qui, entra quella, come per chi ospita (vedi
+///   [`le_righe_di_qui`]);
+/// - se no, e quel dispositivo è chi ospita, entra come brano **suo**
+///   ([`DaAggiungere::DiChiOspita`]): è lì che il file c'è. Prima si scartava
+///   come un file che non c'è, e il telefono che sceglieva un brano del PC che
+///   ospitava si sentiva dire che il brano non era più in libreria;
+/// - se no, resta fuori: un terzo dispositivo la sessione non lo raggiunge.
+///
+/// `chi_ospita` è la chiave di «Ascolta insieme» di chi ospita, in testo: è
+/// chi ospita il dispositivo collegato che l'ha data associandosi, e nessun
+/// altro.
 ///
 /// # Il disco, con una scadenza
 ///
@@ -330,23 +578,207 @@ pub(super) fn righe_dei_uid(registro: &ospiti::Registro, uids: &[u64]) -> Vec<(u
 ///
 /// # Errori
 ///
-/// Quelli della libreria.
-pub fn brani_di_questo(app: &Nucleo, ids: &[i64]) -> Result<Vec<BranoDiQuesto>, AppError> {
+/// `insieme.braniAltrui` se non resta niente e qualche riga era di un terzo
+/// dispositivo; poi quelli della libreria.
+pub fn brani_per_la_sessione(
+    app: &Nucleo,
+    ids: &[i64],
+    chi_ospita: Option<&str>,
+) -> Result<Vec<(i64, DaAggiungere)>, AppError> {
     let righe: Vec<i64> = ids
         .iter()
         .copied()
         .filter(|id| ospiti::e_di_libreria(*id))
         .collect();
-    Ok(leggi_brani(app, &righe)?
+    if righe.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stato = super::libreria_di(app, "brani da mandare in sessione")?;
+    let (smistate, schede) = con_libreria(&stato, |libreria| {
+        let smistate = smista(&libreria.connection, &righe, chi_ospita)?;
+        let di_chi_ospita: Vec<i64> = righe
+            .iter()
+            .zip(&smistate)
+            .filter(|(_, smistata)| matches!(smistata, Smistata::DiChiOspita(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        let schede = leggi_schede(&libreria.connection, &di_chi_ospita)?;
+        Ok((smistate, schede))
+    })?;
+    let di_qui: Vec<i64> = smistate
+        .iter()
+        .filter_map(|smistata| match smistata {
+            Smistata::Qui(riga) => Some(*riga),
+            Smistata::DiChiOspita(_) | Smistata::Altrui => None,
+        })
+        .collect();
+    let lette = leggi_brani(app, &di_qui)?;
+    ricomponi(&righe, &smistate, lette, &schede)
+}
+
+/// Le righe smistate e i brani letti di nuovo in fila, nell'ordine chiesto:
+/// il cuore di [`brani_per_la_sessione`] senza database né disco. `lette` sono
+/// gli esiti delle righe [`Smistata::Qui`], nel loro ordine.
+///
+/// # Errori
+///
+/// `insieme.braniAltrui` se non resta niente e qualche riga era di un terzo
+/// dispositivo.
+pub(super) fn ricomponi(
+    righe: &[i64],
+    smistate: &[Smistata],
+    lette: Vec<Result<BranoDiQuesto, Mancanza>>,
+    schede: &HashMap<i64, SchedaVoce>,
+) -> Result<Vec<(i64, DaAggiungere)>, AppError> {
+    let mut lette = lette.into_iter();
+    let mut brani = Vec::with_capacity(righe.len());
+    let mut altrui = false;
+    for (chiesta, smistata) in righe.iter().zip(smistate) {
+        match smistata {
+            Smistata::Qui(_) => {
+                if let Some(Ok(brano)) = lette.next() {
+                    brani.push((*chiesta, DaAggiungere::Mio(brano)));
+                }
+            }
+            Smistata::DiChiOspita(riga) => {
+                if let Some(scheda) = schede.get(chiesta) {
+                    brani.push((
+                        *chiesta,
+                        DaAggiungere::DiChiOspita {
+                            riga: *riga,
+                            scheda: scheda.clone(),
+                        },
+                    ));
+                }
+            }
+            Smistata::Altrui => altrui = true,
+        }
+    }
+    if brani.is_empty() && altrui {
+        return Err(AppError::new(ErrorCode::InsiemeBraniAltrui));
+    }
+    Ok(brani)
+}
+
+/// Dove sta il brano di ciascuna riga chiesta: vedi [`brani_per_la_sessione`].
+///
+/// # Errori
+///
+/// Quelli della libreria.
+pub(super) fn smista(
+    connection: &rusqlite::Connection,
+    righe: &[i64],
+    chi_ospita: Option<&str>,
+) -> Result<Vec<Smistata>, AppError> {
+    use rymembra_app::specchio::scelta::{copia_di_qui, proprietario_di};
+    let specchio: HashSet<i64> =
+        rymembra_app::specchio::archivio::righe_specchio_fra(connection, righe)?
+            .into_iter()
+            .collect();
+    if specchio.is_empty() {
+        return Ok(righe.iter().map(|id| Smistata::Qui(*id)).collect());
+    }
+    let dispositivo = match chi_ospita {
+        Some(chiave) => collegato_con_la_chiave(connection, chiave)?,
+        None => None,
+    };
+    righe
+        .iter()
+        .map(|id| {
+            if !specchio.contains(id) {
+                return Ok(Smistata::Qui(*id));
+            }
+            if let Some(copia) = copia_di_qui(connection, *id)? {
+                return Ok(Smistata::Qui(copia));
+            }
+            Ok(match proprietario_di(connection, *id)? {
+                Some((di, riga))
+                    if ospiti::e_di_libreria(riga)
+                        && dispositivo
+                            .as_deref()
+                            .is_some_and(|dispositivo| dispositivo.eq_ignore_ascii_case(&di)) =>
+                {
+                    Smistata::DiChiOspita(riga)
+                }
+                _ => Smistata::Altrui,
+            })
+        })
+        .collect()
+}
+
+/// Il dispositivo collegato col QR che, associandosi, ha dato la chiave di
+/// «Ascolta insieme» `chiave_insieme` (in testo): la sua chiave del
+/// collegamento. `None` se non c'è, o se non ci si fida più (revocato).
+///
+/// # Errori
+///
+/// Quelli della libreria.
+pub(super) fn collegato_con_la_chiave(
+    connection: &rusqlite::Connection,
+    chiave_insieme: &str,
+) -> Result<Option<String>, AppError> {
+    Ok(rymembra_app::dispositivi::tutti(connection)?
         .into_iter()
-        .filter_map(Result::ok)
-        .collect())
+        .find(|d| {
+            !d.revocato
+                && d.chiave_insieme
+                    .as_deref()
+                    .is_some_and(|chiave| chiave.eq_ignore_ascii_case(chiave_insieme))
+        })
+        .map(|d| d.chiave))
+}
+
+/// Chi ospita (fase 2): le voci per i brani della sua libreria che un membro
+/// aggiunge per id ([`rymembra_insieme::messaggi::SorgenteSulFilo::DiChiOspita`]),
+/// al posto di ciascuno: `uid` e maniglia, o `None` per un brano che non
+/// entra.
+///
+/// # Chi può, e che cosa
+///
+/// Un membro qualunque non deve poter chiedere per numero i brani di questo PC
+/// e farseli servire. Può farlo un dispositivo collegato col QR, che la
+/// libreria di qui la vede già nella sua libreria unica, e solo per i brani
+/// che il collegamento gli condivide (`rymembra_app::library::condivisa`):
+/// un file di una cartella sorvegliata, non del cloud, non di catalogo, non di
+/// un altro dispositivo. Gli altri non entrano, come un brano che non c'è più.
+/// `chiave_del_membro` è quella che la stretta Noise ha provato.
+///
+/// # Errori
+///
+/// `insieme.braniAltrui` se il membro non è un dispositivo collegato (o non lo
+/// è più); `internal.aborted` senza registro; quelli della libreria.
+pub fn voci_per_un_membro(
+    app: &Nucleo,
+    righe: &[i64],
+    chiave_del_membro: &str,
+) -> Result<Vec<Option<(u64, i64)>>, AppError> {
+    let righe = righe
+        .get(..righe.len().min(MASSIMO_VOCI))
+        .unwrap_or_default();
+    let stato = super::libreria_di(app, "voci di sessione di un membro")?;
+    let da_aprire = con_libreria(&stato, |libreria| {
+        righe_per_un_membro(&libreria.connection, righe, chiave_del_membro)
+    })?;
+    ospiti::con_registro(app, |registro| {
+        registra_le_voci(registro, da_aprire)
+            .into_iter()
+            .map(|maniglia| {
+                let maniglia = maniglia?;
+                Some((registro.voce(maniglia)?.uid, maniglia))
+            })
+            .collect()
+    })
+    .ok_or_else(|| {
+        AppError::new(ErrorCode::InternalAborted {
+            what: Some("voci di sessione di un membro".to_owned()),
+        })
+    })
 }
 
 /// Una riga letta dal database, pronta per il disco.
 type Letta = (TrackSummary, SchedaSorgente);
 
-/// Il cuore di [`brani_di_questo`] e [`voci_di_questo`]: per ogni riga,
+/// Il cuore di [`brani_per_la_sessione`] e [`voci_di_questo`]: per ogni riga,
 /// nell'ordine e una per una, il brano o il perché no. Il database con una
 /// presa sola, il disco con una scadenza sola.
 ///

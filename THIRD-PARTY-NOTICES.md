@@ -160,7 +160,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 The six icons of the Android Auto tabs (`res/drawable/auto_*.xml`) are
 drawn from Google's **Material Icons** — `history`, `queue_music`,
 `album`, `person`, `favorite`, `play_circle` — under **Apache-2.0**:
-<https://github.com/google/material-design-icons>.
+<https://github.com/google/material-design-icons>. So are the glyphs of the
+player widget and the Quick Settings tile (`res/drawable/widget_*.xml`:
+`play_arrow`, `pause`, `skip_next`, `skip_previous`) and of the app-icon
+shortcuts (`res/drawable/scorciatoia_*.xml`: `search`, `queue_music`,
+`person`).
 
 ---
 

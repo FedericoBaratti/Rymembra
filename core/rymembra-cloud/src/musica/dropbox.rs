@@ -41,7 +41,7 @@ use rymembra_domain::nuvola::{Cambio, Servizio, VoceRemota, interessa};
 use rymembra_domain::tempo::istante_ms;
 use rymembra_net::flusso::Sorgente;
 use rymembra_net::http::{
-    Cancello, Corpo, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, percento,
+    Cancello, Consegna, Corpo, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, percento,
 };
 use serde_json::{Value, json};
 
@@ -806,14 +806,45 @@ impl Sorgente for DaDropbox {
         quanti: u64,
         avanti: &dyn Fn() -> bool,
     ) -> Result<Pezzo, AppError> {
+        self.leggi_verso(da, quanti, avanti, &mut Consegna::raccolta())
+    }
+
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        self.leggi_verso(da, quanti, avanti, &mut Consegna::a_tratti(arriva))
+            .map(|pezzo| pezzo.totale)
+    }
+}
+
+impl DaDropbox {
+    /// Il corpo di [`Sorgente::pezzo_finche`] e di [`Sorgente::pezzo_a_tratti`]:
+    /// le stesse regole — il collegamento scaduto richiesto di nuovo, e mai
+    /// fatto uscire — coi byte raccolti o consegnati mentre arrivano.
+    fn leggi_verso(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        consegna: &mut Consegna<'_>,
+    ) -> Result<Pezzo, AppError> {
         let url = self.link()?;
-        let esito = match self.flusso.intervallo_con(&url, da, quanti, avanti, &[]) {
-            Err(err) if link_scaduto(&err) => {
-                let nuovo = self.nuovo_link()?;
-                self.flusso.intervallo_con(&nuovo, da, quanti, avanti, &[])
-            }
-            altro => altro,
-        };
+        let esito =
+            match self
+                .flusso
+                .intervallo_verso(&url, da, quanti, avanti, &[], None, consegna)
+            {
+                Err(err) if link_scaduto(&err) => {
+                    let nuovo = self.nuovo_link()?;
+                    self.flusso
+                        .intervallo_verso(&nuovo, da, quanti, avanti, &[], None, consegna)
+                }
+                altro => altro,
+            };
         // Il collegamento non esce da qui: è un permesso. Da nessun codice che
         // porti un indirizzo — un `net.timeout` o un `net.offline` lo
         // portavano nel loro `url` — e da nessuna frase.

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Quel che il FileProvider può mostrare alle altre app: le sole due cartelle
+<!-- Quel che il FileProvider può mostrare alle altre app: le sole tre cartelle
      della cache da cui Rymembra concede un file, e niente sopra di loro. Il
      modello di Tauri offriva tutta la memoria condivisa e tutta la cache, cioè
      anche i documenti aperti (`cache/aperti`), quelli da salvare
@@ -15,4 +15,7 @@
   <cache-path name="aggiornamenti" path="aggiornamenti/" />
   <!-- La copia del diario da condividere: vedi `diario.rs` e `Condividi`. -->
   <cache-path name="diario" path="diario/" />
+  <!-- La copia di un brano da condividere, una alla volta: vedi
+       `condividi_brano` in `telefono.rs`. -->
+  <cache-path name="condivisi" path="condivisi/" />
 </paths>

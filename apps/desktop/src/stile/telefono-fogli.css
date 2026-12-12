@@ -27,9 +27,15 @@
 
 :root[data-forma="telefono"] .foglio {
   position: fixed;
-  right: 0;
+  /* Dentro i bordi: di lato, su un tablet, c'è il ritaglio della fotocamera. E
+     su uno schermo largo non più di 640 pixel, al centro, come i fogli di
+     Android sui tablet: un menu largo quanto un tablet di lato porta le dita
+     da un capo all'altro dello schermo. */
+  right: var(--riquadro-destra, 0px);
   bottom: 0;
-  left: 0;
+  left: var(--riquadro-sinistra, 0px);
+  max-width: 640px;
+  margin-inline: auto;
   z-index: var(--strato-menu);
   display: flex;
   flex-direction: column;
@@ -304,4 +310,97 @@
 :root[data-forma="telefono"] .velo.scuro > .finestrella input:not([type="checkbox"], [type="radio"], [type="range"]) {
   min-height: var(--dito);
   font-size: 16px;
+}
+
+/* ── il pannello laterale ────────────────────────────────────────────────── */
+
+/* Lo stesso foglio, che entra da sinistra e prende tutta l'altezza: è il
+   pannello che si apre dal segno di Rymembra (`PannelloLaterale.tsx`). Non si
+   trascina (`trascinabile={false}`, e la maniglia non c'è) e si chiude col
+   velo, con Indietro o scegliendo una riga. Il `transform` del foglio, che
+   segue `--trascina-y`, qui è sostituito: lo spostamento è di lato. */
+:root[data-forma="telefono"] .foglio.pannello-laterale {
+  top: 0;
+  right: auto;
+  width: min(86vw, 380px);
+  max-height: none;
+  padding-top: var(--riquadro-alto, env(safe-area-inset-top, 0px));
+  border: 0;
+  border-right: 1px solid var(--hairline);
+  border-radius: 0 var(--raggio-foglio) var(--raggio-foglio) 0;
+  transform: none;
+}
+
+:root[data-forma="telefono"] .foglio.pannello-laterale[data-chiudendo] {
+  transform: translateX(-100%);
+}
+
+@starting-style {
+  :root[data-forma="telefono"] .foglio.pannello-laterale {
+    transform: translateX(-100%);
+  }
+}
+
+:root[data-forma="telefono"] .pannello-laterale .maniglia-foglio {
+  display: none;
+}
+
+:root[data-forma="telefono"] .pannello-laterale .presa-foglio {
+  padding-top: 0;
+  touch-action: auto;
+}
+
+/* Le righe di «Altro» stavano in una pagina col suo margine; nel pannello il
+   margine lo mette il pannello. */
+:root[data-forma="telefono"] .pannello-laterale .altro {
+  padding-inline: var(--spazio-3);
+}
+
+/* Attività in cima al pannello (`Attivita.tsx`), quando ha qualcosa da dire:
+   lo stesso margine delle righe sotto, e un filo che la separa da loro. */
+:root[data-forma="telefono"] .pannello-laterale .attivita {
+  padding: var(--spazio-3);
+  border-bottom: 1px solid var(--hairline);
+}
+
+:root[data-forma="telefono"] .testata-pannello {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: var(--spazio-2) 20px 14px;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--color-text-1);
+  font: 600 18px/1.3 var(--font-sans);
+}
+
+/* ── «Salvato in» sul telefono: righe alte un dito, la spunta tonda ──────── */
+
+:root[data-forma="telefono"] .foglio-alto .scelte-salvato {
+  max-height: none;
+  overflow: visible;
+}
+
+:root[data-forma="telefono"] .scelta-salvato {
+  min-height: 56px;
+  padding: var(--spazio-1) 0;
+  background: transparent;
+}
+
+:root[data-forma="telefono"] .copertina-salvato {
+  width: 48px;
+  height: 48px;
+  border-radius: 6px;
+}
+
+:root[data-forma="telefono"] .spunta-salvato {
+  width: 22px;
+  height: 22px;
+}
+
+:root[data-forma="telefono"] .salvato-in .tasti-finestrella {
+  position: sticky;
+  bottom: 0;
+  justify-content: center;
+  padding-top: var(--spazio-2);
+  background: var(--color-surface-1);
 }

@@ -86,6 +86,17 @@ export interface AzioniBrani {
    * prima riga in su) non si passa, e la voce non c'è.
    */
   sposta?: Spostamenti | undefined;
+  /**
+   * Il timer di spegnimento, dal ⋮ di «In riproduzione» del telefono: come su
+   * Spotify sta lì, e non solo nelle Impostazioni. Apre il foglio delle durate.
+   */
+  spegnimento?: (() => void) | undefined;
+  /**
+   * «Condividi», sul telefono, per un brano solo: apre la scelta fra il testo
+   * e il file (`condividi.ts`). Sul computer non c'è: niente foglio di
+   * condivisione da aprire.
+   */
+  condividi?: ((brano: number) => void) | undefined;
 }
 
 /** Le mosse di una riga, dal menù: vedi `sposta` in [`AzioniBrani`]. */
@@ -333,6 +344,24 @@ export function vociBrani(
           },
         ]
       : []),
+    ...(fai.condividi !== undefined && primo !== undefined
+      ? [
+          {
+            etichetta: t("share.menu"),
+            icona: "i-external" as const,
+            azione: () => fai.condividi?.(primo),
+          },
+        ]
+      : []),
+    ...(fai.spegnimento !== undefined
+      ? [
+          {
+            etichetta: t("settings.sleep.title"),
+            icona: "i-moon" as const,
+            azione: () => fai.spegnimento?.(),
+          },
+        ]
+      : []),
     /*
      * Le due distruttive, in fondo e in quest'ordine.
      *
@@ -391,6 +420,12 @@ export interface AzioniAlbum {
   casuale?: (() => void) | undefined;
   /** «Scarica qui», solo dove il disco sta su un altro dispositivo. */
   scarica?: (() => void) | undefined;
+  /** «Aggiungi a playlist»: tutti i brani del disco. */
+  aggiungiAPlaylist?: (() => void) | undefined;
+  /** «Vai all'artista», quando chi apre il menù conosce il disco. */
+  vaiAllArtista?: (() => void) | undefined;
+  /** «Condividi», sul telefono: la riga «Album – Artista». */
+  condividi?: (() => void) | undefined;
 }
 
 /**
@@ -420,9 +455,18 @@ export function vociAlbum(
           { etichetta: t("action.playNext"), icona: "i-dopo" as const, azione: fai.dopo },
           { etichetta: t("action.enqueue"), icona: "i-queue" as const, azione: fai.accoda },
         ]),
+    ...(fai.aggiungiAPlaylist === undefined
+      ? []
+      : [{ etichetta: t("action.addToPlaylist"), icona: "i-list" as const, azione: fai.aggiungiAPlaylist }]),
+    ...(fai.vaiAllArtista === undefined
+      ? []
+      : [{ etichetta: t("menu.goToArtist"), icona: "i-artist" as const, azione: fai.vaiAllArtista }]),
     ...(fai.scarica === undefined
       ? []
       : [{ etichetta: t("devices.download"), icona: "i-import" as const, azione: fai.scarica }]),
+    ...(fai.condividi === undefined
+      ? []
+      : [{ etichetta: t("share.menu"), icona: "i-external" as const, azione: fai.condividi }]),
   ];
 }
 
@@ -457,6 +501,9 @@ export function vociCartella(fai: AzioniCartella, t: Traduci, senzaCoda = false)
 /** Quel che si può fare con una playlist dal menù della navigazione. */
 export interface AzioniPlaylist {
   suona: () => void;
+  /** «Riproduci dopo» e «In coda»: assenti dove la coda non è concessa. */
+  dopo?: (() => void) | undefined;
+  accoda?: (() => void) | undefined;
   rinomina: () => void;
   regole: () => void;
   cancella: () => void;
@@ -467,6 +514,12 @@ export interface AzioniPlaylist {
 export function vociPlaylist(p: Playlist, fai: AzioniPlaylist, t: Traduci): Voce[] {
   return [
     { etichetta: t("action.play"), icona: "i-play" as const, azione: fai.suona },
+    ...(fai.dopo === undefined
+      ? []
+      : [{ etichetta: t("action.playNext"), icona: "i-dopo" as const, azione: fai.dopo }]),
+    ...(fai.accoda === undefined
+      ? []
+      : [{ etichetta: t("action.enqueue"), icona: "i-queue" as const, azione: fai.accoda }]),
     // Una playlist automatica non si rinomina: la chiave è il nome, e
     // cambiarlo ne farebbe una nuova che le regole del vecchio database non
     // conoscono più. Si cambiano le sue regole.

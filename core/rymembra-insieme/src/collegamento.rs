@@ -248,6 +248,8 @@ pub(crate) struct Dati {
     gettone: Gettone,
     /// La sua generazione quando lo si è letto.
     generazione: u64,
+    /// Sono byte della copia leggera.
+    leggera: bool,
 }
 
 impl Uscita {
@@ -1160,6 +1162,7 @@ struct InArrivo {
     totale: u64,
     attesi: usize,
     byte: Vec<u8>,
+    leggera: bool,
 }
 
 /// I tetti dei messaggi in arrivo da questo capo, adesso. Vedi «Chi può dire
@@ -1322,6 +1325,7 @@ fn tratta(
             gettone,
             da,
             quanti,
+            leggera,
         } => {
             servente()?;
             if quanti > LETTURA_MASSIMA {
@@ -1332,7 +1336,11 @@ fn tratta(
                 collegamento,
                 lettura,
                 &gettone,
-                Chiesto::Byte { da, quanti },
+                Chiesto::Byte {
+                    da,
+                    quanti,
+                    leggera,
+                },
             );
             Ok(())
         }
@@ -1345,21 +1353,31 @@ fn tratta(
             lettura,
             totale,
             byte,
+            leggera,
         } => {
             cliente()?;
             comincia(
                 collegamento,
                 in_arrivo,
-                lettura,
-                totale,
-                byte,
+                Testa {
+                    lettura,
+                    totale,
+                    byte,
+                    leggera,
+                },
                 LETTURA_MASSIMA,
             )
         }
         Trasporto::Immagine { lettura, byte } => {
             cliente()?;
             let tetto = u64::try_from(COPERTINA_MASSIMA).unwrap_or(u64::MAX);
-            comincia(collegamento, in_arrivo, lettura, byte, byte, tetto)
+            let testa = Testa {
+                lettura,
+                totale: byte,
+                byte,
+                leggera: false,
+            };
+            comincia(collegamento, in_arrivo, testa, tetto)
         }
         Trasporto::LetturaRifiutata { lettura, codice } => {
             cliente()?;
@@ -1502,7 +1520,14 @@ fn servi(
         )
     };
     let voce = match (risposta, generazione) {
-        (Risposta::Byte { totale, byte }, Some(generazione)) => Uscita::Dati(Dati {
+        (
+            Risposta::Byte {
+                totale,
+                byte,
+                leggera,
+            },
+            Some(generazione),
+        ) => Uscita::Dati(Dati {
             lettura,
             totale: match chiesto {
                 Chiesto::Copertina => None,
@@ -1511,6 +1536,7 @@ fn servi(
             byte,
             gettone: *gettone,
             generazione,
+            leggera,
         }),
         (Risposta::Byte { .. }, None) => rifiuto(lettura, ErrorCodeKind::InsiemeGettoneScaduto),
         (Risposta::Rifiutata(codice), _) => rifiuto(lettura, codice),
@@ -1549,15 +1575,49 @@ pub(crate) fn leggi_gettone(
         );
     };
     let risposta = match (servito, chiesto) {
-        (Servito::File(file), Chiesto::Byte { da, quanti }) => {
-            match leggi_file(&file, da, quanti) {
-                Ok((byte, totale)) => Risposta::Byte { totale, byte },
-                Err(codice) => Risposta::Rifiutata(codice),
+        (
+            Servito::File(file),
+            Chiesto::Byte {
+                da,
+                quanti,
+                leggera,
+            },
+        ) => {
+            // La copia, se la si chiede e se chi la fa c'è e la dà; se no il
+            // file. Il copiatore si prende fuori dal lucchetto: può aspettare
+            // secondi che la copia si finisca.
+            let copiatore = if leggera {
+                chiave(&rete.copiatore).clone()
+            } else {
+                None
+            };
+            let copia = copiatore.and_then(|copiatore| {
+                copiatore(&file, da, quanti.min(crate::servente::LETTURA_MASSIMA))
+            });
+            match copia {
+                Some((byte, totale)) => Risposta::Byte {
+                    totale,
+                    byte,
+                    leggera: true,
+                },
+                None => match leggi_file(&file, da, quanti) {
+                    Ok((byte, totale)) => Risposta::Byte {
+                        totale,
+                        byte,
+                        leggera: false,
+                    },
+                    Err(codice) => Risposta::Rifiutata(codice),
+                },
             }
         }
-        (Servito::Lettore(lettore), Chiesto::Byte { da, quanti }) => {
+        // Un brano del cloud: della copia non si parla, si manda il file.
+        (Servito::Lettore(lettore), Chiesto::Byte { da, quanti, .. }) => {
             match (lettore.0)(da, quanti.min(crate::servente::LETTURA_MASSIMA)) {
-                Ok((byte, totale)) => Risposta::Byte { totale, byte },
+                Ok((byte, totale)) => Risposta::Byte {
+                    totale,
+                    byte,
+                    leggera: false,
+                },
                 Err(codice) => Risposta::Rifiutata(codice),
             }
         }
@@ -1604,11 +1664,16 @@ fn inoltra(
     let (dai, prendi) = sync_channel(1);
     chiave(&servizio.attese).insert(lettura, dai);
     let parola = match chiesto {
-        Chiesto::Byte { da, quanti } => Trasporto::Leggi {
+        // La copia non si chiede a chi possiede il file: la sa fare solo chi
+        // ospita, e un segno «copia» che passa per due salti è un posto in
+        // più dove i byte della copia e del file possono scambiarsi. Il
+        // proprietario manda il file, e chi l'ha chiesta lo sa da `Pezzo`.
+        Chiesto::Byte { da, quanti, .. } => Trasporto::Leggi {
             lettura,
             gettone: *gettone,
             da,
             quanti,
+            leggera: false,
         },
         Chiesto::Copertina => Trasporto::Copertina {
             lettura,
@@ -1639,14 +1704,27 @@ fn inoltra(
 }
 
 /// Comincia a ricevere i byte di un `Pezzo` o di un'`Immagine`.
-fn comincia(
-    collegamento: &Collegamento,
-    in_arrivo: &mut Option<InArrivo>,
+/// La testa di una risposta di byte: un [`Trasporto::Pezzo`], o
+/// un'[`Trasporto::Immagine`] col totale uguale ai byte.
+struct Testa {
     lettura: u32,
     totale: u64,
     byte: u64,
+    leggera: bool,
+}
+
+fn comincia(
+    collegamento: &Collegamento,
+    in_arrivo: &mut Option<InArrivo>,
+    testa: Testa,
     tetto: u64,
 ) -> Result<(), Fine> {
+    let Testa {
+        lettura,
+        totale,
+        byte,
+        leggera,
+    } = testa;
     // Il tetto prima di tutto: vedi «Il controllo prima dell'allocazione» in
     // `cornice`. Qui la memoria la riserva il primo allegato.
     if byte > tetto {
@@ -1660,6 +1738,7 @@ fn comincia(
             Risposta::Byte {
                 totale,
                 byte: Vec::new(),
+                leggera,
             },
         );
         return Ok(());
@@ -1669,6 +1748,7 @@ fn comincia(
         totale,
         attesi,
         byte: Vec::new(),
+        leggera,
     });
     Ok(())
 }
@@ -1701,6 +1781,7 @@ fn allegato(
             Risposta::Byte {
                 totale: voce.totale,
                 byte: voce.byte,
+                leggera: voce.leggera,
             },
         );
     } else {
@@ -1849,6 +1930,7 @@ fn cifra_voce(
                     lettura: dati.lettura,
                     totale,
                     byte: quanti,
+                    leggera: dati.leggera,
                 },
                 None => Trasporto::Immagine {
                     lettura: dati.lettura,

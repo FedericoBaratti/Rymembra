@@ -24,11 +24,13 @@
  * la musica uscire dagli altoparlanti senza capire perché. È la stessa
  * informazione di prima, data invece che chiesta.
  */
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 
 import { ipc, type StatoRiproduzione } from "../ipc";
+import { durataDi } from "../avvisi";
 import { Annuncio } from "./Annuncio";
 import { Icona } from "./Icone";
+import { AvvisiFermi, RigaAvviso } from "./RigaAvviso";
 import { t, tSe } from "../lingue";
 
 /**
@@ -59,9 +61,12 @@ const DURATA_SPOSTATO = 6_000;
  * «Altoparlanti», e annunciarlo vorrebbe dire un avviso a ogni apertura della
  * finestra.
  */
-function useSpostato(uscita: string | null): string | null {
+function useSpostato(uscita: string | null): { nome: string; volta: number } | null {
   const precedente = useRef<string | null>(null);
-  const [spostato, setSpostato] = useState<string | null>(null);
+  const [spostato, setSpostato] = useState<{ nome: string; volta: number } | null>(null);
+  // Cresce sempre: chi ha chiuso la volta 1 non deve vedersi nascondere la
+  // prossima perché anche lei, ripartendo da capo, si chiamerebbe 1.
+  const volte = useRef(0);
 
   useEffect(() => {
     const prima = precedente.current;
@@ -69,7 +74,8 @@ function useSpostato(uscita: string | null): string | null {
     // Il primo valore, o il ritorno a «nessuna uscita»: né l'uno né l'altro
     // sono uno spostamento da raccontare.
     if (uscita === null || prima === null || prima === uscita) return;
-    setSpostato(uscita);
+    volte.current += 1;
+    setSpostato({ nome: uscita, volta: volte.current });
     const conto = window.setTimeout(() => setSpostato(null), DURATA_SPOSTATO);
     return () => window.clearTimeout(conto);
   }, [uscita]);
@@ -90,7 +96,16 @@ export function AvvisoAudio({
   /** Un «Riapri» che fallisce va detto: è l'ultimo tasto rimasto. */
   onErrore: (e: unknown) => void;
 }) {
-  const spostato = useSpostato(stato.uscita);
+  const fermo = useContext(AvvisiFermi);
+  const mosso = useSpostato(stato.uscita);
+  // Nella riga lo spostamento è una conferma, e la riga decide quanto resta
+  // (`durataDi`): chiusa lì, non torna finché non c'è uno spostamento nuovo.
+  // In Attività no: è una conferma, non uno stato.
+  const [chiusaLaVolta, setChiusaLaVolta] = useState(0);
+  const spostato =
+    mosso === null || fermo || (dove === "fascia" && mosso.volta === chiusaLaVolta)
+      ? null
+      : mosso.nome;
   /*
    * Chi lo dice a chi ascolta lo schermo, e una copia sola.
    *
@@ -106,7 +121,7 @@ export function AvvisoAudio({
     stato.audio === null && spostato !== null
       ? `${t("audio.moved.what")} ${t("audio.moved.where", { nome: spostato })}`
       : null;
-  const annuncio = dove === "fascia" && <Annuncio testo={daDire} />;
+  const annuncio = dove === "fascia" && !fermo && <Annuncio testo={daDire} />;
 
   if (stato.audio !== null) {
     const guasto = stato.audio;
@@ -171,16 +186,24 @@ export function AvvisoAudio({
         </>
       );
     }
+    // Uno stato: resta finché l'audio non torna; scorso via, resta in Attività.
     return (
       <>
         {annuncio}
-        <div className="errore audio-perso toast-card" role="alert">
-          <Icona nome="i-alert" dim={16} />
-          <span>
-            <strong>{cosa}</strong> {perche}.
-          </span>
-          {tasto}
-        </div>
+        <RigaAvviso
+          chiave="audio"
+          identita={`${guasto.codice}|${guasto.attesa ?? ""}`}
+          tono="errore"
+          icona="i-alert"
+          classe="audio-perso"
+          testo={
+            <>
+              <strong>{cosa}</strong> {perche}.
+            </>
+          }
+          durata={null}
+          azioni={tasto || undefined}
+        />
       </>
     );
   }
@@ -209,10 +232,16 @@ export function AvvisoAudio({
   return (
     <>
       {annuncio}
-      <div className="notizia audio-spostato toast-card">
-        <Icona nome="i-check" dim={16} />
-        <span>{testo}</span>
-      </div>
+      <RigaAvviso
+        chiave="audio-spostato"
+        identita={mosso?.volta ?? 0}
+        tono="fatto"
+        icona="i-check"
+        classe="audio-spostato"
+        testo={testo}
+        durata={durataDi({ tono: "fatto" })}
+        onVia={() => setChiusaLaVolta(mosso?.volta ?? 0)}
+      />
     </>
   );
 }

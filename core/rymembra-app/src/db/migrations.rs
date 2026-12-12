@@ -313,6 +313,21 @@ pub const MIGRATIONS: &[Migration] = &[
         // `tracks`, ma una tabella nuova non tocca le righe di nessuno.
         ricostruisce: false,
     },
+    Migration {
+        version: 44,
+        name: "raccolta",
+        sql: include_str!("schema/044_raccolta.sql"),
+        // Una colonna in coda a `playlists` con `ADD COLUMN`, tre tabelle
+        // nuove, un indice e un trigger: nessuna tabella si rifà.
+        ricostruisce: false,
+    },
+    Migration {
+        version: 45,
+        name: "scaricati",
+        sql: include_str!("schema/045_scaricati.sql"),
+        // Due tabelle nuove e un indice: nessuna tabella si rifà.
+        ricostruisce: false,
+    },
 ];
 
 /// La versione a cui questa build porta il database.

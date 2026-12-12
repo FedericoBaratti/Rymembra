@@ -752,10 +752,15 @@ fn lavora(app: &Nucleo, chiave: &str) {
             );
             segna_il_guasto(&dati, chiave, &err);
         }
-    } else if consegnate > 0 {
-        // Quel che si è mandato ha cambiato le righe del proprietario: si
-        // rilegge il catalogo, perché i nostri voti tornino col suo orologio.
-        presi(&RIPETI).insert(chiave.to_owned());
+    } else {
+        if consegnate > 0 {
+            // Quel che si è mandato ha cambiato le righe del proprietario: si
+            // rilegge il catalogo, perché i nostri voti tornino col suo orologio.
+            presi(&RIPETI).insert(chiave.to_owned());
+        }
+        // Il catalogo nuovo può aver cambiato quel che una raccolta scaricata
+        // contiene: vedi `super::scaricati`.
+        super::scaricati::tieni_in_pari(app);
     }
 }
 
@@ -990,19 +995,52 @@ pub(crate) fn copertina_di_una_riga(
 
 /// La riga da suonare al posto di `track_id`: la copia migliore del brano fra
 /// quelle che adesso si possono usare — un dispositivo che risponde, e «Dati
-/// mobili» che lo consente. Vedi `rymembra_app::specchio::scelta`. Una riga
-/// senza dispositivi di mezzo torna com'è, senza leggere altro.
+/// mobili» che lo consente —, e quella di qui se la linea verso l'altro è lenta.
+/// Vedi `rymembra_app::specchio::scelta`. Una riga senza dispositivi di mezzo
+/// torna com'è, senza leggere altro.
+///
+/// Sul telefono, una riga di un dispositivo che non risponde suona lo stesso
+/// se la cache dei brani ne ha una copia completa (`super::cache`): la coda
+/// va avanti in galleria come su Spotify.
 ///
 /// # Errori
 ///
-/// `lontano.irraggiungibile`, `lontano.reteAConsumo`; quelli della libreria.
+/// `lontano.irraggiungibile`; quelli della libreria.
 pub(crate) fn scegli_la_copia(app: &Nucleo, stato: &Stato, track_id: i64) -> Result<i64, AppError> {
+    match scegli_fra_le_raggiungibili(app, stato, track_id) {
+        Err(err) if err.code().kind() == ErrorCodeKind::LontanoIrraggiungibile => {
+            let Some(cache) = super::cache::della_app(app) else {
+                return Err(err);
+            };
+            let riga = crate::stato::con_libreria(stato, |libreria| {
+                rymembra_app::specchio::scelta::riga_remota(&libreria.connection, track_id)
+            })?;
+            match riga {
+                Some(riga) if cache.completa(&riga.dispositivo, riga.id_remoto, &riga.versione) => {
+                    nota!("[lontano] dispositivo che non risponde: si suona la copia in cache");
+                    Ok(track_id)
+                }
+                _ => Err(err),
+            }
+        }
+        esito => esito,
+    }
+}
+
+/// [`scegli_la_copia`], fra le copie dei dispositivi che rispondono.
+fn scegli_fra_le_raggiungibili(
+    app: &Nucleo,
+    stato: &Stato,
+    track_id: i64,
+) -> Result<i64, AppError> {
+    use rymembra_app::specchio::scelta::FraDue;
     let comune = comune(app)?;
     let presenti: HashSet<String> = super::filo::prendi(&comune.presenze)
         .keys()
         .cloned()
         .collect();
-    crate::stato::con_libreria(stato, |libreria| {
+    let qualita = super::filo::prendi(&comune.vetrina).qualita;
+    let scelto = crate::stato::con_libreria(stato, |libreria| {
         // La rete si chiede solo se serve, dopo la `EXISTS` sulle righe di altri
         // dispositivi: su Android è una chiamata JNI, e quasi ogni brano non ne ha
         // bisogno.
@@ -1010,9 +1048,30 @@ pub(crate) fn scegli_la_copia(app: &Nucleo, stato: &Stato, track_id: i64) -> Res
             &libreria.connection,
             track_id,
             &presenti,
-            || super::sfoglia::rete_di_adesso(&comune),
+            super::sfoglia::rete_di_adesso,
+            |dispositivo| {
+                comune
+                    .nodo()
+                    .and_then(|nodo| nodo.via(dispositivo))
+                    .is_some_and(|(via, _)| via == rymembra_lontano::Via::Relay)
+            },
+            qualita,
         )
-    })
+    })?;
+    // Solo quando c'era da scegliere fra una copia di qui e una in rete: il
+    // diario del 2 dicembre non poteva dire quale delle due avesse suonato.
+    if let Some(fra_due) = scelto.fra_due {
+        nota!(
+            "[lontano] copia di qui e in rete: si suona {}",
+            match fra_due {
+                FraDue::InRete => "quella in rete",
+                FraDue::DiQuiPerIlRelay => "quella di qui (relay)",
+                FraDue::DiQuiPerLaReteAConsumo => "quella di qui (rete a consumo)",
+                FraDue::InReteSempreOriginale => "quella in rete (qualità originale)",
+            }
+        );
+    }
+    Ok(scelto.riga)
 }
 
 /// Le chiavi dei dispositivi che rispondono adesso: quelli che il filo di rete
@@ -1064,36 +1123,13 @@ pub(crate) fn origine_che_suona(app: &impl ComeNucleo) -> rymembra_app::specchio
     if !ne_ha {
         return Origine::Tutti;
     }
-    origine_con_la_rete(
-        || dispositivi_raggiungibili(app),
-        super::sfoglia::rete_per_chi_sceglie_da_solo(&comune),
-    )
-}
-
-/// La regola di [`origine_che_suona`], senza i posti da cui vengono i
-/// dispositivi e la rete: una funzione sola perché si possa provare.
-///
-/// Sui dati mobili senza il sì — «No», e «Chiedi», che qui vale «No» perché chi
-/// sceglie da solo non ha a chi chiedere — nessun dispositivo è raggiungibile:
-/// niente righe solo remote, e la copia di qui che «Tutti» nascondeva dietro una
-/// migliore in rete torna visibile. Prima l'autoplay accodava un brano che
-/// esiste solo sul PC, alla sua fine il lettore ne otteneva `lontano.reteAConsumo`
-/// e la musica si fermava.
-fn origine_con_la_rete(
-    raggiungibili: impl FnOnce() -> Vec<String>,
-    rete: rymembra_app::specchio::scelta::Rete,
-) -> rymembra_app::specchio::Origine {
-    use rymembra_app::dispositivi::DatiMobili;
-    use rymembra_app::specchio::Origine;
-    use rymembra_app::specchio::scelta::Rete;
-    match rete {
-        Rete::AConsumo(DatiMobili::No | DatiMobili::Chiedi) => Origine::Raggiungibili(Vec::new()),
-        Rete::AConsumo(DatiMobili::Si) | Rete::Libera => Origine::Raggiungibili(raggiungibili()),
-    }
+    // Dalla 3.3.1 i dati mobili non tolgono più i dispositivi: si ascolta su
+    // ogni rete, come su Spotify (vedi `sfoglia`).
+    rymembra_app::specchio::Origine::Raggiungibili(dispositivi_raggiungibili(app))
 }
 
 /// I byte di una riga specchio: la sorgente a blocchi sul nodo del suo
-/// dispositivo, come per Sfoglia, con il cancello di «Dati mobili» dentro.
+/// dispositivo, come per Sfoglia.
 pub(crate) fn apri_riga(
     app: &Nucleo,
     riga: &rymembra_app::specchio::scelta::RigaRemota,
@@ -1106,6 +1142,9 @@ pub(crate) fn apri_riga(
         &comune,
         &riga.dispositivo,
         riga.id_remoto,
+        super::sfoglia::PesoDelFile::di(&riga.estensione, riga.kbps, riga.inizio_cd.is_some()),
+        &riga.versione,
+        super::cache::della_app(app),
     ))
 }
 
@@ -1215,6 +1254,13 @@ pub(super) fn dimentica_in_disparte(app: Nucleo, chiave: String) {
         .spawn(move || match DallApp::nuovo(&app) {
             Ok(dati) => {
                 dimentica_a_blocchi(&dati, &chiave);
+                // Anche le sue copie nella cache dei brani del telefono.
+                if let Some(cache) = super::cache::della_app(&app) {
+                    let tolte = cache.togli_dispositivo(&chiave);
+                    if tolte > 0 {
+                        nota!("[lontano] «Dimentica»: {tolte} copie tolte dalla cache dei brani");
+                    }
+                }
             }
             Err(err) => nota!(
                 "[lontano] «Dimentica» non può finire ora codice={}: si riprende all'avvio",
@@ -2645,41 +2691,13 @@ mod prove {
         assert_eq!(in_posta_ancora(&dati, &pc).len(), 3, "nessuna si butta");
     }
 
-    /// S11-3: sui dati mobili senza il sì, chi sceglie da solo — l'autoplay, la
-    /// radio, Android Auto — non ha nessun dispositivo raggiungibile. Prima
-    /// accodava un brano che esiste solo sul PC, e alla sua fine la musica si
-    /// fermava con `lontano.reteAConsumo`. Con «Sì» o su una rete libera
-    /// nessuno cambia.
+    /// S11-3, rivisto per la 3.3.1: sui dati mobili, con la copia di qui nel
+    /// gruppo, si suona lei e non il FLAC del PC — che sarebbe la copia
+    /// migliore. Senza la copia di qui si suona quella del PC: i dati mobili
+    /// non fermano più l'ascolto, come su Spotify.
     #[test]
-    fn sui_dati_mobili_senza_il_si_l_origine_che_suona_non_ha_dispositivi() {
-        use rymembra_app::dispositivi::DatiMobili;
-        use rymembra_app::specchio::Origine;
-        let pc = "a".repeat(64);
-        let raggiungibili = || vec![pc.clone()];
-        for scelta in [DatiMobili::No, DatiMobili::Chiedi] {
-            assert_eq!(
-                origine_con_la_rete(raggiungibili, ReteProva::AConsumo(scelta)),
-                Origine::Raggiungibili(Vec::new()),
-                "{scelta:?}: il PC è presente, ma i dati mobili non lo consentono"
-            );
-        }
-        assert_eq!(
-            origine_con_la_rete(raggiungibili, ReteProva::AConsumo(DatiMobili::Si)),
-            Origine::Raggiungibili(vec![pc.clone()])
-        );
-        assert_eq!(
-            origine_con_la_rete(raggiungibili, ReteProva::Libera),
-            Origine::Raggiungibili(vec![pc.clone()])
-        );
-    }
-
-    /// S11-3: con la copia di qui nel gruppo, «Chiedi» senza nessuno che
-    /// risponda suona la copia di qui invece di fermarsi sul PC — che sarebbe
-    /// la copia migliore — con `lontano.reteAConsumo`.
-    #[test]
-    fn chiedi_senza_nessuno_che_risponda_suona_la_copia_di_qui() {
+    fn sui_dati_mobili_si_suona_la_copia_di_qui_e_senza_quella_del_pc() {
         use super::super::sfoglia::rete_per;
-        use rymembra_app::dispositivi::DatiMobili;
         let db = rymembra_app::db::open_in_memory()
             .expect("database")
             .connection;
@@ -2699,20 +2717,15 @@ mod prove {
         ))
         .expect("gruppo con la copia di qui");
         let presenti: HashSet<String> = HashSet::from([pc]);
-        // Chi può rispondere: la domanda si fa.
-        let con_la_pagina = rete_per(true, DatiMobili::Chiedi, true);
         assert_eq!(
-            scegli_con_la_rete(&db, 10, &presenti, con_la_pagina)
-                .expect_err("la domanda")
-                .code()
-                .kind(),
-            rymembra_domain::errors::ErrorCodeKind::LontanoReteAConsumo
-        );
-        // Nessuno: «No», e si suona la copia di qui.
-        let senza = rete_per(true, DatiMobili::Chiedi, false);
-        assert_eq!(
-            scegli_con_la_rete(&db, 10, &presenti, senza).expect("la copia di qui"),
+            scegli_con_la_rete(&db, 10, &presenti, rete_per(true)).expect("la copia di qui"),
             11
+        );
+        db.execute("DELETE FROM tracks WHERE id = 11", [])
+            .expect("via la copia di qui");
+        assert_eq!(
+            scegli_con_la_rete(&db, 10, &presenti, rete_per(true)).expect("quella del PC"),
+            10
         );
     }
 

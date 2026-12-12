@@ -3,6 +3,7 @@
 
 use super::*;
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::insieme::VociCreate;
@@ -12,6 +13,80 @@ use rymembra_app::playback::{Collocazione, SchedaSorgente};
 use super::brani::{classifica, leggi_righe, ms_da_cd, righe_dei_uid, scheda_da_riga};
 use super::regole::{Partenza, autoplay_per, coda_si_scrive_per};
 use super::regole::{dissolvenza_per, punto_da_mostrare};
+
+fn sessione_che_segue() -> Sessione {
+    Sessione::nuova(
+        Ruolo::Segue,
+        CodaDiPrima {
+            istantanea: QueueSnapshot::default(),
+            curata: false,
+            ms: 0,
+            avviata: false,
+        },
+    )
+}
+
+/// Un motore finto, il cui salto costa `costo`: dopo quanti salti in avanti
+/// la musica parte in tempo, cioè col salto finito prima dell'istante.
+fn salti_per_agganciarsi(aperta_in_ms: u64, costo_ms: u64) -> Option<u32> {
+    let mut sessione = sessione_che_segue();
+    let aperta_in = std::time::Duration::from_millis(aperta_in_ms);
+    let mut adesso = 1_000_000_000_u64;
+    for tentativo in 1..=6 {
+        let di_fila = sessione.salta_avanti(adesso, false);
+        let anticipo = anticipo_del_salto(ANTICIPO_INTERNET_NS, aperta_in, di_fila);
+        if anticipo >= costo_ms * 1_000_000 {
+            return Some(tentativo);
+        }
+        // Tardi: il regolatore riapre, e la riapertura costa di nuovo.
+        adesso += (costo_ms + aperta_in_ms) * 1_000_000;
+    }
+    None
+}
+
+#[test]
+fn dopo_un_apertura_lunga_il_salto_in_avanti_non_gira_a_vuoto() {
+    // Il banco, profilo del relay: la copia leggera si apre in 2 s, salta a
+    // metà brano in 3,1 e poco in mezzo secondo.
+    assert_eq!(salti_per_agganciarsi(2_000, 500), Some(1));
+    assert_eq!(salti_per_agganciarsi(2_000, 2_000), Some(1));
+    assert_eq!(salti_per_agganciarsi(2_000, 3_100), Some(2));
+    // Un salto che costa più di quanto si sia mai misurato: ci si arriva lo
+    // stesso, raddoppiando.
+    assert_eq!(salti_per_agganciarsi(1_000, 5_000), Some(3));
+}
+
+#[test]
+fn l_anticipo_del_salto_ha_un_tetto_e_un_pavimento() {
+    let lunga = std::time::Duration::from_secs(60);
+    assert_eq!(
+        anticipo_del_salto(ANTICIPO_INTERNET_NS, lunga, 0),
+        SALTO_MASSIMO_NS
+    );
+    assert_eq!(
+        anticipo_del_salto(ANTICIPO_INTERNET_NS, lunga, 99),
+        SALTO_MASSIMO_NS
+    );
+    let niente = std::time::Duration::ZERO;
+    assert_eq!(
+        anticipo_del_salto(ANTICIPO_INTERNET_NS, niente, 0),
+        ANTICIPO_INTERNET_NS
+    );
+}
+
+#[test]
+fn i_salti_sono_di_fila_solo_se_vicini() {
+    let mut sessione = sessione_che_segue();
+    assert_eq!(sessione.salta_avanti(1_000, false), 0);
+    assert_eq!(sessione.salta_avanti(1_000 + DI_FILA_NS, false), 1);
+    assert_eq!(sessione.salta_avanti(1_000 + DI_FILA_NS + 5, false), 2);
+    // Un brano dopo, più di trenta secondi dopo: si ricomincia.
+    assert_eq!(sessione.salta_avanti(2_000 + 3 * DI_FILA_NS, false), 0);
+    // Vicino, ma la voce suonava: i salti di prima sono andati a buon fine, e
+    // questo — l'host è saltato altrove — riparte da zero.
+    assert_eq!(sessione.salta_avanti(2_000 + 3 * DI_FILA_NS + 5, false), 1);
+    assert_eq!(sessione.salta_avanti(2_000 + 3 * DI_FILA_NS + 10, true), 0);
+}
 
 #[test]
 fn in_sessione_la_dissolvenza_e_zero_e_fuori_e_quella_scelta() {
@@ -45,6 +120,7 @@ fn le_regole_di_sessione_non_scrivono_mai_nelle_impostazioni() {
         order_pos: Some(1),
         shuffle: true,
         repeat: rymembra_domain::queue::RepeatMode::All,
+        ..Default::default()
     };
     rymembra_app::playback::save_queue(&libreria, &coda).expect("coda");
     let fotografia = |c: &rusqlite::Connection| -> Vec<(String, String)> {
@@ -93,6 +169,7 @@ fn le_regole_di_sessione_non_scrivono_mai_nelle_impostazioni() {
         order_pos: Some(0),
         shuffle: false,
         repeat: rymembra_domain::queue::RepeatMode::Off,
+        ..Default::default()
     };
     assert!(rymembra_app::playback::save_queue(&libreria, &di_maniglie).is_err());
     assert_eq!(fotografia(&libreria), prima);
@@ -497,6 +574,7 @@ fn la_coda_di_prima_si_ripulisce_dalle_maniglie() {
         order_pos: Some(2),
         shuffle: false,
         repeat: rymembra_domain::queue::RepeatMode::All,
+        ..Default::default()
     };
     let pulita = ripulita(sporca);
     assert_eq!(pulita.tracks, vec![10, 11]);
@@ -513,6 +591,7 @@ fn la_coda_di_prima_si_ripulisce_dalle_maniglie() {
         order_pos: Some(0),
         shuffle: true,
         repeat: rymembra_domain::queue::RepeatMode::Off,
+        ..Default::default()
     };
     assert_eq!(ripulita(gia.clone()), gia);
 }
@@ -779,32 +858,28 @@ fn libreria_con_righe_di_un_altro_dispositivo() -> rusqlite::Connection {
 }
 
 #[test]
-fn una_riga_della_libreria_unica_senza_copia_di_qui_non_entra_in_una_sessione() {
-    // §4.7: oggi le voci remote sono rifiutate durante una sessione perché le
-    // maniglie hanno id negativi. Una riga specchio ha un id positivo, e quel
-    // cancello non la vedrebbe: il rifiuto sta sullo schema del percorso. Solo
-    // se non c'è una copia di qui (S11-7).
+fn una_riga_della_libreria_unica_senza_copia_di_qui_si_chiede_al_suo_dispositivo() {
+    // §4.7: chi ospita non apre da sé una riga di un altro dispositivo. Una
+    // riga specchio ha un id positivo, e il cancello delle maniglie non la
+    // vedrebbe: la si riconosce dallo schema del percorso. Senza una copia di
+    // qui (S11-7) non è più un rifiuto: è una riga da chiedere a chi la ha,
+    // col suo id là.
     use super::brani::le_righe_di_qui;
     let libreria = libreria_con_righe_di_un_altro_dispositivo();
-    assert!(
-        le_righe_di_qui(&libreria, &[1, 2])
-            .expect("le righe di qui passano")
-            .is_empty()
-    );
+    let chiave = "ab".repeat(32);
+    let (di_qui, lontane) = le_righe_di_qui(&libreria, &[1, 2]).expect("le righe di qui");
+    assert!(di_qui.is_empty() && lontane.is_empty());
     for ids in [&[3][..], &[1, 3][..], &[2, 1, 3][..], &[10, 3][..]] {
-        let errore = le_righe_di_qui(&libreria, ids).expect_err("una riga lontana");
+        let (_, lontane) = le_righe_di_qui(&libreria, ids).expect("una riga lontana");
         assert_eq!(
-            errore.code().kind(),
-            rymembra_domain::errors::ErrorCodeKind::InsiemeBraniAltrui,
-            "{ids:?}: il codice dice perché, non solo «non si può»"
+            lontane,
+            HashMap::from([(3, (chiave.clone(), 77))]),
+            "{ids:?}: la riga di A senza copia, col suo id là"
         );
     }
     // Un id che non c'è non è una riga lontana.
-    assert!(
-        le_righe_di_qui(&libreria, &[99])
-            .expect("un brano che non c'è")
-            .is_empty()
-    );
+    let (di_qui, lontane) = le_righe_di_qui(&libreria, &[99]).expect("un brano che non c'è");
+    assert!(di_qui.is_empty() && lontane.is_empty());
 }
 
 /// S11-7: la libreria unica mostra un disco che c'è anche qui come **una** voce,
@@ -816,7 +891,11 @@ fn una_riga_della_libreria_unica_senza_copia_di_qui_non_entra_in_una_sessione() 
 fn ospitare_con_un_rappresentante_remoto_usa_la_copia_di_qui() {
     use super::brani::le_righe_di_qui;
     let libreria = libreria_con_righe_di_un_altro_dispositivo();
-    let di_qui = le_righe_di_qui(&libreria, &[1, 10, 2]).expect("la copia di qui c'è");
+    let (di_qui, lontane) = le_righe_di_qui(&libreria, &[1, 10, 2]).expect("la copia di qui c'è");
+    assert!(
+        lontane.is_empty(),
+        "una riga con la copia di qui non si chiede a nessuno"
+    );
     assert_eq!(
         di_qui.get(&10),
         Some(&11),
@@ -846,7 +925,9 @@ fn suona_da_una_riga_che_la_strada_ha_sostituito_con_la_copia_di_qui() {
         (vec![10, 1, 10], 2, 2),
         (vec![10, 1, 10], 0, 0),
     ] {
-        let da_aprire = righe_da_aprire(&libreria, &chieste).expect("la copia di qui c'è");
+        let aperture = righe_da_aprire(&libreria, &chieste).expect("la copia di qui c'è");
+        assert!(aperture.altrove.is_empty());
+        let da_aprire = aperture.qui;
         let aperte: Vec<Option<i64>> = da_aprire
             .iter()
             .map(|voce| voce.as_ref().map(|(riga, _)| *riga))
@@ -876,12 +957,57 @@ fn suona_da_una_riga_che_la_strada_ha_sostituito_con_la_copia_di_qui() {
             Some(if riga_chiesta == 10 { 11 } else { riga_chiesta })
         );
     }
-    // Una riga solo di A, senza copia di qui, resta rifiutata prima ancora di creare
-    // una voce: la frase giusta è `insieme.braniAltrui`, non «brano non trovato».
-    let errore = righe_da_aprire(&libreria, &[3, 1]).expect_err("una riga lontana senza copia");
+    // Una riga solo di A, senza copia di qui, non diventa una voce di qui: resta
+    // al suo posto, da chiedere ad A col suo id là. A non è collegato col QR, e
+    // la sua chiave di «Ascolta insieme» non si sa.
+    let aperture = righe_da_aprire(&libreria, &[3, 1]).expect("una riga lontana senza copia");
     assert_eq!(
-        errore.code().kind(),
-        rymembra_domain::errors::ErrorCodeKind::InsiemeBraniAltrui
+        aperture
+            .qui
+            .iter()
+            .map(|voce| voce.as_ref().map(|(riga, _)| *riga))
+            .collect::<Vec<_>>(),
+        vec![None, Some(1)]
+    );
+    assert_eq!(
+        aperture.altrove,
+        vec![super::brani::Altrove {
+            posto: 0,
+            dispositivo: "ab".repeat(32),
+            chiave_insieme: None,
+            riga: 77,
+        }]
+    );
+}
+
+/// La riga di un dispositivo collegato col QR porta la sua chiave di «Ascolta
+/// insieme»: è quella con cui chi ospita lo ritrova fra i membri. Revocato,
+/// non la porta più, e la riga non si chiede a nessuno.
+#[test]
+fn la_riga_di_un_dispositivo_collegato_porta_la_sua_chiave_di_ascolta_insieme() {
+    use super::brani::righe_da_aprire;
+    let libreria = libreria_con_righe_di_un_altro_dispositivo();
+    let telefono = "ab".repeat(32);
+    let insieme = "cd".repeat(32);
+    collega(&libreria, &telefono, &insieme);
+    let aperture = righe_da_aprire(&libreria, &[1, 3, 3]).expect("righe");
+    let chiavi: Vec<(usize, Option<&str>, i64)> = aperture
+        .altrove
+        .iter()
+        .map(|a| (a.posto, a.chiave_insieme.as_deref(), a.riga))
+        .collect();
+    assert_eq!(
+        chiavi,
+        vec![
+            (1, Some(insieme.as_str()), 77),
+            (2, Some(insieme.as_str()), 77)
+        ]
+    );
+    rymembra_app::dispositivi::revoca(&libreria, &telefono).expect("revoca");
+    let aperture = righe_da_aprire(&libreria, &[3]).expect("righe");
+    assert_eq!(
+        aperture.altrove.first().map(|a| a.chiave_insieme.clone()),
+        Some(None)
     );
 }
 
@@ -905,5 +1031,233 @@ fn il_posto_fra_le_maniglie_non_guarda_gli_id() {
     assert_eq!(
         VociCreate::allineate(Vec::new()).posto_fra_le_maniglie(0),
         None
+    );
+}
+
+/// Collega alla libreria di prova il dispositivo `chiave`, con la sua chiave
+/// di «Ascolta insieme», come fa il QR.
+fn collega(libreria: &rusqlite::Connection, chiave: &str, insieme: &str) {
+    rymembra_app::dispositivi::associa(
+        libreria,
+        rymembra_app::dispositivi::Nuovo {
+            chiave,
+            nome: "PC",
+            piattaforma: "windows",
+            dispositivo: "pc",
+            chiave_insieme: Some(insieme),
+            indirizzi: &[],
+        },
+        1,
+    )
+    .expect("dispositivo collegato");
+}
+
+fn scheda_di_prova(titolo: &str) -> SchedaVoce {
+    SchedaVoce {
+        titolo: titolo.to_owned(),
+        artista: String::new(),
+        album: String::new(),
+        durata_ms: 1_000,
+        numero: None,
+        anno: None,
+        copertina: None,
+        replaygain_db: None,
+        picco: None,
+    }
+}
+
+/// Il telefono segue A (chiave del collegamento `ab…`, di «Ascolta insieme»
+/// `cd…`) e sceglie righe della sua libreria unica: quelle di A senza copia
+/// sul telefono vanno ad A per il loro id là, quelle con la copia entrano con
+/// la copia, quelle di un terzo dispositivo restano fuori.
+#[test]
+fn chi_segue_riconosce_i_brani_di_chi_ospita_fra_le_righe_della_libreria_unica() {
+    use super::brani::{Smistata, smista};
+    let libreria = libreria_con_righe_di_un_altro_dispositivo();
+    let terzo = "ef".repeat(32);
+    libreria
+        .execute(
+            "INSERT INTO tracks (id, path, track_key, title, artist, album, file_size,
+                                 date_added, date_modified)
+             VALUES (4, ?1, 'k4', 'T', 'A', 'B', 1, 1, 1)",
+            [format!("lontano://{terzo}/90")],
+        )
+        .expect("brano di un terzo");
+    libreria
+        .execute(
+            "INSERT INTO lontano_brani (track_id, dispositivo, id_remoto, estensione, versione)
+             VALUES (4, ?1, 90, 'flac', 'v1')",
+            [&terzo],
+        )
+        .expect("riga specchio di un terzo");
+    let a = "ab".repeat(32);
+    let host = "cd".repeat(32);
+    collega(&libreria, &a, &host);
+    assert_eq!(
+        smista(&libreria, &[1, 3, 10, 4, 2], Some(&host)).expect("smistate"),
+        vec![
+            Smistata::Qui(1),
+            Smistata::DiChiOspita(77),
+            Smistata::Qui(11),
+            Smistata::Altrui,
+            Smistata::Qui(2),
+        ]
+    );
+    assert_eq!(
+        smista(&libreria, &[3], Some(&host.to_ascii_uppercase())).expect("smistate"),
+        vec![Smistata::DiChiOspita(77)],
+        "la chiave in maiuscolo è la stessa"
+    );
+    // Chi ospita è un altro, o non lo si sa: A è un terzo dispositivo.
+    for altro in [Some(terzo.as_str()), None] {
+        assert_eq!(
+            smista(&libreria, &[3, 1], altro).expect("smistate"),
+            vec![Smistata::Altrui, Smistata::Qui(1)]
+        );
+    }
+    // A revocato non è più lui.
+    rymembra_app::dispositivi::revoca(&libreria, &a).expect("revoca");
+    assert_eq!(
+        smista(&libreria, &[3], Some(&host)).expect("smistate"),
+        vec![Smistata::Altrui]
+    );
+}
+
+#[test]
+fn le_righe_smistate_tornano_in_fila_e_i_soli_brani_altrui_dicono_perche() {
+    use super::brani::{DaAggiungere, Smistata, ricomponi};
+    let brano = |track_id| BranoDiQuesto {
+        track_id,
+        scheda: scheda_di_prova("mio"),
+        file: None,
+        riferimento: Some("catalogo:1".to_owned()),
+        copertina: None,
+    };
+    let schede = HashMap::from([(3, scheda_di_prova("di A"))]);
+    let fila = ricomponi(
+        &[1, 3, 4, 10, 5],
+        &[
+            Smistata::Qui(1),
+            Smistata::DiChiOspita(77),
+            Smistata::Altrui,
+            Smistata::Qui(11),
+            Smistata::Qui(5),
+        ],
+        vec![Ok(brano(1)), Ok(brano(11)), Err(Mancanza::FileAssente)],
+        &schede,
+    )
+    .expect("in fila");
+    let letta: Vec<(i64, Option<i64>, Option<i64>)> = fila
+        .iter()
+        .map(|(chiesta, brano)| match brano {
+            DaAggiungere::Mio(b) => (*chiesta, Some(b.track_id), None),
+            DaAggiungere::DiChiOspita { riga, .. } => (*chiesta, None, Some(*riga)),
+        })
+        .collect();
+    // Accanto a ciascuno la riga chiesta: è quella che dice se è il cliccato.
+    assert_eq!(
+        letta,
+        vec![
+            (1, Some(1), None),
+            (3, None, Some(77)),
+            (10, Some(11), None)
+        ]
+    );
+    // Solo brani di un terzo dispositivo: la frase giusta, non «brano non trovato».
+    let errore =
+        ricomponi(&[4], &[Smistata::Altrui], Vec::new(), &HashMap::new()).expect_err("solo altrui");
+    assert_eq!(
+        errore.code().kind(),
+        rymembra_domain::errors::ErrorCodeKind::InsiemeBraniAltrui
+    );
+    // Un file che non c'è più resta un brano non trovato: ci pensa chi chiama.
+    assert!(
+        ricomponi(
+            &[1],
+            &[Smistata::Qui(1)],
+            vec![Err(Mancanza::FileAssente)],
+            &HashMap::new()
+        )
+        .expect("niente di altrui")
+        .is_empty()
+    );
+}
+
+/// Chi ospita apre per un membro solo i brani che il collegamento gli
+/// condivide (un file di una cartella sorvegliata), e solo se il membro è un
+/// dispositivo collegato col QR e non revocato.
+#[test]
+fn chi_ospita_apre_per_un_membro_solo_i_brani_che_gli_condivide() {
+    use super::brani::righe_per_un_membro;
+    let libreria = libreria_con_righe_di_un_altro_dispositivo();
+    rymembra_app::settings::write_json(
+        &libreria,
+        rymembra_app::settings::CHIAVE_CARTELLE,
+        &vec!["C:/Musica"],
+    )
+    .expect("cartelle sorvegliate");
+    let telefono = "ab".repeat(32);
+    let insieme = "cd".repeat(32);
+    let codice =
+        |esito: Result<_, AppError>| esito.map(|_: Vec<_>| ()).map_err(|e| e.code().kind());
+    assert_eq!(
+        codice(righe_per_un_membro(&libreria, &[1], &insieme)),
+        Err(rymembra_domain::errors::ErrorCodeKind::InsiemeBraniAltrui),
+        "un membro che non è collegato non chiede i brani di qui"
+    );
+    collega(&libreria, &telefono, &insieme);
+    let aperte: Vec<Option<i64>> =
+        righe_per_un_membro(&libreria, &[1, 2, 3, 11, -5, 999, 0], &insieme)
+            .expect("collegato")
+            .iter()
+            .map(|riga| riga.as_ref().map(|(riga, _)| *riga))
+            .collect();
+    // Il file di qui sì; il cloud, la riga di un altro, una maniglia, una riga
+    // che non c'è no.
+    assert_eq!(
+        aperte,
+        vec![Some(1), None, None, Some(11), None, None, None]
+    );
+    rymembra_app::dispositivi::revoca(&libreria, &telefono).expect("revoca");
+    assert_eq!(
+        codice(righe_per_un_membro(&libreria, &[1], &insieme)),
+        Err(rymembra_domain::errors::ErrorCodeKind::InsiemeBraniAltrui),
+        "revocato"
+    );
+}
+
+/// La stessa porta, vista da chi segue: a chi ospita si offrono solo i brani che
+/// il collegamento gli condivide, e solo se è un dispositivo collegato col QR e
+/// non revocato. A un altro la risposta è vuota — chi ospita aspetta una
+/// risposta —, mai un errore.
+#[test]
+fn chi_segue_offre_a_chi_ospita_solo_i_brani_che_gli_condivide() {
+    use super::brani::righe_da_offrire;
+    let libreria = libreria_con_righe_di_un_altro_dispositivo();
+    rymembra_app::settings::write_json(
+        &libreria,
+        rymembra_app::settings::CHIAVE_CARTELLE,
+        &vec!["C:/Musica"],
+    )
+    .expect("cartelle sorvegliate");
+    let pc = "ab".repeat(32);
+    let insieme = "cd".repeat(32);
+    let chieste = [11, 2, 3, 1, -5, 999, 0];
+    assert_eq!(
+        righe_da_offrire(&libreria, &chieste, &insieme).expect("non collegato"),
+        Vec::new(),
+        "a chi non è collegato non si offre niente"
+    );
+    collega(&libreria, &pc, &insieme);
+    // Il file di qui sì, col suo posto; il cloud, la riga di un altro, una
+    // maniglia, una riga che non c'è no.
+    assert_eq!(
+        righe_da_offrire(&libreria, &chieste, &insieme.to_ascii_uppercase()).expect("collegato"),
+        vec![(0, 11), (3, 1)]
+    );
+    rymembra_app::dispositivi::revoca(&libreria, &pc).expect("revoca");
+    assert_eq!(
+        righe_da_offrire(&libreria, &chieste, &insieme).expect("revocato"),
+        Vec::new()
     );
 }

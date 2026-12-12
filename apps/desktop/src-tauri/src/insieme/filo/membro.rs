@@ -10,12 +10,12 @@ use rymembra_domain::errors::ErrorCodeKind;
 use rymembra_insieme::messaggi::{
     AncoraSulFilo, Azione, Diritti, Dove, Messaggio, SorgenteSulFilo, StatoSessione, VoceSulFilo,
 };
-use rymembra_insieme::{Gettone, IdConnessione};
+use rymembra_insieme::{ChiavePubblica, Gettone, IdConnessione};
 use rymembra_play::sincronia::regolatore::DallOspite;
 
 use super::{
     ATTESA_DESCRITTORI, ATTESA_DESCRITTORI_SUONA, ATTESA_ECO_MS, Aggiunta, DalFilo, Dettagli, Filo,
-    GESTI_IN_VOLO, Mandata, OGNI_AGGANCIO_MS, Seguendo, chiave_per_la_finestra,
+    GESTI_IN_VOLO, Mandata, OGNI_AGGANCIO_MS, Pezzo, Risposta, Seguendo, chiave_per_la_finestra,
     nel_lettore_di_chi_segue, ora, proprietari,
 };
 use crate::insieme::fasi::{Evento, Fase};
@@ -41,6 +41,11 @@ impl Filo {
             _ => Diritti::Ascolta,
         };
         self.ruolo(Ruolo::Membro(diritti));
+        *self
+            .comune
+            .chi_ospita
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(chiave);
         if let Err(err) = ponte::entra_come_membro(&self.app) {
             nota!(
                 "[insieme] il lettore non entra come membro codice={}",
@@ -78,7 +83,11 @@ impl Filo {
                 return;
             }
         };
-        self.dal_filo = Some(DalFilo::nuovo(lettore, self.posta.clone()));
+        self.dal_filo = Some(DalFilo::nuovo(
+            lettore,
+            self.posta.clone(),
+            indirizzo.e_lontano(),
+        ));
         self.seguendo = Some(Seguendo {
             host,
             indirizzo,
@@ -250,43 +259,79 @@ impl Filo {
         }
     }
 
-    /// Brani della libreria di questo PC da aggiungere alla sessione: gettoni
-    /// e copertine si servono subito, il descrittore (fase 3) si aspetta un
-    /// poco, poi `Aggiungi` parte. Vedi [`ATTESA_DESCRITTORI`].
+    /// Brani da aggiungere alla sessione, nell'ordine: quelli di questo PC e
+    /// quelli della libreria di chi ospita (vedi
+    /// `ponte::brani_per_la_sessione`). Dei propri gettoni e copertine si
+    /// servono subito, il descrittore (fase 3) si aspetta un poco, poi
+    /// `Aggiungi` parte. Vedi [`ATTESA_DESCRITTORI`]. Quelli di chi ospita non
+    /// si servono e non aspettano niente: li apre lui.
+    ///
+    /// `per` è l'host per cui `instrada` ha riconosciuto i brani di chi
+    /// ospita: se adesso si segue un altro, i loro id non valgono più, e
+    /// restano fuori.
+    ///
+    /// `risponde` c'è quando i brani li ha chiesti chi ospita
+    /// (`Messaggio::RichiestaBrani`): il numero della richiesta e, per ogni
+    /// brano, il suo posto fra le righe chieste. Allora non parte un
+    /// `Aggiungi` ma la risposta, `BraniOfferti` — anche vuota, perché chi
+    /// ospita la aspetta.
     pub(super) fn aggiungi_proprie(
         &mut self,
-        brani: Vec<ponte::BranoDiQuesto>,
+        brani: Vec<ponte::DaAggiungere>,
         dove: Dove,
         suona: bool,
+        per: Option<ChiavePubblica>,
+        risponde: Option<(u64, Vec<u32>)>,
     ) {
-        let Fase::Membro(_) = &self.s.fase else {
+        let Fase::Membro(m) = &self.s.fase else {
             return;
         };
+        let host = m.host;
         let Some(seguendo) = &mut self.seguendo else {
             return;
         };
-        let mut uids = Vec::new();
+        let stesso_host = per == Some(seguendo.chiave);
+        // `pezzi_dell_aggiunta` dà al brano `i` l'`uid` `primo + i + 1`: così
+        // il posto di ogni voce si ritrova dal suo `uid`.
+        let primo = seguendo.uid_proprio;
+        let risponde = risponde.map(|(richiesta, posti)| Risposta {
+            richiesta,
+            posti: posti
+                .into_iter()
+                .zip(1_u64..)
+                .map(|(posto, dopo)| (primo.saturating_add(dopo), posto))
+                .collect(),
+        });
         let mut servizi = Vec::new();
         let mut nuovo_gettone = Gettone::nuovo;
-        for brano in &brani {
-            seguendo.uid_proprio = seguendo.uid_proprio.saturating_add(1);
-            let uid = seguendo.uid_proprio;
-            match seguendo.proprie.aggiungi(uid, brano, &mut nuovo_gettone) {
+        let proprie = &mut seguendo.proprie;
+        let (pezzi, di_un_altro_host) = pezzi_dell_aggiunta(
+            brani,
+            stesso_host,
+            &mut seguendo.uid_proprio,
+            |uid, brano| match proprie.aggiungi(uid, brano, &mut nuovo_gettone) {
                 Ok(mut nuovi) => {
                     servizi.append(&mut nuovi);
-                    if seguendo.proprie.ha(uid) {
-                        uids.push(uid);
-                    }
+                    proprie.ha(uid)
                 }
                 Err(err) => {
                     nota!(
                         "[insieme] gettone non creato codice={}",
                         err.code().kind().code()
                     );
+                    false
                 }
-            }
+            },
+        );
+        if di_un_altro_host > 0 {
+            nota!(
+                "[insieme] {di_un_altro_host} brani riconosciuti per un altro host: restano fuori"
+            );
         }
-        if uids.is_empty() {
+        if pezzi.is_empty() {
+            if let Some(risponde) = risponde {
+                self.manda(host, &offerta_vuota(risponde.richiesta));
+            }
             return;
         }
         let attesa = if suona {
@@ -295,10 +340,11 @@ impl Filo {
             ATTESA_DESCRITTORI
         };
         seguendo.in_attesa.push(Aggiunta {
-            uids,
+            pezzi,
             dove,
             suona,
             scade: ora().saturating_add(attesa),
+            risponde,
         });
         // La connessione di servizio, la prima volta: è da lì che l'host
         // chiederà i byte di questi gettoni per chi li ascolta.
@@ -323,28 +369,54 @@ impl Filo {
         let mut pronte = Vec::new();
         if let Some(seguendo) = &mut self.seguendo {
             while let Some(prima) = seguendo.in_attesa.first() {
-                let descritte = prima.uids.iter().all(|u| seguendo.proprie.descritta(*u));
+                let descritte = prima.pezzi.iter().all(|pezzo| match pezzo {
+                    Pezzo::Propria(uid) => seguendo.proprie.descritta(*uid),
+                    Pezzo::DiChiOspita(_) => true,
+                });
                 if !descritte && adesso < prima.scade {
                     break;
                 }
                 let aggiunta = seguendo.in_attesa.remove(0);
-                let voci: Vec<VoceSulFilo> = aggiunta
-                    .uids
-                    .iter()
-                    .filter_map(|uid| seguendo.proprie.voce(*uid).cloned())
-                    .map(|mut v| {
-                        v.di = io;
-                        v
-                    })
-                    .collect();
-                for uid in &aggiunta.uids {
-                    seguendo.mandate.insert(
-                        *uid,
-                        Mandata {
-                            vista: false,
-                            alle: adesso,
-                        },
-                    );
+                let mut voci: Vec<VoceSulFilo> = Vec::with_capacity(aggiunta.pezzi.len());
+                let mut posti = Vec::new();
+                for pezzo in aggiunta.pezzi {
+                    let (voce, posto) = match pezzo {
+                        Pezzo::Propria(uid) => {
+                            seguendo.mandate.insert(
+                                uid,
+                                Mandata {
+                                    vista: false,
+                                    alle: adesso,
+                                },
+                            );
+                            let posto = aggiunta
+                                .risponde
+                                .as_ref()
+                                .and_then(|risponde| risponde.posti.get(&uid).copied());
+                            (seguendo.proprie.voce(uid).cloned(), posto)
+                        }
+                        Pezzo::DiChiOspita(voce) => (Some(*voce), None),
+                    };
+                    let Some(mut voce) = voce else {
+                        continue;
+                    };
+                    // Una risposta porta solo voci col loro posto.
+                    if aggiunta.risponde.is_some() {
+                        let Some(posto) = posto else {
+                            continue;
+                        };
+                        posti.push(posto);
+                    }
+                    voce.di = io;
+                    voci.push(voce);
+                }
+                if let Some(risponde) = aggiunta.risponde {
+                    pronte.push(Messaggio::BraniOfferti {
+                        richiesta: risponde.richiesta,
+                        voci,
+                        posti,
+                    });
+                    continue;
                 }
                 seguendo.prossimo_comando = seguendo.prossimo_comando.wrapping_add(1);
                 pronte.push(Messaggio::Comando {
@@ -403,8 +475,63 @@ impl Filo {
     }
 }
 
+/// La risposta di chi segue a una `RichiestaBrani` che non offre niente.
+pub(super) const fn offerta_vuota(richiesta: u64) -> Messaggio {
+    Messaggio::BraniOfferti {
+        richiesta,
+        voci: Vec::new(),
+        posti: Vec::new(),
+    }
+}
+
 /// Due voci leggono gli stessi byte: lo stesso gettone, o lo stesso
 /// riferimento di catalogo.
+/// I pezzi di un'[`Aggiunta`], nell'ordine dei brani, e quanti brani di chi
+/// ospita restano fuori perché riconosciuti per un altro host. Ogni brano
+/// prende un `uid` provvisorio da `uid_proprio`; `servi` registra un brano
+/// proprio fra quelli serviti, e dice se c'è riuscito.
+///
+/// Un'aggiunta fatta **solo** di brani di chi ospita — una cartella del PC
+/// che ospita, scelta dal telefono — ha pezzi anche senza voci proprie: è il
+/// caso per cui la sorgente `DiChiOspita` c'è.
+pub(super) fn pezzi_dell_aggiunta(
+    brani: Vec<ponte::DaAggiungere>,
+    stesso_host: bool,
+    uid_proprio: &mut u64,
+    mut servi: impl FnMut(u64, &ponte::BranoDiQuesto) -> bool,
+) -> (Vec<Pezzo>, usize) {
+    let mut pezzi = Vec::with_capacity(brani.len());
+    let mut di_un_altro_host = 0_usize;
+    for brano in brani {
+        *uid_proprio = uid_proprio.saturating_add(1);
+        let uid = *uid_proprio;
+        match brano {
+            ponte::DaAggiungere::Mio(brano) => {
+                if servi(uid, &brano) {
+                    pezzi.push(Pezzo::Propria(uid));
+                }
+            }
+            ponte::DaAggiungere::DiChiOspita { riga, scheda } => {
+                if stesso_host {
+                    pezzi.push(Pezzo::DiChiOspita(Box::new(voce_di_chi_ospita(
+                        uid, riga, &scheda,
+                    ))));
+                } else {
+                    di_un_altro_host = di_un_altro_host.saturating_add(1);
+                }
+            }
+        }
+    }
+    (pezzi, di_un_altro_host)
+}
+
+/// Un brano della libreria di chi ospita come voce di un `Aggiungi`: l'id là,
+/// e la scheda di qui nei tetti del filo, che chi ospita sostituisce con la
+/// sua. Niente gettoni, copertina né descrittore: i byte li ha lui.
+pub(super) fn voce_di_chi_ospita(uid: u64, riga: i64, scheda: &ponte::SchedaVoce) -> VoceSulFilo {
+    voci::descrivi(uid, scheda, SorgenteSulFilo::DiChiOspita { riga }, None)
+}
+
 fn stessa_sorgente(a: &SorgenteSulFilo, b: &SorgenteSulFilo) -> bool {
     match (a, b) {
         (SorgenteSulFilo::File { gettone: x, .. }, SorgenteSulFilo::File { gettone: y, .. }) => {

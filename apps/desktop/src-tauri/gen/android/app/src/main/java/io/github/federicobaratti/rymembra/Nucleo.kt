@@ -60,6 +60,9 @@ object Nucleo {
       // Se un tentativo di prima era fallito, adesso il nucleo c'è: via «a riposo».
       Ponte.segnaNucleoParte()
       Sessione.nucleoPronto()
+      // I tasti del widget, che a nucleo spento aprivano l'app, adesso suonano.
+      WidgetLettore.rinfresca(contesto)
+      RiquadroLettore.aggiorna()
       // La notifica del sottofondo passa da «si sta avviando» a «è attiva».
       Presenza.rinfresca(contesto)
     }
@@ -116,6 +119,29 @@ object Ricordo {
         .putLong("durataMs", scheda.durataMs)
     }
     editor.apply()
+  }
+
+  /** Il titolo dell'ultimo brano, per il riquadro delle Impostazioni rapide. */
+  fun titolo(contesto: Context): String? =
+    contesto.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString("titolo", null)
+
+  /**
+   * L'ultimo brano come scheda ferma, per il widget quando il nucleo non c'è
+   * (dopo un riavvio, o con l'app chiusa). `null` se non si è mai suonato niente.
+   */
+  fun scheda(contesto: Context): Scheda? {
+    val p = contesto.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    val titolo = p.getString("titolo", null) ?: return null
+    return Scheda.VUOTA.copy(
+      id = p.getLong("id", 0),
+      titolo = titolo,
+      artista = p.getString("artista", null) ?: "",
+      album = p.getString("album", null) ?: "",
+      copertina = p.getString("copertina", null),
+      durataMs = p.getLong("durataMs", 0),
+      posizioneMs = p.getLong("posizioneMs", 0),
+      brano = true,
+    )
   }
 
   fun posizioneMs(contesto: Context): Long =

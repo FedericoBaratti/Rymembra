@@ -74,6 +74,7 @@
 //! provata.
 
 mod membro;
+mod offerte;
 mod ospita;
 mod rete;
 
@@ -92,6 +93,7 @@ use rymembra_insieme::messaggi::{
 use rymembra_insieme::{ChiavePubblica, Gettone, IdConnessione, LettoreRemoto, Rete};
 use tauri::Manager as _;
 
+use self::offerte::Offerte;
 use self::ospita::{DaPreparare, DirittiVivi, Incarico, avvia_il_preparatore, avvia_l_esecutore};
 use super::fasi::{self, Comando, Connessione, Effetto, Evento, Fase, Situazione};
 use super::fiducia::{self, Fidati, Vicinato};
@@ -169,6 +171,23 @@ const ATTESA_DESCRITTORI_SUONA: u64 = 500;
 /// Chi segue: una voce propria mandata e mai comparsa nello stato dell'host
 /// dopo tanto si smette di servirla. L'host l'avrà rifiutata.
 const ATTESA_ECO_MS: u64 = 30_000;
+
+/// Chi ospita: quanto un gesto aspetta che il membro offra i brani che gli ha
+/// chiesto (`Messaggio::RichiestaBrani`), prima di dire
+/// `insieme.braniSenzaRisposta`.
+///
+/// Il membro legge il database e il disco, aspetta i descrittori come per
+/// un'aggiunta sua ([`ATTESA_DESCRITTORI`], mezzo secondo se il gesto suona) e
+/// risponde, magari attraverso il relay: otto secondi bastano con largo
+/// margine. E restano sotto [`ATTESA_ECO_MS`]: oltre, il membro avrebbe già
+/// smesso di servire le voci che ha offerto. Le due disuguaglianze le tiene
+/// vere una prova.
+pub(super) const ATTESA_OFFERTE_MS: u64 = 8_000;
+
+/// Chi ospita: per quanto il campanello tiene le voci appena accolte da un
+/// membro che non sono ancora in coda (vedi `Filo::accogli_le_voci`). Chi le
+/// ha chieste le mette in coda in un attimo; oltre, non arriveranno più.
+const ATTESA_IN_CODA_MS: u64 = 10_000;
 
 /// Gli `uid` che chi ospita dà alle voci dei membri partono da qui: quelli
 /// delle voci sue li dà il lettore da uno in su, e due contatori che non si
@@ -287,13 +306,43 @@ pub(super) enum Posta {
     },
     /// Fase 2, chi segue: gesti già tradotti, da mandare all'host.
     Gesti(Vec<Azione>),
-    /// Fase 2, chi segue: brani della sua libreria da aggiungere.
+    /// Fase 2, chi segue: brani da aggiungere, suoi o di chi ospita.
     Aggiungi {
         /// I brani, letti dal ponte.
-        brani: Vec<ponte::BranoDiQuesto>,
+        brani: Vec<ponte::DaAggiungere>,
         /// Dove.
         dove: Dove,
         /// La prima parte subito.
+        suona: bool,
+        /// Per quale host sono stati riconosciuti i brani di chi ospita: la
+        /// chiave letta da `instrada`. Se intanto l'host è cambiato, quei
+        /// brani non si mandano — i loro id sono della libreria dell'altro.
+        per: Option<ChiavePubblica>,
+    },
+    /// Chi ospita: un gesto vuole dei brani che stanno solo sul dispositivo di
+    /// un membro. Il filo glieli chiede, e risponde quando il membro li offre,
+    /// o con il perché no. Vedi `insieme::offerte`.
+    ChiediBrani {
+        /// La chiave di «Ascolta insieme» del dispositivo che li ha, in testo.
+        chiave_insieme: String,
+        /// Gli id delle righe nella sua libreria.
+        righe: Vec<i64>,
+        /// Il gesto fa partire uno di questi brani.
+        suona: bool,
+        /// Dove rispondere.
+        risposta: Sender<Offerta>,
+    },
+    /// Chi segue: i brani di questo PC letti per una richiesta di chi ospita,
+    /// ciascuno col suo posto fra le righe chieste.
+    Offerti {
+        /// Il numero della richiesta.
+        richiesta: u64,
+        /// L'host che li ha chiesti: se intanto si segue un altro, non
+        /// partono.
+        per: ChiavePubblica,
+        /// I brani, letti dal ponte.
+        brani: Vec<(u32, ponte::BranoDiQuesto)>,
+        /// Il gesto di chi ospita fa partire uno di questi brani.
         suona: bool,
     },
     /// Chi ospita: le voci di questo PC preparate dal loro filo, o `None` per
@@ -376,6 +425,12 @@ pub(super) struct Comune {
     pub(super) nel_lettore: Mutex<Option<InsiemeNelLettore>>,
     /// Le copertine arrivate dalla rete.
     pub(super) copertine: Mutex<Copertine>,
+    /// Chi segue: la chiave di «Ascolta insieme» di chi ospita, quella che la
+    /// stretta ha provato. `instrada` la legge per riconoscere, fra le righe
+    /// della libreria unica, i brani di chi ospita (vedi
+    /// `ponte::brani_per_la_sessione`). Si scrive entrando come membro, e si
+    /// toglie col ruolo che smette di esserlo.
+    pub(super) chi_ospita: Mutex<Option<ChiavePubblica>>,
 }
 
 impl Posta {
@@ -394,6 +449,8 @@ impl Posta {
             Self::Accogli { .. } => "accogli",
             Self::Gesti(_) => "gesti",
             Self::Aggiungi { .. } => "aggiungi",
+            Self::ChiediBrani { .. } => "chiedi brani",
+            Self::Offerti { .. } => "brani offerti",
             Self::Preparate { .. } => "voci preparate",
             Self::Descrittore { .. } => "descrittore",
             Self::Ferma { .. } => "ferma",
@@ -445,6 +502,7 @@ impl Comune {
             vetrina: Mutex::new(vetrina_spenta()),
             nel_lettore: Mutex::new(None),
             copertine: Mutex::new(Copertine::default()),
+            chi_ospita: Mutex::new(None),
         }
     }
 }
@@ -574,12 +632,37 @@ struct Seguendo {
     mandate: HashMap<u64, Mandata>,
 }
 
+/// Chi ospita: la risposta a [`Posta::ChiediBrani`]: per ogni brano offerto,
+/// il suo posto fra le righe chieste e la maniglia della sua voce.
+pub(super) type Offerta = Result<Vec<(u32, i64)>, AppError>;
+
 /// Un'aggiunta di voci proprie che aspetta i descrittori (fase 3).
 struct Aggiunta {
-    uids: Vec<u64>,
+    pezzi: Vec<Pezzo>,
     dove: Dove,
     suona: bool,
     scade: u64,
+    /// I brani li ha chiesti chi ospita: parte la risposta invece
+    /// dell'`Aggiungi`.
+    risponde: Option<Risposta>,
+}
+
+/// Chi segue: a quale `RichiestaBrani` risponde un'[`Aggiunta`].
+struct Risposta {
+    /// Il numero della richiesta.
+    richiesta: u64,
+    /// Per `uid` provvisorio, il posto del brano fra le righe chieste.
+    posti: HashMap<u64, u32>,
+}
+
+/// Un brano di un'[`Aggiunta`], al suo posto.
+enum Pezzo {
+    /// Una voce propria, servita da qui: il suo `uid` fra le
+    /// [`Seguendo::proprie`].
+    Propria(u64),
+    /// Un brano della libreria di chi ospita, già sul filo: vedi
+    /// `SorgenteSulFilo::DiChiOspita`. Non si serve e non aspetta descrittori.
+    DiChiOspita(Box<VoceSulFilo>),
 }
 
 /// Una voce propria partita.
@@ -598,6 +681,9 @@ struct DalFilo {
     lettore: LettoreRemoto,
     /// Alzata all'uscita: le letture in rete in corso tornano subito.
     sessione_finita: Arc<AtomicBool>,
+    /// Chi segue un host raggiunto via internet: si chiede la copia leggera
+    /// dei file (vedi `super::flusso`).
+    via_internet: bool,
     /// Il filo delle copertine; finisce quando questo canale cade.
     scaricatore: Option<Sender<Gettone>>,
     /// Le copertine già chieste, arrivate o no.
@@ -610,11 +696,12 @@ struct DalFilo {
 }
 
 impl DalFilo {
-    fn nuovo(lettore: LettoreRemoto, posta: Sender<Posta>) -> Self {
+    fn nuovo(lettore: LettoreRemoto, posta: Sender<Posta>, via_internet: bool) -> Self {
         Self {
             scaricatore: avvia_le_copertine(lettore.clone(), posta),
             lettore,
             sessione_finita: Arc::new(AtomicBool::new(false)),
+            via_internet,
             chieste: HashSet::new(),
             registrate: HashMap::new(),
             da_ridisegnare: HashSet::new(),
@@ -685,6 +772,12 @@ struct Filo {
     calibrazione: bool,
     /// Chi ospita: la voce corrente dell'ultima istantanea, per dire di chi è.
     corrente: Option<u64>,
+    /// Chi ospita: qualcuno della sessione passa da internet, e chiederà le
+    /// copie leggere. Vedi `prepara_le_copie`.
+    membri_via_internet: bool,
+    /// Chi ospita: le righe di cui si è già cominciata la copia in anticipo,
+    /// in questa sessione.
+    copie_preparate: HashSet<i64>,
     // chi segue
     seguendo: Option<Seguendo>,
     // tutti e due
@@ -715,6 +808,9 @@ struct Filo {
     diritti_vivi: DirittiVivi,
     /// Il numero della sessione ospitata, per riconoscere gli esiti vecchi.
     sessione: u64,
+    /// I brani chiesti a un membro (chi ospita) e quelli offerti a chi ospita
+    /// (chi segue). Vedi `offerte`.
+    offerte: Offerte,
     /// I fili della sincronia che stanno uscendo, da aspettare fermando.
     in_uscita: Vec<std::thread::JoinHandle<()>>,
     // la finestra
@@ -820,6 +916,8 @@ pub(super) fn avvia(
                 uid_dei_membri: 0,
                 calibrazione: false,
                 corrente: None,
+                membri_via_internet: false,
+                copie_preparate: HashSet::new(),
                 seguendo: None,
                 dal_filo: None,
                 locale: false,
@@ -837,6 +935,7 @@ pub(super) fn avvia(
                 aggancio_mostrato: None,
                 aggancio_dal: 0,
                 ritardi: Lentezza::default(),
+                offerte: Offerte::default(),
             };
             crate::stato::sorvegliato("rymembra-insieme", || filo.avvio());
             let mut lentezza = Lentezza::default();
@@ -932,6 +1031,9 @@ impl Filo {
                 if self.stato_in_sospeso {
                     presto(self.stato_dovuto);
                 }
+                if let Some(quando) = self.offerte.prossima_scadenza() {
+                    presto(quando);
+                }
             }
             Fase::Libera { .. } if self.rete.is_some() => {
                 presto(self.prossima_scoperta);
@@ -1018,7 +1120,24 @@ impl Filo {
                 let _ = risposta.send(());
             }
             Posta::Gesti(azioni) => self.manda_gesti(azioni),
-            Posta::Aggiungi { brani, dove, suona } => self.aggiungi_proprie(brani, dove, suona),
+            Posta::Aggiungi {
+                brani,
+                dove,
+                suona,
+                per,
+            } => self.aggiungi_proprie(brani, dove, suona, per, None),
+            Posta::ChiediBrani {
+                chiave_insieme,
+                righe,
+                suona,
+                risposta,
+            } => self.chiedi_brani(&chiave_insieme, righe, suona, risposta),
+            Posta::Offerti {
+                richiesta,
+                per,
+                brani,
+                suona,
+            } => self.offerti(richiesta, per, brani, suona),
             Posta::Descrittore { file, copia } => self.descrittore_arrivato(file, copia),
             Posta::Preparate { sessione, esiti } => self.preparate(sessione, esiti),
             Posta::Eseguito {
@@ -1096,6 +1215,7 @@ impl Filo {
                 if ritenta || (self.stato_in_sospeso && adesso >= self.stato_dovuto) {
                     self.campanello();
                 }
+                self.offerte.scadute(adesso);
                 if adesso >= self.prossima_ancora {
                     self.manda_ancora();
                 }
@@ -1269,11 +1389,25 @@ impl Filo {
                         .is_some_and(|(dove, _)| dove.e_lontano())
                 });
                 ponte::anticipo_via_internet(&self.app, via_internet);
+                self.membri_via_internet = via_internet;
                 if let Some(istantanea) = ponte::istantanea(&self.app) {
+                    self.prepara_le_copie(&istantanea);
                     self.manda_stato(&istantanea, true);
                 }
                 self.manda_ancora();
             }
+            Effetto::OffriBrani {
+                richiesta,
+                righe,
+                suona,
+            } => self.offri_brani(richiesta, righe, suona),
+            Effetto::BraniOfferti {
+                da,
+                membro,
+                richiesta,
+                voci,
+                posti,
+            } => self.brani_offerti(da, membro, richiesta, voci, posti),
             Effetto::AssociaInRete { id } => {
                 let esito = self
                     .rete
@@ -1315,7 +1449,7 @@ impl Filo {
         &self,
         v: &VoceSulFilo,
         pronta: bool,
-        apri: &dyn Fn(Gettone) -> ponte::ApriInRete,
+        apri: &dyn Fn(Gettone, bool) -> ponte::ApriInRete,
     ) -> ponte::Voce {
         match &self.s.fase {
             Fase::Membro(m) => {
@@ -1343,7 +1477,7 @@ impl Filo {
         let Some(dal) = &self.dal_filo else {
             return;
         };
-        let apri = apritore(&dal.lettore, &dal.sessione_finita);
+        let apri = apritore(&dal.lettore, &dal.sessione_finita, dal.via_internet);
         let mut da_chiedere = Vec::new();
         let mut nuove = Vec::with_capacity(dal_filo.len());
         {
@@ -1466,6 +1600,7 @@ impl Filo {
         crate::stato::sorvegliato("rymembra-insieme", || ponte::esci(&self.app));
         self.servite.svuota();
         self.preparazione.svuota();
+        self.offerte.svuota();
         self.sessione = self.sessione.wrapping_add(1);
         self.sessione_viva.store(self.sessione, Ordering::Release);
         self.impronta_stato = None;
@@ -1473,6 +1608,8 @@ impl Filo {
         self.aggancio_mostrato = None;
         self.calibrazione = false;
         self.corrente = None;
+        self.membri_via_internet = false;
+        self.copie_preparate.clear();
         self.locale = false;
         self.proprietari.clear();
         self.uid_dei_membri = 0;
@@ -1545,6 +1682,13 @@ impl Filo {
             .comune
             .ruolo
             .swap(ruolo_in_byte(ruolo), Ordering::AcqRel);
+        if !matches!(ruolo, Ruolo::Membro(_)) {
+            *self
+                .comune
+                .chi_ospita
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
         // Ospitare si dice ai dispositivi collegati via internet subito: è da
         // lì che lo sanno, e aspettare il giro del collegamento li farebbe
         // arrivare mezzo minuto dopo.
@@ -1747,20 +1891,15 @@ impl Filo {
             }
             Richiesta::Invita { pari, diritti } => {
                 self.fidato_attivo(pari)?;
-                self.dati_per(self.conn_del_fidato(pari, true))?;
                 self.nutri(Evento::Comando(Comando::Invita { pari, diritti }));
                 Ok(())
             }
             Richiesta::Rispondi { invito, accetta } => {
-                if accetta {
-                    self.dati_per(self.conn_dell_invito(invito))?;
-                }
                 self.nutri(Evento::Comando(Comando::Rispondi { invito, accetta }));
                 Ok(())
             }
             Richiesta::Chiedi(pari) => {
                 self.fidato_attivo(pari)?;
-                self.dati_per(self.conn_del_fidato(pari, false))?;
                 self.nutri(Evento::Comando(Comando::Chiedi { pari }));
                 Ok(())
             }
@@ -1769,9 +1908,6 @@ impl Filo {
                 accetta,
                 diritti,
             } => {
-                if accetta {
-                    self.dati_per(self.conn_della_richiesta(richiesta))?;
-                }
                 self.nutri(Evento::Comando(Comando::Ammetti {
                     richiesta,
                     accetta,
@@ -1914,54 +2050,6 @@ impl Filo {
         }
     }
 
-    /// La connessione con il fidato `pari` su cui passerebbe la sessione: la
-    /// stessa che sceglie la macchina delle fasi — quella in entrata per chi
-    /// ospita e invita (`Comando::Invita`), quella verso un host per chi
-    /// chiede di entrare (`Comando::Chiedi`).
-    fn conn_del_fidato(&self, pari: i64, in_entrata: bool) -> Option<IdConnessione> {
-        self.s
-            .connessioni
-            .iter()
-            .find(|(_, c)| c.pari == Some(pari) && c.in_entrata == in_entrata)
-            .map(|(id, _)| *id)
-    }
-
-    /// «Solo Wi-Fi» per una sessione che passerebbe dal collegamento via
-    /// internet: entrare, accettare un invito, invitare, ammettere. Su una
-    /// connessione in casa non si chiede niente; su una via internet, sui dati
-    /// mobili, serve lo stesso sì dei brani di «Sfoglia»
-    /// (`lontano.reteAConsumo`, che la finestra chiede).
-    fn dati_per(&self, conn: Option<IdConnessione>) -> Result<(), AppError> {
-        let via_internet = conn
-            .and_then(|id| self.capi.get(&id))
-            .is_some_and(|(dove, _)| dove.e_lontano());
-        if via_internet {
-            crate::lontano::insieme::dati_permessi(&self.app)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Da quale connessione è arrivato l'invito `numero`, ancora in attesa.
-    fn conn_dell_invito(&self, numero: u64) -> Option<IdConnessione> {
-        match &self.s.fase {
-            Fase::Libera { inviti } => inviti.iter().find(|i| i.numero == numero).map(|i| i.da),
-            _ => None,
-        }
-    }
-
-    /// Da quale connessione è arrivata la richiesta `numero`, ancora in attesa.
-    fn conn_della_richiesta(&self, numero: u64) -> Option<IdConnessione> {
-        match &self.s.fase {
-            Fase::Ospita(ospitata) => ospitata
-                .richieste
-                .iter()
-                .find(|r| r.numero == numero)
-                .map(|r| r.da),
-            _ => None,
-        }
-    }
-
     // ── la finestra ─────────────────────────────────────────────────────────
 
     fn pubblica(&mut self) {
@@ -2003,18 +2091,25 @@ impl Filo {
 
 /// Chi apre le voci in rete di una sessione: un [`super::flusso::DaPari`] per
 /// gettone, sul lettore della sessione.
+///
+/// Via internet ogni apertura chiede la copia leggera del file, se la voce la
+/// ammette (il secondo argomento): non un pezzo d'immagine CD, che si suona
+/// dall'immagine intera.
 fn apritore(
     lettore: &LettoreRemoto,
     sessione_finita: &Arc<AtomicBool>,
-) -> impl Fn(Gettone) -> ponte::ApriInRete + use<> {
+    via_internet: bool,
+) -> impl Fn(Gettone, bool) -> ponte::ApriInRete + use<> {
     let lettore = lettore.clone();
     let finita = Arc::clone(sessione_finita);
-    move |gettone: Gettone| -> ponte::ApriInRete {
+    move |gettone: Gettone, copia_ammessa: bool| -> ponte::ApriInRete {
         let lettore = lettore.clone();
         let finita = Arc::clone(&finita);
+        let leggera = via_internet && copia_ammessa;
         Arc::new(move || {
             let sorgente: Box<dyn rymembra_net::flusso::Sorgente> = Box::new(
-                super::flusso::DaPari::nuovo(lettore.clone(), gettone, Arc::clone(&finita)),
+                super::flusso::DaPari::nuovo(lettore.clone(), gettone, Arc::clone(&finita))
+                    .chiedendo_la_copia(leggera),
             );
             Ok(sorgente)
         })

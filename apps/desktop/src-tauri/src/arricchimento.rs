@@ -69,7 +69,7 @@ use rymembra_app::settings;
 use rymembra_app::vicinanza;
 use rymembra_domain::enrich::Verdetto;
 use rymembra_domain::errors::{AppError, ErrorCode};
-use rymembra_meta::{Fornitori, Pareri};
+use rymembra_meta::{Fornitori, Pareri, Sigla};
 use serde::Serialize;
 use tauri::{AppHandle, Manager as _, State};
 
@@ -783,6 +783,10 @@ fn passata_vera(
     // erano già registrati: vedi la chiusura qui sotto.
     let mut senza_rete = false;
     let mut registrati = 0_usize;
+    // I brani la cui domanda è stata rifiutata, registrati in questa passata, e
+    // la sigla del primo rifiuto: vedi la riga del diario dopo il ciclo.
+    let mut rifiutati = 0_usize;
+    let mut primo_rifiuto: Option<Sigla> = None;
     for (fatti, gruppo) in da_fare.gruppi.iter().enumerate() {
         // Prima di ogni gruppo, e non solo all'inizio della passata: dodici
         // gruppi sono minuti di richieste a una al secondo, e in quei minuti si
@@ -825,6 +829,10 @@ fn passata_vera(
             // ferma anche per i gruppi dopo, che troverebbero la stessa rete,
             // e si salta `vicini`, che la troverebbe anche lui. Vedi
             // [`guasto_del_gruppo`].
+            //
+            // Una domanda rifiutata non arriva qui: è della domanda e non del
+            // servizio, il gruppo si registra con i suoi brani rimandati
+            // (`Decisione::rifiutati`) e si passa al gruppo dopo.
             senza_rete = true;
             guasto = Some(err);
             break;
@@ -864,7 +872,8 @@ fn passata_vera(
             // c'era un secondo giro che segnava `enrich_status = 'error'` sulle
             // scritture rimaste senza esito — non ne resta nessuna, e tenere
             // quel giro vorrebbe dire tenere un rimedio a un guasto che non
-            // esiste più.
+            // esiste più. (`error` lo scrive di nuovo `registra`, dalla 3.3.1,
+            // ma per un'altra ragione: una domanda rifiutata.)
             let ids: Vec<i64> = decisione.scritture.iter().map(|s| s.track_id).collect();
             toccati.segna_brani(&tx, &ids)?;
             let conto =
@@ -882,9 +891,18 @@ fn passata_vera(
             }
         };
         registrati += 1;
+        if conto.rifiutati > 0 {
+            rifiutati = rifiutati.saturating_add(conto.rifiutati);
+            primo_rifiuto = primo_rifiuto.or(decisione.rifiutati.first().map(|(_, sigla)| *sigla));
+        }
 
         bilancio.applicati = bilancio.applicati.saturating_add(conto.applicati);
-        bilancio.astenuti = bilancio.astenuti.saturating_add(conto.astenuti);
+        // Un brano la cui domanda è stata rifiutata è un brano «lasciato stare»
+        // anche lui, come dice il pannello: il bilancio non cambia forma.
+        bilancio.astenuti = bilancio
+            .astenuti
+            .saturating_add(conto.astenuti)
+            .saturating_add(conto.rifiutati);
         bilancio.copertine = bilancio.copertine.saturating_add(conto.copertine);
         bilancio.senza_corrispondenza = bilancio.senza_corrispondenza.saturating_add(
             decisione
@@ -895,6 +913,21 @@ fn passata_vera(
         );
     }
     avanza(app, totale, totale);
+
+    // Le domande rifiutate non fanno fallire la passata, ma si dicono: una
+    // riga per passata, col numero dei brani e la sigla del primo rifiuto —
+    // niente titoli, niente chiavi d'album. Anche se il ciclo si è fermato
+    // dopo per un altro guasto: quei brani sono già registrati. Ed è l'unica
+    // traccia di un rifiuto che valesse per ogni domanda, che non apre
+    // l'interruttore (vedi `rymembra_meta::Sigla::portata`): senza questa
+    // riga rimanderebbe la libreria di una settimana, dodici gruppi a
+    // passata, senza che il diario lo dica.
+    if let Some(sigla) = primo_rifiuto {
+        nota!(
+            "[arricchimento] domande rifiutate, brani rimandati di una settimana \
+             brani={rifiutati} causa={sigla}"
+        );
+    }
 
     // ── le somiglianze culturali, in coda alla stessa passata. ──────────────
     //
@@ -966,10 +999,21 @@ fn passata_vera(
 /// mandare. L'interruttore di MusicBrainz non basta a coprirlo: si apre dopo
 /// tre guasti e si richiude dopo cinque minuti, meno dell'intervallo fra due
 /// passate.
+///
+/// La causa dice che cosa ha risposto: `nessuna fonte ha risposto (net.http
+/// 403)`, `(net.hostUnknown)`, `(net.timeout)`. Fino alla 3.3.0 diceva «niente
+/// rete, o servizi giù» per tutto, e il guasto vero si buttava via: una
+/// libreria ferma da settimane lasciava nel diario la stessa riga ogni
+/// mezz'ora, senza modo di sapere se era un blocco, un DNS o un certificato.
+/// La sigla porta un codice e un numero e nient'altro, e il diario non riceve
+/// né la ricerca né la risposta: vedi `rymembra_meta::Sigla`.
+///
+/// Un gruppo con domande rifiutate e basta non è un guasto: `None`, e il ciclo
+/// va avanti. Vedi `enrich::Decisione::rifiutati`.
 fn guasto_del_gruppo(decisione: &enrich::Decisione) -> Option<AppError> {
-    decisione.non_raggiungibile.then(|| {
+    decisione.non_raggiungibile.map(|sigla| {
         AppError::new(ErrorCode::MetadataMusicbrainzUnavailable)
-            .with_cause("nessuna fonte ha risposto: niente rete, o servizi giù")
+            .with_cause(format!("nessuna fonte ha risposto ({sigla})"))
     })
 }
 
@@ -1306,13 +1350,59 @@ mod prove {
     #[test]
     fn una_passata_senza_rete_e_un_guasto() {
         let senza_rete = enrich::Decisione {
-            non_raggiungibile: true,
+            non_raggiungibile: Some(Sigla::di(&AppError::new(ErrorCode::NetHostUnknown {
+                host: Some("musicbrainz.org".to_owned()),
+            }))),
             ..enrich::Decisione::default()
         };
         let guasto = guasto_del_gruppo(&senza_rete).expect("senza rete è un guasto");
         assert_eq!(guasto.code(), &ErrorCode::MetadataMusicbrainzUnavailable);
+        assert_eq!(
+            guasto.cause(),
+            Some("nessuna fonte ha risposto (net.hostUnknown)")
+        );
         // Un gruppo a cui qualcuno ha risposto, anche con niente, non lo è.
         assert!(guasto_del_gruppo(&enrich::Decisione::default()).is_none());
+    }
+
+    /// La riga del diario dice che cosa ha risposto MusicBrainz, col numero, e
+    /// non la ricerca: l'indirizzo e il corpo della risposta la contengono.
+    #[test]
+    fn il_guasto_dice_lo_stato_e_non_la_ricerca() {
+        let errore = AppError::new(ErrorCode::NetHttp {
+            status: 503,
+            url: Some(
+                "https://musicbrainz.org/ws/2/release?query=release%3A%22Segreto%22".to_owned(),
+            ),
+        })
+        .with_cause("<html><title>Segreto</title></html>");
+        let decisione = enrich::Decisione {
+            non_raggiungibile: Some(Sigla::di(&errore)),
+            ..enrich::Decisione::default()
+        };
+        let causa = guasto_del_gruppo(&decisione)
+            .and_then(|guasto| guasto.cause().map(ToOwned::to_owned))
+            .expect("un 503 ferma la passata");
+        assert_eq!(causa, "nessuna fonte ha risposto (net.http 503)");
+        assert!(!causa.contains("Segreto"));
+    }
+
+    /// Una domanda rifiutata non ferma la passata: il gruppo si registra coi
+    /// suoi brani rimandati, e il ciclo va al gruppo dopo. Era il difetto per
+    /// cui un disco respinto da MusicBrainz teneva ferma tutta la libreria.
+    #[test]
+    fn una_domanda_rifiutata_non_ferma_la_passata() {
+        let rifiutato = enrich::Decisione {
+            rifiutati: vec![(
+                1,
+                Sigla::di(&AppError::new(ErrorCode::NetHttp {
+                    status: 400,
+                    url: None,
+                })),
+            )],
+            ..enrich::Decisione::default()
+        };
+        assert!(guasto_del_gruppo(&rifiutato).is_none());
     }
 
     /// L'interruttore spento a passata in corso si legge prima del gruppo dopo.

@@ -492,6 +492,8 @@ export function Esplora({
           <Icona nome="i-search" dim={16} />
           <input
             ref={campo}
+            // Dove atterra «/» su questa pagina: vedi `cerca` in `App.tsx`.
+            data-cerca-esplora="1"
             className="campo field-input"
             type="search"
             value={frase}

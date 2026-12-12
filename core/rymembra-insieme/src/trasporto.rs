@@ -148,6 +148,13 @@ pub(crate) enum Trasporto {
         da: u64,
         /// Quanti, al più `servente::LETTURA_MASSIMA`.
         quanti: u64,
+        /// Si chiede la copia leggera del file (Ogg Opus) e non il file: chi
+        /// segue via internet. Chi ospita può mandare il file lo stesso, e lo
+        /// dice [`Trasporto::Pezzo`]. Falso non si scrive: la domanda resta
+        /// quella di prima, byte per byte, e un host di prima — che non lo
+        /// legge — risponde col file come sempre.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leggera: bool,
     },
     /// La lettura di una copertina.
     Copertina {
@@ -166,6 +173,10 @@ pub(crate) enum Trasporto {
         totale: u64,
         /// Quanti byte seguono.
         byte: u64,
+        /// I byte, e `totale`, sono della copia leggera e non del file.
+        /// Falso non si scrive, come in [`Trasporto::Leggi`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leggera: bool,
     },
     /// La risposta a una [`Trasporto::Copertina`]: seguono `byte` byte.
     Immagine {
@@ -220,6 +231,47 @@ mod prove {
         .expect("si serializza");
         let letto: Trasporto = serde_json::from_slice(&json).expect("si legge");
         assert_eq!(letto, Trasporto::App { messaggio });
+    }
+
+    #[test]
+    fn senza_la_copia_leggera_lettura_e_pezzo_si_scrivono_come_prima() {
+        // Falso non si scrive: un host o un membro di prima ricevono lo
+        // stesso JSON di sempre, e quello di prima si legge come falso.
+        let leggi = |leggera| Trasporto::Leggi {
+            lettura: 1,
+            gettone: Gettone([2; 16]),
+            da: 3,
+            quanti: 4,
+            leggera,
+        };
+        let pezzo = |leggera| Trasporto::Pezzo {
+            lettura: 1,
+            totale: 5,
+            byte: 6,
+            leggera,
+        };
+        let come_prima = serde_json::to_string(&pezzo(false)).expect("si scrive");
+        assert_eq!(
+            come_prima,
+            r#"{"tipo":"pezzo","lettura":1,"totale":5,"byte":6}"#
+        );
+        for (valore, falso, vero) in [
+            (leggi as fn(bool) -> Trasporto, leggi(false), leggi(true)),
+            (pezzo, pezzo(false), pezzo(true)),
+        ] {
+            let senza = serde_json::to_string(&falso).expect("si scrive");
+            assert!(!senza.contains("leggera"), "{senza}");
+            assert_eq!(
+                serde_json::from_str::<Trasporto>(&senza).expect("si legge"),
+                valore(false)
+            );
+            let con = serde_json::to_string(&vero).expect("si scrive");
+            assert!(con.contains(r#""leggera":true"#), "{con}");
+            assert_eq!(
+                serde_json::from_str::<Trasporto>(&con).expect("si legge"),
+                valore(true)
+            );
+        }
     }
 
     #[test]

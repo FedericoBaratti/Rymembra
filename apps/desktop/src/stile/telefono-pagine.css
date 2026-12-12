@@ -66,18 +66,6 @@
   background: var(--color-surface-2);
 }
 
-/* Un'importazione che scarica: un punto sull'angolo dell'icona di Altro. */
-:root[data-forma="telefono"] .punto-scheda {
-  position: absolute;
-  top: 3px;
-  right: 15px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--color-surface-1);
-}
-
 :root[data-forma="telefono"] .etichetta-scheda {
   max-width: 100%;
   overflow: hidden;
@@ -403,105 +391,6 @@
   color: var(--color-text-3);
 }
 
-/* ── le playlist ─────────────────────────────────────────────────────────── */
-
-:root[data-forma="telefono"] .elenco-playlist {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spazio-3);
-  padding-top: var(--spazio-1);
-}
-
-:root[data-forma="telefono"] .nuove-playlist {
-  display: flex;
-  gap: var(--spazio-2);
-}
-
-:root[data-forma="telefono"] .nuova-playlist {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 14px var(--spazio-2) 12px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-card);
-  background: var(--color-surface-1);
-  color: var(--color-text-1);
-  font: 500 13px/1.2 var(--font-sans);
-  transition: background-color var(--transition-fast);
-}
-
-:root[data-forma="telefono"] .nuova-playlist .icona {
-  color: var(--accent);
-}
-
-:root[data-forma="telefono"] .nuova-playlist:active {
-  background: var(--color-surface-2);
-}
-
-:root[data-forma="telefono"] .righe-playlist {
-  display: flex;
-  flex-direction: column;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-:root[data-forma="telefono"] .riga-playlist {
-  display: flex;
-  align-items: center;
-  min-height: var(--riga-h);
-}
-
-:root[data-forma="telefono"] .apri-playlist {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: var(--spazio-2) 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-text-1);
-  text-align: start;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-:root[data-forma="telefono"] .tessera-playlist {
-  flex: 0 0 48px;
-  display: grid;
-  place-items: center;
-  height: 48px;
-  border-radius: 10px;
-  background: var(--color-surface-2);
-  color: var(--color-text-2);
-}
-
-:root[data-forma="telefono"] .testi-playlist {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-:root[data-forma="telefono"] .nome-playlist {
-  overflow: hidden;
-  font: 500 16px/1.25 var(--font-sans);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-:root[data-forma="telefono"] .sotto-playlist {
-  overflow: hidden;
-  color: var(--color-text-2);
-  font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* Il tasto ⋮ di una riga: quarantaquattro pixel, l'ultimo a destra, col
    bordo del contenuto a metà della sua aria. */
 :root[data-forma="telefono"] .tasto-altro {
@@ -524,11 +413,12 @@
 
 /* ── gli elenchi dei brani ───────────────────────────────────────────────── */
 
-/* Una riga è copertina, titolo con l'artista sotto, e ⋮. Il resto delle
-   colonne del computer, cioè il numero, l'album, le stelle, la durata, il cuore
-   e la × della playlist, qui non ha posto: in quattrocento pixel ogni colonna
-   in più è un pezzo di titolo in meno. Il cuore e la × stanno nel menù del ⋮
-   (`menuBrani.ts`), le stelle a schermo intero.
+/* Una riga è copertina, titolo con l'artista sotto, il «+» e ⋮. Il resto
+   delle colonne del computer, cioè il numero, l'album, le stelle, la durata e
+   la × della playlist, qui non ha posto: in quattrocento pixel ogni colonna in
+   più è un pezzo di titolo in meno. Il cuore è il «+» (`parti/Salva.tsx`), la
+   × sta nel menù del ⋮ (`menuBrani.ts`) e in Riordina, le stelle a schermo
+   intero.
 
    L'altezza è una sola per tutte, `--riga-h`: la finestra virtuale misura la
    prima riga e con quella mette le altre (vedi `.riga` in `libreria.css`). */
@@ -539,7 +429,7 @@
    le righe rientravano ancora: le copertine partivano quattordici pixel più in
    là di tutto il resto. */
 :root[data-forma="telefono"] .elenco {
-  --colonne-riga: 48px minmax(0, 1fr) 44px;
+  --colonne-riga: 48px minmax(0, 1fr) 40px 44px;
   margin-inline: -12px;
 }
 
@@ -549,7 +439,21 @@
   min-height: var(--riga-h);
   padding: var(--spazio-2) var(--spazio-2) var(--spazio-2) 12px;
   border-radius: var(--radius-card);
-  transition: background-color var(--transition-fast);
+  /* Scorsa verso destra va in coda (`striscia.ts`): la strisciata di lato è
+     della riga, quella in su e in giù scorre la pagina. */
+  touch-action: pan-y;
+  transform: translateX(var(--striscia-x, 0px));
+  transition:
+    background-color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+:root[data-forma="telefono"] .elenco .riga[data-strisciando] {
+  /* Mentre scorre la riga prende la tinta dell'accento: dice che il gesto è
+     preso. Non una fascia dietro: `::before` e `::after` della riga sono delle
+     skin (`list-row`, il registro delle parti). */
+  background: var(--accent-soft);
+  transition: none;
 }
 
 :root[data-forma="telefono"] .elenco .riga .indice,
@@ -670,6 +574,12 @@
 
 :root[data-forma="telefono"] .elenco .riga.finta > .altro-finto {
   width: 44px;
+}
+
+/* Il segnaposto non ha il «+»: la sua griglia resta a tre colonne, e il ⋮
+   finto cade dove cadrà quello vero. */
+:root[data-forma="telefono"] .elenco .riga.finta {
+  --colonne-riga: 48px minmax(0, 1fr) 84px;
 }
 
 /* L'intestazione delle colonne non si vede: «#», «Titolo», «Durata» sopra
@@ -1006,6 +916,43 @@
   opacity: 0.5;
 }
 
+/* «Scarica», come su Spotify: un cerchio accanto ai due tasti larghi, pieno
+   quando la raccolta è scaricata (`TastoScarica`). Sui Brani preferiti, che non
+   hanno una testata, sta da solo in una riga sopra l'elenco. */
+:root[data-forma="telefono"] .tasti-dettaglio[data-accanto] {
+  grid-template-columns: 1fr 1fr auto;
+}
+
+:root[data-forma="telefono"] .scarica-dettaglio {
+  display: grid;
+  place-items: center;
+  width: var(--dito);
+  height: var(--dito);
+  border: 1px solid var(--hairline);
+  border-radius: 50%;
+  background: var(--color-surface-1);
+  color: var(--color-text-1);
+  transition:
+    background-color var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+:root[data-forma="telefono"] .scarica-dettaglio[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--color-surface-0);
+}
+
+:root[data-forma="telefono"] .scarica-dettaglio:active {
+  transform: scale(0.97);
+}
+
+:root[data-forma="telefono"] .scarica-preferiti {
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--spazio-2) var(--spazio-3) 0;
+}
+
 /* ── il titolo che si ritira ─────────────────────────────────────────────── */
 
 /* La barra di un disco mostra il suo titolo solo quando quello grande della
@@ -1092,14 +1039,11 @@
    con lo scorrimento, sulla stessa timeline del titolo che si ritira (sopra):
    pieno quando il titolo grande le è passato sotto. Quindi tutto dentro
    `@supports`: senza timeline la barra resterebbe trasparente sopra le righe
-   che scorrono, e lì vale la disposizione di prima.
-
-   Non quando in cima alla pagina c'è un avviso (`.aderenti-pagina`, che si
-   attacca al bordo di sopra di quel che scorre): finirebbe sotto la barra. */
+   che scorrono, e lì vale la disposizione di prima. */
 @supports (animation-timeline: view()) {
   /* Quanto la barra copre dall'alto: la barra di stato, e la barra stessa
      (il suo respiro sopra e sotto, e la sua riga). */
-  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio):not(:has(.aderenti-pagina > :not(.solo-lettori))) {
+  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio) {
     --sopra-testata: calc(
       var(--riquadro-alto, env(safe-area-inset-top, 0px)) + var(--spazio-1) + var(--barra-alta-h) +
         var(--spazio-2)
@@ -1108,7 +1052,7 @@
     padding-top: 0;
   }
 
-  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio):not(:has(.aderenti-pagina > :not(.solo-lettori))) > .posto-page-header {
+  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio) > .posto-page-header {
     position: absolute;
     top: 0;
     right: var(--riquadro-destra, 0px);
@@ -1116,7 +1060,7 @@
     z-index: var(--strato-barra);
   }
 
-  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio):not(:has(.aderenti-pagina > :not(.solo-lettori))) .barra-alta {
+  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio) .barra-alta {
     padding-top: calc(var(--riquadro-alto, env(safe-area-inset-top, 0px)) + var(--spazio-1));
     animation-name: barra-alta-piena;
     animation-fill-mode: both;
@@ -1130,23 +1074,23 @@
      cerchio è di quaranta pixel dentro il bersaglio da quarantotto, che resta
      quello: tutto il bersaglio tondo sembrava un bottone pesante, attaccato al
      bordo dello schermo. */
-  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio):not(:has(.aderenti-pagina > :not(.solo-lettori))) .barra-alta .tasto-barra {
+  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio) .barra-alta .tasto-barra {
     padding: 4px;
     background: color-mix(in srgb, var(--color-surface-0) 38%, transparent);
     background-clip: content-box;
   }
 
-  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio):not(:has(.aderenti-pagina > :not(.solo-lettori))) .barra-alta .tasto-barra:active {
+  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio) .barra-alta .tasto-barra:active {
     background: var(--color-surface-2);
   }
 
-  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio):not(:has(.aderenti-pagina > :not(.solo-lettori))) .posto-content .testata-dettaglio {
+  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio) .posto-content .testata-dettaglio {
     padding-top: calc(var(--sopra-testata) + var(--spazio-2));
   }
 
   /* Il titolo «esce» quando passa sotto il bordo di sotto della barra, non
      sotto quello dello schermo: da lì lo copre lei. */
-  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio):not(:has(.aderenti-pagina > :not(.solo-lettori))) .titolo-dettaglio {
+  :root[data-forma="telefono"] [data-scafale]:has(> .posto-page-header .barra-alta[data-ritirato]):has(> .posto-content .testata-dettaglio) .titolo-dettaglio {
     view-timeline-inset: var(--sopra-testata) 0px;
   }
 }
@@ -1366,4 +1310,619 @@
 :root[data-forma="telefono"] .testata-dettaglio .azioni {
   justify-content: center;
   margin-top: var(--spazio-2);
+}
+
+/* Il segno di Rymembra che apre il pannello laterale, col segno di Attività
+   attorno al marchio: l'anellino stretto sull'icona, non sul bersaglio da
+   quarantotto, e il punto in alto a destra. */
+:root[data-forma="telefono"] .tasto-pannello {
+  position: relative;
+  color: var(--accent);
+}
+
+:root[data-forma="telefono"] .tasto-pannello .anello-attivita {
+  inset: 8px;
+}
+
+:root[data-forma="telefono"] .tasto-pannello .punto-attivita {
+  top: 8px;
+  right: 8px;
+}
+
+/* ── la Libreria a lista unica ───────────────────────────────────────────── */
+
+:root[data-forma="telefono"] .raccolta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-2);
+  padding-top: var(--spazio-1);
+}
+
+/* I chip scorrono di lato come le pillole dell'origine, di cui hanno la forma. */
+:root[data-forma="telefono"] .chip-raccolta {
+  margin: 0;
+}
+
+:root[data-forma="telefono"] .comandi-raccolta {
+  display: flex;
+  align-items: center;
+  gap: var(--spazio-1);
+}
+
+:root[data-forma="telefono"] .ordine-raccolta {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--dito);
+  padding: 0 var(--spazio-1);
+  border: 0;
+  background: transparent;
+  color: var(--color-text-1);
+  font: 500 14px/1.2 var(--font-sans);
+  text-align: start;
+}
+
+:root[data-forma="telefono"] .campo-raccolta {
+  margin: 0;
+}
+
+:root[data-forma="telefono"] .vuoto-raccolta {
+  margin: var(--spazio-4) 0;
+  color: var(--color-text-2);
+  text-align: center;
+}
+
+:root[data-forma="telefono"] .voci-raccolta {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+:root[data-forma="telefono"] .voce-raccolta {
+  display: flex;
+  align-items: center;
+  min-height: var(--riga-h);
+  /* Niente `content-visibility`: le righe fuori schermo non ci sono proprio
+     (la finestra di `virtuale.ts`), e la finestra misura la prima disegnata,
+     che con un'altezza stimata mentirebbe. */
+  /* La strisciata verso destra è della riga; quella in su e in giù scorre. */
+  touch-action: pan-y;
+  transform: translateX(var(--striscia-x, 0px));
+  transition: transform var(--transition-fast);
+}
+
+:root[data-forma="telefono"] .voce-raccolta[data-strisciando] {
+  transition: none;
+}
+
+:root[data-forma="telefono"] .apri-voce-raccolta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: var(--spazio-2) 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-1);
+  text-align: start;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:root[data-forma="telefono"] .copertina-raccolta {
+  flex: 0 0 52px;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--color-surface-2);
+  color: var(--color-text-2);
+}
+
+/* Un artista è tondo, come in ogni elenco di Rymembra. */
+:root[data-forma="telefono"] .voce-raccolta[data-tipo="artista"] .copertina-raccolta {
+  border-radius: 50%;
+}
+
+:root[data-forma="telefono"] .voce-raccolta[data-tipo="preferiti"] .copertina-raccolta {
+  background: var(--accent);
+  color: var(--color-surface-0);
+}
+
+:root[data-forma="telefono"] .testi-raccolta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+:root[data-forma="telefono"] .nome-raccolta {
+  overflow: hidden;
+  font: 500 16px/1.25 var(--font-sans);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-forma="telefono"] .sotto-raccolta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  color: var(--color-text-2);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Il segno di una voce fissata: il marchio, piccolo, prima del sottotitolo. */
+:root[data-forma="telefono"] .segno-fissata {
+  flex: 0 0 auto;
+  display: inline-grid;
+  color: var(--accent);
+}
+
+/* La griglia: tre colonne, la copertina quadrata, il nome sotto. */
+:root[data-forma="telefono"] .voci-raccolta[data-forma="griglia"] {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--spazio-3) var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .voci-raccolta[data-forma="griglia"] .voce-raccolta {
+  position: relative;
+  min-height: 0;
+}
+
+/* Il ⋮ della griglia sta sulla copertina, in alto a destra: accanto al nome
+   toglierebbe un terzo della tessera. Il fondo lo fa leggere su ogni copertina. */
+:root[data-forma="telefono"] .voci-raccolta[data-forma="griglia"] .tasto-altro {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 40px;
+  height: 40px;
+  margin: 0;
+  background: color-mix(in srgb, var(--color-surface-0) 72%, transparent);
+}
+
+:root[data-forma="telefono"] .voci-raccolta[data-forma="griglia"] .tasto-altro:active {
+  background: var(--color-surface-2);
+}
+
+:root[data-forma="telefono"] .voci-raccolta[data-forma="griglia"] .apri-voce-raccolta {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 0;
+}
+
+:root[data-forma="telefono"] .voci-raccolta[data-forma="griglia"] .copertina-raccolta {
+  flex: 0 0 auto;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+}
+
+/* ── la griglia dei recenti, in cima alla Home ───────────────────────────── */
+
+/* Due colonne di tessere basse: la copertina a sinistra, il nome accanto, su
+   due righe al più. Come in cima alla Home di Spotify. */
+:root[data-forma="telefono"] .griglia-recenti {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .tessera-recente {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 56px;
+  padding: 0 8px 0 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 6px;
+  background: var(--color-surface-2);
+  color: var(--color-text-1);
+  font: 600 13px/1.25 var(--font-sans);
+  text-align: start;
+  transition: background-color var(--transition-fast);
+}
+
+:root[data-forma="telefono"] .tessera-recente:active {
+  background: var(--color-surface-1);
+}
+
+:root[data-forma="telefono"] .copertina-recente {
+  flex: 0 0 56px;
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  overflow: hidden;
+  background: var(--color-surface-1);
+  color: var(--color-text-2);
+}
+
+:root[data-forma="telefono"] .tessera-recente[data-tipo="preferiti"] .copertina-recente {
+  background: var(--accent);
+  color: var(--color-surface-0);
+}
+
+:root[data-forma="telefono"] .nome-recente {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* ── la scheda Cerca: le ricerche recenti, i generi, i risultati a gruppi ── */
+
+:root[data-forma="telefono"] .arrivo-cerca,
+:root[data-forma="telefono"] .risultati-cerca {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-4);
+  padding-top: var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .sezione-cerca {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .testa-sezione-cerca {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .testa-sezione-cerca h2 {
+  margin: 0;
+  font: 700 18px/1.2 var(--font-sans);
+}
+
+:root[data-forma="telefono"] .svuota-recenti {
+  min-height: var(--dito);
+  padding: 0 var(--spazio-1);
+  border: 0;
+  background: transparent;
+  color: var(--color-text-2);
+  font: 500 13px/1.2 var(--font-sans);
+}
+
+:root[data-forma="telefono"] .ricerche-recenti {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+:root[data-forma="telefono"] .ricerca-recente {
+  display: flex;
+  align-items: center;
+  min-height: 52px;
+}
+
+:root[data-forma="telefono"] .apri-ricerca-recente {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding: var(--spazio-1) 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-1);
+  font: 500 15px/1.3 var(--font-sans);
+  text-align: start;
+}
+
+:root[data-forma="telefono"] .apri-ricerca-recente > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-forma="telefono"] .apri-ricerca-recente .icona {
+  flex: 0 0 auto;
+  color: var(--color-text-2);
+}
+
+/* I riquadri dei generi: due colonne, una tinta per genere — la stessa tinta
+   dell'accento, girata — e la copertina inclinata nell'angolo, come i
+   riquadri di Sfoglia di Spotify. */
+:root[data-forma="telefono"] .riquadri-generi {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .riquadro-genere {
+  --giro-tinta: 0deg;
+  position: relative;
+  height: 96px;
+  padding: 12px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 8px;
+  background: oklch(from var(--accent) calc(l * 0.62) c calc(h + var(--giro-tinta)));
+  color: #fff;
+  font: 700 16px/1.2 var(--font-sans);
+  text-align: start;
+}
+
+:root[data-forma="telefono"] .riquadro-genere[data-tinta="1"] {
+  --giro-tinta: 60deg;
+}
+
+:root[data-forma="telefono"] .riquadro-genere[data-tinta="2"] {
+  --giro-tinta: 120deg;
+}
+
+:root[data-forma="telefono"] .riquadro-genere[data-tinta="3"] {
+  --giro-tinta: 180deg;
+}
+
+:root[data-forma="telefono"] .riquadro-genere[data-tinta="4"] {
+  --giro-tinta: 240deg;
+}
+
+:root[data-forma="telefono"] .riquadro-genere[data-tinta="5"] {
+  --giro-tinta: 300deg;
+}
+
+:root[data-forma="telefono"] .nome-genere {
+  position: relative;
+  z-index: var(--strato-decoro);
+  display: -webkit-box;
+  max-width: 70%;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+:root[data-forma="telefono"] .copertina-genere {
+  position: absolute;
+  right: -10px;
+  bottom: -6px;
+  width: 64px;
+  height: 64px;
+  overflow: hidden;
+  border-radius: 4px;
+  box-shadow: var(--shadow-2);
+  transform: rotate(25deg);
+}
+
+/* Il risultato principale: una scheda grande, la copertina e il nome. */
+:root[data-forma="telefono"] .risultato-principale {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spazio-2);
+  padding: var(--spazio-3);
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--color-surface-1);
+  color: var(--color-text-1);
+  text-align: start;
+}
+
+:root[data-forma="telefono"] .risultato-principale:active {
+  background: var(--color-surface-2);
+}
+
+:root[data-forma="telefono"] .copertina-principale {
+  display: grid;
+  place-items: center;
+  width: 96px;
+  height: 96px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--color-surface-2);
+  color: var(--color-text-2);
+}
+
+:root[data-forma="telefono"] .risultato-principale[data-tipo="artista"] .copertina-principale {
+  border-radius: 50%;
+}
+
+:root[data-forma="telefono"] .nome-principale {
+  font: 700 24px/1.2 var(--font-sans);
+}
+
+:root[data-forma="telefono"] .sotto-principale {
+  color: var(--color-text-2);
+  font-size: 13px;
+}
+
+/* ── la pagina di una playlist: cerca, riordina, consigliati ─────────────── */
+
+/* «Cerca nella playlist»: sopra la testata, e la pagina si apre scorsa di
+   quanto è alto (`CercaNellaPagina.tsx`). */
+:root[data-forma="telefono"] .cerca-nella-pagina {
+  padding: var(--spazio-1) 0 var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .descrizione-dettaglio {
+  margin: 0;
+  color: var(--color-text-2);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* Riordina: la × di togliere passa davanti alla riga, e al posto del ⋮ c'è la
+   maniglia. Il dito sulla maniglia è tutto del trascinamento (`riordino.ts`);
+   altrove la riga scorre come sempre. */
+:root[data-forma="telefono"] .elenco[data-riordinando] {
+  --colonne-riga: 40px 48px minmax(0, 1fr) 44px;
+}
+
+:root[data-forma="telefono"] .elenco[data-riordinando] .riga .cella-comando > .tasto {
+  display: grid;
+  order: -1;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  color: var(--color-text-2);
+}
+
+:root[data-forma="telefono"] .maniglia-riga {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  color: var(--color-text-2);
+  touch-action: none;
+  cursor: grab;
+}
+
+:root[data-forma="telefono"] .elenco[data-riordinando] .riga[data-sopra] {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+/* I consigliati e il foglio «Aggiungi»: le righe della lista unica, col «+». */
+:root[data-forma="telefono"] .consigliati {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-2);
+  margin-top: var(--spazio-4);
+}
+
+:root[data-forma="telefono"] .riga-da-aggiungere .apri-voce-raccolta {
+  pointer-events: none;
+}
+
+:root[data-forma="telefono"] .riga-da-aggiungere .tasto-altro[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+/* I fogli alti: «Aggiungi» e «Modifica» hanno un campo e un elenco, e la
+   tastiera sale. */
+:root[data-forma="telefono"] .foglio.foglio-alto {
+  height: min(86dvh, 720px);
+}
+
+:root[data-forma="telefono"] .foglio-alto .corpo-foglio {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-2);
+  padding-inline: var(--spazio-3);
+}
+
+/* «Modifica playlist»: la copertina, i due tasti dell'immagine, i campi. */
+:root[data-forma="telefono"] .modifica-playlist {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-3);
+}
+
+:root[data-forma="telefono"] .copertina-modifica {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  width: 160px;
+  height: 160px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--color-surface-2);
+  color: var(--color-text-2);
+  box-shadow: var(--shadow-2);
+}
+
+:root[data-forma="telefono"] .azioni-modifica {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--spazio-2);
+}
+
+:root[data-forma="telefono"] .campo-modifica {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-1);
+  color: var(--color-text-2);
+  font-size: 13px;
+}
+
+:root[data-forma="telefono"] .campo-modifica input,
+:root[data-forma="telefono"] .campo-modifica textarea {
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--color-surface-2);
+  color: var(--color-text-1);
+  font: 400 15px/1.4 var(--font-sans);
+  resize: none;
+}
+
+:root[data-forma="telefono"] .salva-modifica {
+  align-self: stretch;
+  justify-content: center;
+}
+
+/* ── il «+» di Spotify: nelle righe e in «In riproduzione» ───────────────── */
+
+/* In Riordina il «+» non c'è: ci sono la × davanti e la maniglia in fondo. */
+:root[data-forma="telefono"] .elenco[data-riordinando] .salva-riga {
+  display: none;
+}
+
+:root[data-forma="telefono"] .elenco .riga .salva-riga {
+  width: 40px;
+}
+
+/* Vuoto è un «+» in un cerchio; pieno la spunta su un disco dell'accento. */
+:root[data-forma="telefono"] .tasto-salva {
+  position: relative;
+  color: var(--color-text-2);
+}
+
+:root[data-forma="telefono"] .tasto-salva .icona {
+  box-sizing: content-box;
+  padding: 2px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+}
+
+:root[data-forma="telefono"] .tasto-salva[data-salvato] {
+  color: var(--accent);
+}
+
+:root[data-forma="telefono"] .tasto-salva[data-salvato] .icona {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--color-surface-0);
+}
+
+/* ── lo schermo largo: tablet e pieghevoli aperti ────────────────────────── */
+
+/* Le griglie a numero fisso di colonne, pensate per uno schermo da 400 pixel:
+   su un tablet le tessere diventerebbero grandi quanto mezzo schermo. Oltre i
+   600 pixel di contenuto (`.posto-content` è il contenitore) le colonne sono
+   quante ne stanno. La griglia degli album lo fa già da sé (`libreria.css`). */
+@container (min-width: 600px) {
+  :root[data-forma="telefono"] .griglia-recenti {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  :root[data-forma="telefono"] .voci-raccolta[data-forma="griglia"] {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+  :root[data-forma="telefono"] .griglia-artisti {
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  }
+  :root[data-forma="telefono"] .riquadri-generi {
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  }
 }

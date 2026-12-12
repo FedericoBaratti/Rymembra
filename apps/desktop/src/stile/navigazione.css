@@ -119,6 +119,16 @@
 .navigazione[data-fondo] .conteggio {
   display: none;
 }
+/* Attività, in fondo, è la sola icona col suo segno: lo spazio è quello delle
+   destinazioni. Il nome resta per uno screen reader, e nel suggerimento. */
+.navigazione[data-fondo] .icona-attivita + .etichetta {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 /* Richiusa, resta l'icona. Le etichette non si nascondono con `display: none`:
    sparirebbero anche per uno screen reader, e una barra richiusa continua a
    essere una navigazione con quattro destinazioni che hanno un nome. */
@@ -350,6 +360,26 @@
 .gruppo .voce {
   padding: 7px 12px;
   font-size: 13px;
+}
+/* Una cartella di playlist: la sua voce, e sotto, rientrate, le sue playlist
+   quando è aperta. Una colonna come il gruppo, così le voci si stirano uguali. */
+.navigazione .cartella-barra {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.navigazione:not([data-stretta]) .voce[data-dentro] {
+  padding-inline-start: 28px;
+}
+/* Il segno di una voce fissata: il marchio, piccolo, prima del conteggio.
+   Stretta, la barra ha solo l'iniziale, e il segno se ne va con l'etichetta. */
+.navigazione .segno-fissata {
+  flex: none;
+  display: inline-grid;
+  color: var(--accent);
+}
+.navigazione[data-stretta] .segno-fissata {
+  display: none;
 }
 .gruppo .niente {
   margin: 0;

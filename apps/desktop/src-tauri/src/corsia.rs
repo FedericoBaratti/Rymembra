@@ -63,7 +63,7 @@
 //!   fino alla consegna (S7-1);
 //! - **i gesti sulla coda** — `coda_accoda`, `coda_dopo`, `coda_togli`,
 //!   `coda_riordina`: due premuti durante una scansione aspettano la libreria in
-//!   `voci_da_libreria` e si svegliano nell'ordine che sceglie il sistema. Premuti
+//!   `aperture_da_libreria` e si svegliano nell'ordine che sceglie il sistema. Premuti
 //!   a intervalli umani non si scambiano; solo in una sessione, dove un host che
 //!   preme due «Accoda» di fila con la libreria tenuta per secondi può vederli
 //!   scambiati;

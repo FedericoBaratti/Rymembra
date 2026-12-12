@@ -22,13 +22,11 @@
  *
  * # Perché lo stato sta fuori dal componente
  *
- * Il riquadro si disegna in due posti — nella pagina e sopra «In riproduzione»
- * — e `Ctrl+Z` fa l'ultimo «Annulla» dovunque sia il fuoco. Con uno stato per
- * copia il gesto ne avrebbe chiusa una e lasciata l'altra col suo «Annulla»
- * ancora premibile, cioè un secondo ripristino dello stesso gesto. Lo stato, il
- * conto e l'offerta a `Ctrl+Z` stanno una volta, in `ANNULLO`; le copie lo
- * leggono. Il conto si ferma col fuoco o il puntatore sul riquadro: vedi
- * `annullaATempo.ts`.
+ * `Ctrl+Z` fa l'ultimo «Annulla» dovunque sia il fuoco, e lo stato che
+ * legge deve essere quello del riquadro: lo stato, il conto e l'offerta a
+ * `Ctrl+Z` stanno una volta, in `ANNULLO`. Il conto si ferma col fuoco o il
+ * puntatore sul riquadro: vedi `annullaATempo.ts`. Il riquadro è una riga
+ * degli avvisi, nella riga unica in basso (`parti/RigaAvviso.tsx`).
  */
 import { useEffect } from "react";
 
@@ -39,7 +37,7 @@ import { ipc } from "../ipc";
 import { useAscolto } from "../pagine";
 import { useLettore } from "../riproduzione";
 import { Annuncio } from "./Annuncio";
-import { Icona } from "./Icone";
+import { RigaAvviso } from "./RigaAvviso";
 import { brani_ } from "../formato";
 import { t } from "../lingue";
 
@@ -75,8 +73,7 @@ export function AvvisoCoda({ onErrore }: { onErrore: (e: unknown) => void }) {
    */
   const ripristinabile = useLettore((s) => gestoPermesso(s.insieme, "ripristina"));
 
-  // Tutte e due le copie ascoltano, e l'avviso è uno: la seconda trova già
-  // a schermo lo stesso numero, e non ricomincia il conto.
+  // Lo stesso numero già a schermo non ricomincia il conto.
   useAscolto<CodaSostituita>("coda:sostituita", (carico) => {
     if (ripristinabile && ANNULLO.avviso.leggi()?.numero !== carico.numero) {
       ANNULLO.mostra(carico);
@@ -102,27 +99,30 @@ export function AvvisoCoda({ onErrore }: { onErrore: (e: unknown) => void }) {
   return (
     <>
       <Annuncio testo={frase} />
+      {/* Una riga degli avvisi, col conto di `annullaATempo` (che porta
+          anche `Ctrl+Z`): superata da un avviso più nuovo se ne va, e
+          l'«Annulla» con lei. */}
       {avviso !== null && (
-        <div className="notizia toast-card" {...ANNULLO.presa}>
-          <Icona nome="i-check" dim={16} />
-          <span>{frase}</span>
-          <button
-            type="button"
-            className="bottone minuto btn-ghost"
-            title={t("queue.undo.aria")}
-            onClick={ANNULLO.annulla}
-          >
-            {t("queue.undo")}
-          </button>
-          <button
-            type="button"
-            className="tasto icon-btn"
-            aria-label={t("common.close")}
-            onClick={() => ANNULLO.mostra(null)}
-          >
-            <Icona nome="i-x" dim={14} />
-          </button>
-        </div>
+        <RigaAvviso
+          chiave="coda"
+          identita={avviso.numero}
+          tono="fatto"
+          icona="i-check"
+          testo={frase}
+          durata={null}
+          presa={ANNULLO.presa}
+          onVia={() => ANNULLO.mostra(null)}
+          azioni={
+            <button
+              type="button"
+              className="bottone minuto btn-ghost"
+              title={t("queue.undo.aria")}
+              onClick={ANNULLO.annulla}
+            >
+              {t("queue.undo")}
+            </button>
+          }
+        />
       )}
     </>
   );

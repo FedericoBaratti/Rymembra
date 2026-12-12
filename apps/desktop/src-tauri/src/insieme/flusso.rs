@@ -10,18 +10,39 @@
 //! # Perché a blocchi
 //!
 //! `FlussoHttp` chiede fino a due mebibyte per volta, e quando chi ascolta
-//! salta altrove smette di volerli: lo dice con `avanti()`, una chiusura che si
-//! può solo **interrogare**. Il trasporto invece si interrompe con una
-//! bandiera (`AtomicBool`) che guarda mentre aspetta. Le due cose non si
-//! parlano senza un filo che stia lì a girare la prima nella seconda, e un filo
-//! per lettura è un prezzo che non vale. Allora si legge a blocchi di
-//! [`BLOCCO`] e si chiede `avanti()` fra l'uno e l'altro: in una rete di casa
-//! un blocco sono una ventina di millisecondi, e un salto aspetta al più
-//! quelli.
+//! salta altrove smette di volerli: lo dice con `avanti()`. A blocchi di
+//! [`BLOCCO`] la domanda si fa fra l'uno e l'altro, e una richiesta lasciata
+//! costa al più un blocco già arrivato.
 //!
-//! La bandiera del trasporto c'è lo stesso, ed è quella **della sessione**:
-//! quando la sessione finisce si alza, e una lettura ferma su un host sparito
-//! torna subito invece di aspettare la scadenza della rete.
+//! # L'annullo arriva fino al trasporto
+//!
+//! Fino alla 3.3.0 al trasporto arrivava soltanto la bandiera **della
+//! sessione**: un salto si vedeva fra un blocco e l'altro, e il blocco già
+//! partito si aspettava fino in fondo. In una rete di casa sono una ventina di
+//! millisecondi; via internet, attraverso un relay o i dati mobili, erano
+//! secondi di cursore fermo dopo ogni salto. Adesso il trasporto riceve una
+//! domanda sola che le guarda tutte e due — la sessione è finita? chi suona è
+//! saltato altrove? — e lascia anche il blocco in volo
+//! ([`LettoreRemoto::pezzo_finche`]).
+//!
+//! # La copia leggera, via internet
+//!
+//! Chi segue un host raggiunto via internet chiede la copia leggera del file
+//! (Ogg Opus a 160 kbit/s, `rymembra_play::leggera`): un relay porta un
+//! megabit al secondo in tutto, e un FLAC da CD ne chiede altrettanto, un MP3
+//! con la copertina dentro fa leggere quasi un mebibyte prima della musica, e
+//! il salto esatto in un MP3 rilegge tutto dall'inizio. Sul banco
+//! (`riproduzione::banco`, profilo del relay) l'apertura passa da 8,7 a 2
+//! secondi e il salto lungo da 17 a 3.
+//!
+//! Chi ospita può mandare il file lo stesso — è di prima, o la copia non è
+//! pronta in tempo — e lo dice a ogni risposta. La prima **fissa** l'apertura:
+//! se è il file, da lì si chiede il file, perché una copia finita a metà
+//! ascolto non si cuce ai byte del file allo stesso posto; se è la copia, una
+//! risposta che dopo non lo è più (o con un'altra lunghezza) è
+//! `insieme.fileCambiato`, e i suoi byte non arrivano al decodificatore. Il
+//! decodificatore riconosce l'Ogg dal contenuto: l'estensione della voce
+//! resta quella del file.
 //!
 //! # Niente cause dal trasporto
 //!
@@ -29,8 +50,8 @@
 //! causa: il lettore scrive nel diario i guasti d'apertura, e il testo libero
 //! di un guasto di rete può contenere un indirizzo.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rymembra_domain::errors::{AppError, ErrorCode};
 use rymembra_insieme::{Gettone, LettoreRemoto};
@@ -43,8 +64,13 @@ pub const BLOCCO: u64 = 256 * 1024;
 /// Chi sa leggere i pezzi di un gettone. È [`LettoreRemoto`]; nelle prove, un
 /// file finto in memoria.
 pub trait Pezzi: Send + Sync + std::fmt::Debug + 'static {
-    /// Fino a `quanti` byte da `da`, e la dimensione del file: vedi
-    /// [`LettoreRemoto::pezzo`].
+    /// Fino a `quanti` byte da `da`, la dimensione del file e se sono della
+    /// copia leggera, chiesta con `leggera`: vedi
+    /// [`LettoreRemoto::pezzo_scelto`].
+    ///
+    /// `annullata` risponde `true` quando il pezzo non serve più — la sessione
+    /// è finita, o chi suona è saltato altrove — e chi legge lascia la
+    /// richiesta anche se è già partita.
     ///
     /// # Errori
     ///
@@ -54,8 +80,9 @@ pub trait Pezzi: Send + Sync + std::fmt::Debug + 'static {
         gettone: &Gettone,
         da: u64,
         quanti: u64,
-        annullo: Option<&AtomicBool>,
-    ) -> Result<(Vec<u8>, u64), AppError>;
+        leggera: bool,
+        annullata: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64, bool), AppError>;
 }
 
 impl Pezzi for LettoreRemoto {
@@ -64,9 +91,10 @@ impl Pezzi for LettoreRemoto {
         gettone: &Gettone,
         da: u64,
         quanti: u64,
-        annullo: Option<&AtomicBool>,
-    ) -> Result<(Vec<u8>, u64), AppError> {
-        Self::pezzo(self, gettone, da, quanti, annullo)
+        leggera: bool,
+        annullata: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64, bool), AppError> {
+        self.pezzo_scelto(gettone, da, quanti, leggera, annullata)
     }
 }
 
@@ -77,15 +105,65 @@ pub struct DaPari<L: Pezzi = LettoreRemoto> {
     gettone: Gettone,
     /// Alzata quando la sessione finisce.
     sessione_finita: Arc<AtomicBool>,
+    /// Si chiede la copia leggera. Vedi il `//!`.
+    leggera: bool,
+    /// Quel che ha dato la prima risposta — la copia o il file — e la sua
+    /// lunghezza: l'apertura non lo cambia più.
+    fissata: Mutex<Option<(bool, u64)>>,
 }
 
 impl<L: Pezzi> DaPari<L> {
-    /// Legge `gettone` con `lettore`, finché la sessione non finisce.
+    /// Legge il file di `gettone` con `lettore`, finché la sessione non
+    /// finisce.
     pub const fn nuovo(lettore: L, gettone: Gettone, sessione_finita: Arc<AtomicBool>) -> Self {
         Self {
             lettore,
             gettone,
             sessione_finita,
+            leggera: false,
+            fissata: Mutex::new(None),
+        }
+    }
+
+    /// Chiede la copia leggera (`true`): chi segue via internet. Vedi il `//!`.
+    #[must_use]
+    pub const fn chiedendo_la_copia(mut self, leggera: bool) -> Self {
+        self.leggera = leggera;
+        self
+    }
+
+    /// Che cosa chiedere adesso: quel che si è fissato, o quel che si voleva.
+    fn da_chiedere(&self) -> bool {
+        self.fissata
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(self.leggera, |(leggera, _)| leggera)
+    }
+
+    /// Fissa l'apertura alla prima risposta, e controlla le altre. Vedi il
+    /// `//!`.
+    fn fissa(&self, leggera: bool, totale: u64) -> Result<(), AppError> {
+        let mut fissata = self.fissata.lock().unwrap_or_else(PoisonError::into_inner);
+        match *fissata {
+            None => {
+                *fissata = Some((leggera, totale));
+                drop(fissata);
+                // Una riga per apertura, solo per chi chiedeva la copia: con
+                // quella di chi ospita dice se è arrivata, e se no perché.
+                if self.leggera {
+                    crate::nota!(
+                        "[insieme] chi segue: la voce si apre {}",
+                        if leggera {
+                            "dalla copia leggera"
+                        } else {
+                            "dal file"
+                        }
+                    );
+                }
+                Ok(())
+            }
+            Some(prima) if prima == (leggera, totale) => Ok(()),
+            Some(_) => Err(AppError::new(ErrorCode::InsiemeFileCambiato)),
         }
     }
 
@@ -104,15 +182,17 @@ impl<L: Pezzi> DaPari<L> {
                 }));
             }
             let chiesti = (quanti - letti).min(BLOCCO);
-            let (blocco, dimensione) = self
+            let (blocco, dimensione, leggera) = self
                 .lettore
                 .pezzo(
                     &self.gettone,
                     da.saturating_add(letti),
                     chiesti,
-                    Some(&self.sessione_finita),
+                    self.da_chiedere(),
+                    &|| !avanti() || self.sessione_finita.load(Ordering::Acquire),
                 )
                 .map_err(|err| AppError::new(err.code().clone()))?;
+            self.fissa(leggera, dimensione)?;
             totale = Some(dimensione);
             let arrivati = u64::try_from(blocco.len()).unwrap_or(u64::MAX);
             byte.extend_from_slice(&blocco);
@@ -154,12 +234,16 @@ mod prove {
 
     use rymembra_net::flusso::FlussoHttp;
 
-    /// Un file finto, in memoria, che ricorda ogni richiesta.
+    /// Un file finto, in memoria, che ricorda ogni richiesta. Con `copia`,
+    /// chi ospita sa farne una (i byte del file rovesciati, `lunga` byte), e
+    /// la dà a chi la chiede da quando `copia_pronta` è alzata.
     #[derive(Debug)]
     struct Finto {
         byte: Vec<u8>,
         richieste: Mutex<Vec<(u64, u64)>>,
+        chiesta_la_copia: Mutex<Vec<bool>>,
         scaduto: AtomicBool,
+        copia_pronta: AtomicBool,
     }
 
     impl Finto {
@@ -167,8 +251,20 @@ mod prove {
             Arc::new(Self {
                 byte: (0..n).map(|i| u8::try_from(i % 251).unwrap()).collect(),
                 richieste: Mutex::new(Vec::new()),
+                chiesta_la_copia: Mutex::new(Vec::new()),
                 scaduto: AtomicBool::new(false),
+                copia_pronta: AtomicBool::new(false),
             })
+        }
+
+        /// La copia: più corta del file, e con altri byte.
+        fn copia(&self) -> Vec<u8> {
+            self.byte
+                .iter()
+                .rev()
+                .take(self.byte.len().checked_div(2).unwrap_or(0))
+                .copied()
+                .collect()
         }
     }
 
@@ -178,24 +274,32 @@ mod prove {
             gettone: &Gettone,
             da: u64,
             quanti: u64,
-            annullo: Option<&AtomicBool>,
-        ) -> Result<(Vec<u8>, u64), AppError> {
+            leggera: bool,
+            annullata: &dyn Fn() -> bool,
+        ) -> Result<(Vec<u8>, u64, bool), AppError> {
             assert_eq!(gettone.0, [7; 16], "il gettone della voce");
             assert!(quanti <= BLOCCO, "mai più di un blocco: {quanti}");
             self.richieste.lock().unwrap().push((da, quanti));
-            if annullo.is_some_and(|a| a.load(Ordering::Acquire)) {
+            self.chiesta_la_copia.lock().unwrap().push(leggera);
+            if annullata() {
                 return Err(AppError::new(ErrorCode::InternalAborted { what: None }));
             }
             if self.scaduto.load(Ordering::Acquire) {
                 return Err(AppError::new(ErrorCode::InsiemeGettoneScaduto)
                     .with_cause("10.0.0.5:47811 ha chiuso"));
             }
-            let totale = self.byte.len();
+            let servita = leggera && self.copia_pronta.load(Ordering::Acquire);
+            let byte = if servita {
+                self.copia()
+            } else {
+                self.byte.clone()
+            };
+            let totale = byte.len();
             let inizio = usize::try_from(da).unwrap().min(totale);
             let fine = inizio
                 .saturating_add(usize::try_from(quanti).unwrap())
                 .min(totale);
-            Ok((self.byte[inizio..fine].to_vec(), totale as u64))
+            Ok((byte[inizio..fine].to_vec(), totale as u64, servita))
         }
     }
 
@@ -205,6 +309,66 @@ mod prove {
             DaPari::nuovo(Arc::clone(file), Gettone([7; 16]), Arc::clone(&finita)),
             finita,
         )
+    }
+
+    /// Un host che non consegna: aspetta finché chi legge non dice che il
+    /// pezzo non serve più, come fa il trasporto con una lettura in volo.
+    #[derive(Debug, Default)]
+    struct Muto;
+
+    impl Pezzi for Muto {
+        fn pezzo(
+            &self,
+            _: &Gettone,
+            _: u64,
+            _: u64,
+            _: bool,
+            annullata: &dyn Fn() -> bool,
+        ) -> Result<(Vec<u8>, u64, bool), AppError> {
+            let fine = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < fine {
+                if annullata() {
+                    return Err(AppError::new(ErrorCode::InternalAborted { what: None }));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(AppError::new(ErrorCode::InsiemeConnessioneCaduta))
+        }
+    }
+
+    /// Il difetto: al trasporto arrivava solo la bandiera della sessione, e il
+    /// salto di chi suona si vedeva fra un blocco e l'altro. Il blocco già
+    /// partito si aspettava fino in fondo.
+    #[test]
+    fn il_salto_di_chi_suona_arriva_fino_al_trasporto() {
+        let sorgente = DaPari::nuovo(Muto, Gettone([7; 16]), Arc::new(AtomicBool::new(false)));
+        let inizio = std::time::Instant::now();
+        let esito = sorgente.pezzo_finche(0, BLOCCO, &|| {
+            inizio.elapsed() < std::time::Duration::from_millis(60)
+        });
+        let passato = inizio.elapsed();
+        assert_eq!(esito.unwrap_err().code().kind().code(), "internal.aborted");
+        assert!(
+            passato < std::time::Duration::from_millis(500),
+            "la lettura in volo è stata lasciata dopo {passato:?}"
+        );
+    }
+
+    /// E la fine della sessione ferma ancora la lettura, come prima.
+    #[test]
+    fn la_sessione_finita_ferma_la_lettura_in_volo() {
+        let finita = Arc::new(AtomicBool::new(false));
+        let sorgente = DaPari::nuovo(Muto, Gettone([7; 16]), Arc::clone(&finita));
+        let inizio = std::time::Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                finita.store(true, Ordering::Release);
+            });
+            let esito = sorgente.pezzo(0, BLOCCO);
+            assert_eq!(esito.unwrap_err().code().kind().code(), "internal.aborted");
+        });
+        assert!(inizio.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]
@@ -243,16 +407,64 @@ mod prove {
     fn chi_non_vuole_piu_i_byte_ferma_la_lettura_fra_un_blocco_e_l_altro() {
         let file = Finto::di(2_000_000);
         let (sorgente, _) = da_pari(&file);
-        let chiamate = std::cell::Cell::new(0);
-        let avanti = || {
-            chiamate.set(chiamate.get() + 1);
-            chiamate.get() <= 2
-        };
+        // Chi suona smette di volerli quando è partita la seconda richiesta.
+        // Sulle richieste e non sulle volte che `avanti` viene interrogato:
+        // adesso lo guarda anche il trasporto mentre aspetta, e quante volte
+        // lo faccia non è affare di questa prova.
+        let avanti = || file.richieste.lock().unwrap().len() < 2;
         let err = sorgente
             .pezzo_finche(0, 2 * 1024 * 1024, &avanti)
             .unwrap_err();
         assert_eq!(err.code().kind().code(), "internal.aborted");
         assert_eq!(file.richieste.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chi_chiede_la_copia_e_la_riceve_la_tiene_per_tutta_l_apertura() {
+        let file = Finto::di(700_000);
+        file.copia_pronta.store(true, Ordering::Release);
+        let (sorgente, _) = da_pari(&file);
+        let sorgente = sorgente.chiedendo_la_copia(true);
+        let copia = file.copia();
+        let pezzo = sorgente.pezzo(0, 300_000).unwrap();
+        assert_eq!(pezzo.byte, copia[..300_000]);
+        assert_eq!(pezzo.totale, Some(350_000), "la lunghezza della copia");
+        assert!(file.chiesta_la_copia.lock().unwrap().iter().all(|c| *c));
+        // La copia sparisce a metà: chi ospita manda il file. I suoi byte non
+        // si cuciono a quelli della copia.
+        file.copia_pronta.store(false, Ordering::Release);
+        let err = sorgente.pezzo(300_000, 10).unwrap_err();
+        assert_eq!(err.code().kind().code(), "insieme.fileCambiato");
+    }
+
+    #[test]
+    fn chi_riceve_il_file_al_posto_della_copia_non_chiede_piu_la_copia() {
+        // La copia non è pronta alla prima risposta: arriva il file, e la
+        // copia finita dopo non deve entrare a metà del file.
+        let file = Finto::di(700_000);
+        let (sorgente, _) = da_pari(&file);
+        let sorgente = sorgente.chiedendo_la_copia(true);
+        let primo = sorgente.pezzo(0, 100_000).unwrap();
+        assert_eq!(primo.byte, file.byte[..100_000]);
+        file.copia_pronta.store(true, Ordering::Release);
+        let dopo = sorgente.pezzo(100_000, 300_000).unwrap();
+        assert_eq!(dopo.byte, file.byte[100_000..400_000]);
+        assert_eq!(dopo.totale, Some(700_000));
+        let chieste = file.chiesta_la_copia.lock().unwrap().clone();
+        assert_eq!(chieste.first(), Some(&true), "la prima la chiede");
+        assert!(
+            chieste[1..].iter().all(|c| !c),
+            "le altre chiedono il file: {chieste:?}"
+        );
+    }
+
+    #[test]
+    fn chi_non_la_chiede_ha_il_file_anche_se_la_copia_c_e() {
+        let file = Finto::di(10_000);
+        file.copia_pronta.store(true, Ordering::Release);
+        let (sorgente, _) = da_pari(&file);
+        assert_eq!(sorgente.pezzo(0, 10_000).unwrap().byte, file.byte);
+        assert!(file.chiesta_la_copia.lock().unwrap().iter().all(|c| !c));
     }
 
     #[test]
@@ -369,10 +581,13 @@ mod misura {
             gettone: &Gettone,
             da: u64,
             quanti: u64,
-            annullo: Option<&AtomicBool>,
-        ) -> Result<(Vec<u8>, u64), AppError> {
-            let esito = self.lettore.pezzo(gettone, da, quanti, annullo);
-            if let Ok((byte, _)) = &esito {
+            leggera: bool,
+            annullata: &dyn Fn() -> bool,
+        ) -> Result<(Vec<u8>, u64, bool), AppError> {
+            let esito = self
+                .lettore
+                .pezzo_scelto(gettone, da, quanti, leggera, annullata);
+            if let Ok((byte, _, _)) = &esito {
                 let mut conti = self.conti.lock().unwrap();
                 conti.0 += 1;
                 conti.1 += byte.len() as u64;
@@ -462,6 +677,7 @@ mod misura {
                 percorso: mp3.clone(),
                 dimensione: meta.len(),
                 modificato_ms,
+                brano: None,
             },
         );
         let lettore = membro.lettore(rymembra_insieme::Dove::Lan(indirizzo), chiave_host);

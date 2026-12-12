@@ -62,12 +62,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension as _, Transaction};
 use rymembra_domain::errors::AppError;
 use rymembra_sync::contatore::IMPORTAZIONE;
 use rymembra_sync::{
-    Contenuto, Elemento, Fuso, Identita, Interruttore, Lapidi, Momento, PlaylistSincronizzata,
-    Scelta, Sequenza, Voto,
+    CartellaDiPlaylist, Contenuto, Elemento, Fuso, Identita, Interruttore, Lapidi, Momento,
+    PlaylistSincronizzata, Scelta, Sequenza, Voto, raccolta,
 };
 
 use crate::library::db_error;
@@ -984,6 +984,8 @@ pub fn contenuto(
         cartelle: settings::read_json(connection, CHIAVE_CARTELLE_SINCRONIA)?.unwrap_or_default(),
         skin,
         bozze,
+        cartelle_playlist: cartelle_playlist(connection)?,
+        fissati: fissati(connection)?,
         skin_attiva: settings::read(connection, CHIAVE_SKIN)?.map(|id| Scelta {
             id,
             at: settings::read(connection, CHIAVE_SKIN_QUANDO)
@@ -994,12 +996,105 @@ pub fn contenuto(
         }),
         // Il segno di capacità non è dello stato locale: lo mette il motore sul
         // documento che pubblica (`Motore::passata`). Il profilo, che usa
-        // questa stessa forma, non lo porta.
+        // questa stessa forma, non lo porta. E i byte delle copertine stanno
+        // su disco: li aggiunge chi sincronizza, con [`aggiungi_le_copertine`].
         ..Contenuto::default()
     })
 }
 
 /// Gli ascolti attribuiti a un dispositivo.
+/// Le cartelle di playlist, vive e tolte.
+fn cartelle_playlist(
+    connection: &Connection,
+) -> Result<BTreeMap<String, CartellaDiPlaylist>, AppError> {
+    let mut statement = connection
+        .prepare("SELECT chiave, nome, at_ms, tolta FROM playlist_cartelle")
+        .map_err(|err| db_error("cartelle di playlist da pubblicare", &err))?;
+    let righe = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                CartellaDiPlaylist {
+                    nome: row.get(1)?,
+                    at: row.get(2)?,
+                    tolta: row.get::<_, i64>(3)? != 0,
+                },
+            ))
+        })
+        .map_err(|err| db_error("cartelle di playlist da pubblicare", &err))?;
+    righe
+        .collect::<Result<_, _>>()
+        .map_err(|err| db_error("cartelle di playlist da pubblicare", &err))
+}
+
+/// Le voci fissate, accese e spente: `tipo:chiave` → interruttore.
+fn fissati(connection: &Connection) -> Result<BTreeMap<String, Interruttore>, AppError> {
+    let mut statement = connection
+        .prepare("SELECT tipo, chiave, fissato, at_ms FROM raccolta_fissati")
+        .map_err(|err| db_error("voci fissate da pubblicare", &err))?;
+    let righe = statement
+        .query_map([], |row| {
+            Ok((
+                raccolta::chiave_fissato(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?),
+                Interruttore {
+                    on: row.get::<_, i64>(2)? != 0,
+                    at: row.get(3)?,
+                },
+            ))
+        })
+        .map_err(|err| db_error("voci fissate da pubblicare", &err))?;
+    righe
+        .collect::<Result<_, _>>()
+        .map_err(|err| db_error("voci fissate da pubblicare", &err))
+}
+
+/// Aggiunge al documento i byte delle copertine che le sue playlist usano.
+///
+/// `leggi` dà il JPEG ridotto di un'impronta — su disco, la «media» dello
+/// store — o `None` se non c'è. Una copertina oltre
+/// [`raccolta::COPERTINA_MASSIMA`] non viaggia, e oltre
+/// [`raccolta::MASSIMO_COPERTINE`] si fermano, in ordine d'impronta: lo stesso
+/// stato dà lo stesso documento, e l'impronta del documento non cambia da sola.
+///
+/// Si chiama **fuori** dal lucchetto della libreria: `leggi` va sul disco, e
+/// la prima volta la media si fa decodificando la copertina piena.
+pub fn aggiungi_le_copertine(
+    contenuto: &mut Contenuto,
+    mut leggi: impl FnMut(&str) -> Option<Vec<u8>>,
+) {
+    let impronte: BTreeSet<String> = contenuto
+        .playlist
+        .values()
+        .filter_map(|playlist| playlist.copertina.clone())
+        .filter(|impronta| raccolta::e_un_impronta(impronta))
+        .collect();
+    // Quel che c'è già nel documento conta nel tetto complessivo: vedi
+    // `raccolta::COPERTINE_IN_TUTTO`.
+    let mut in_tutto: usize = contenuto
+        .copertine
+        .values()
+        .map(|testo| testo.len().div_euclid(2))
+        .sum();
+    for impronta in impronte {
+        if contenuto.copertine.len() >= raccolta::MASSIMO_COPERTINE {
+            break;
+        }
+        let Some(byte) = leggi(&impronta).filter(|byte| byte.len() <= raccolta::COPERTINA_MASSIMA)
+        else {
+            continue;
+        };
+        // Una che non ci sta si salta, e si prova la successiva: una più
+        // piccola può starci ancora.
+        if in_tutto.saturating_add(byte.len()) > raccolta::COPERTINE_IN_TUTTO {
+            continue;
+        }
+        in_tutto = in_tutto.saturating_add(byte.len());
+        contenuto
+            .copertine
+            .insert(impronta, raccolta::in_esadecimale(&byte));
+    }
+}
+
 fn ascolti_di(
     connection: &Connection,
     dispositivo: &str,
@@ -1155,7 +1250,8 @@ fn playlist(connection: &Connection) -> Result<BTreeMap<String, PlaylistSincroni
     let mut sequenze = sequenze_salvate(connection)?;
     let mut statement = connection
         .prepare(
-            "SELECT playlist_key, name, description, created_at, updated_at, is_smart, rules
+            "SELECT playlist_key, name, description, created_at, updated_at, is_smart, rules,
+                    cartella, cover_art_hash
                FROM playlists",
         )
         .map_err(|err| db_error("playlist da pubblicare", &err))?;
@@ -1172,6 +1268,9 @@ fn playlist(connection: &Connection) -> Result<BTreeMap<String, PlaylistSincroni
                     smart: smart != 0,
                     regole: row.get(6)?,
                     sequenza: Sequenza::vuota(),
+                    cartella: row.get(7)?,
+                    copertina: row.get(8)?,
+                    senza_raccolta: false,
                 },
             ))
         })
@@ -1719,6 +1818,9 @@ pub struct Cambiamenti {
     pub cartelle_di_rete: usize,
     /// Dispositivi visti in questa passata.
     pub dispositivi: usize,
+    /// Cartelle di playlist e voci fissate arrivate da fuori.
+    #[serde(default)]
+    pub raccolta: usize,
 }
 
 impl Cambiamenti {
@@ -1732,6 +1834,7 @@ impl Cambiamenti {
             && self.playlist == 0
             && self.playlist_tolte == 0
             && self.cartelle == 0
+            && self.raccolta == 0
     }
 }
 
@@ -1864,8 +1967,11 @@ pub fn applica_in(
     };
     applica_ultimi(tx, fuso)?;
     applica_lapidi(tx, fuso)?;
+    // Le cartelle prima delle playlist che ci stanno dentro.
+    cambiamenti.raccolta = applica_cartelle_playlist(tx, fuso)?;
     cambiamenti.playlist_tolte = togli_playlist(tx, fuso)?;
     cambiamenti.playlist = applica_playlist(tx, fuso)?;
+    cambiamenti.raccolta += applica_fissati(tx, fuso)?;
     // Le sequenze sono appena cambiate (o sono state tolte), e con loro i brani
     // che nominano senza che qui ci siano: vedi [`CHIAVE_BRANI_ASSENTI`]. Nella
     // stessa transazione, perché il piano di un profilo che si abbandona non
@@ -2059,9 +2165,12 @@ fn togli_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError> 
     if fuso.lapidi.playlist.is_empty() {
         return Ok(0);
     }
+    // `RETURNING`: la data di creazione serve a riconoscere un rinomino (vedi
+    // [`segui_lo_scarica`]).
     let mut cancella = tx
         .prepare(
-            "DELETE FROM playlists WHERE playlist_key = ?1 AND updated_at <= ?2 AND is_smart = 0",
+            "DELETE FROM playlists WHERE playlist_key = ?1 AND updated_at <= ?2 AND is_smart = 0
+             RETURNING created_at",
         )
         .map_err(|err| db_error("playlist cancellate", &err))?;
     let mut sgombera = tx
@@ -2075,17 +2184,72 @@ fn togli_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError> 
         if fuso.playlist.contains_key(chiave) {
             continue;
         }
-        let via = cancella
-            .execute(rusqlite::params![chiave, quando])
+        let creata_at: Option<i64> = cancella
+            .query_row(rusqlite::params![chiave, quando], |r| r.get(0))
+            .optional()
             .map_err(|err| db_error("playlist cancellate", &err))?;
-        if via > 0 {
+        if let Some(creata_at) = creata_at {
             sgombera
                 .execute([chiave])
                 .map_err(|err| db_error("playlist cancellate", &err))?;
+            segui_lo_scarica(tx, fuso, chiave, creata_at)?;
             tolte += 1;
         }
     }
     Ok(tolte)
+}
+
+/// «Scarica» di una playlist che un altro dispositivo ha tolto.
+///
+/// # Un rinomino arriva come una lapide e una playlist nuova
+///
+/// La chiave di una playlist è il suo nome, e chi la rinomina scrive la lapide
+/// del nome vecchio e pubblica la playlist col nome nuovo
+/// (`playlists::rinomina_in`). Qui le due cose arrivano insieme, e «Scarica» —
+/// che non viaggia: è di questo dispositivo — restava sulla chiave vecchia. Al
+/// giro dopo i file scesi per lei non stavano più in nessuna raccolta e se ne
+/// andavano, e la playlist rinominata non scendeva.
+///
+/// Il rinomino tiene la riga, quindi la data di creazione: se fra le playlist
+/// fuse ce n'è **una sola** che qui ancora non c'è, non intelligente e con la
+/// stessa data di creazione, è lei, e «Scarica» passa a lei come passa in un
+/// rinomino fatto qui. Altrimenti la playlist è stata cancellata davvero, e
+/// «Scarica» se ne va con lei, come in una cancellazione fatta qui: una
+/// playlist nuova con lo stesso nome non deve scendere da sola.
+///
+/// Si chiama prima di [`applica_playlist`], quindi «che qui non c'è» vuol dire
+/// che arriva adesso: una playlist di qui creata nello stesso millisecondo non
+/// è un'erede.
+fn segui_lo_scarica(
+    tx: &Transaction<'_>,
+    fuso: &Fuso,
+    chiave: &str,
+    creata_at: i64,
+) -> Result<(), AppError> {
+    let cosa = "«Scarica» di una playlist tolta";
+    let mut c_e_qui = tx
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM playlists WHERE playlist_key = ?1)")
+        .map_err(|err| db_error(cosa, &err))?;
+    let mut eredi: Vec<&str> = Vec::new();
+    for (altra, playlist) in &fuso.playlist {
+        if creata_at == 0
+            || altra.as_str() == chiave
+            || playlist.smart
+            || playlist.creata_at != creata_at
+        {
+            continue;
+        }
+        let gia_qui: bool = c_e_qui
+            .query_row([altra], |r| r.get(0))
+            .map_err(|err| db_error(cosa, &err))?;
+        if !gia_qui {
+            eredi.push(altra);
+        }
+    }
+    match eredi.as_slice() {
+        [erede] => crate::scaricati::sposta(tx, "playlist", chiave, erede),
+        _ => crate::scaricati::togli(tx, "playlist", chiave).map(|_| ()),
+    }
 }
 
 /// Le playlist: la riga, la sequenza, e l'appartenenza compattata.
@@ -2096,8 +2260,9 @@ fn applica_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError
     let mut inserisci = tx
         .prepare(
             "INSERT INTO playlists
-                 (playlist_key, name, description, created_at, updated_at, is_smart, rules)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 (playlist_key, name, description, created_at, updated_at, is_smart, rules,
+                  cartella, cover_art_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(playlist_key) DO UPDATE SET
                  name        = excluded.name,
                  description = excluded.description,
@@ -2107,8 +2272,18 @@ fn applica_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError
                  created_at  = min(playlists.created_at, excluded.created_at),
                  updated_at  = max(playlists.updated_at, excluded.updated_at),
                  is_smart    = excluded.is_smart,
-                 rules       = excluded.rules",
+                 rules       = excluded.rules,
+                 cartella    = excluded.cartella,
+                 cover_art_hash = excluded.cover_art_hash",
         )
+        .map_err(|err| db_error("playlist ricevute", &err))?;
+    // La copertina si scrive solo se qui c'è: `cover_art_hash` ha una chiave
+    // esterna, e un'impronta i cui byte non sono arrivati farebbe cadere
+    // l'intera transazione. Chi sincronizza salva i byte prima di applicare
+    // (`CoverStore::salva_estranea`); se non ci sono, la playlist arriva senza,
+    // e la copertina alla passata in cui arrivano.
+    let mut copertina_presente = tx
+        .prepare("SELECT 1 FROM cover_art WHERE hash = ?1")
         .map_err(|err| db_error("playlist ricevute", &err))?;
     let mut identifica = tx
         .prepare("SELECT id FROM playlists WHERE playlist_key = ?1")
@@ -2142,6 +2317,20 @@ fn applica_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError
     let mut scritte = 0;
     for (chiave, playlist) in &fuso.playlist {
         let locale = locali.get(chiave);
+        // La cartella è una chiave e basta: se qui non porta a una cartella
+        // viva vale la radice, ma si tiene com'è, perché la cartella può
+        // arrivare dopo. Solo una chiave che non può esserlo si lascia fuori.
+        let cartella = playlist
+            .cartella
+            .as_deref()
+            .filter(|cartella| !cartella.is_empty() && cartella.len() <= 64);
+        let copertina = match playlist.copertina.as_deref() {
+            Some(impronta) => copertina_presente
+                .exists([impronta])
+                .map_err(|err| db_error("playlist ricevute", &err))?
+                .then_some(impronta),
+            None => None,
+        };
         // La riga resterebbe com'è: stessi campi, e la data di creazione e
         // quella di modifica che l'upsert terrebbe (la minima e la massima).
         let riga_uguale = locale.is_some_and(|qui| {
@@ -2151,6 +2340,8 @@ fn applica_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError
                 && qui.at >= playlist.at
                 && qui.smart == playlist.smart
                 && qui.regole == playlist.regole
+                && qui.cartella.as_deref() == cartella
+                && qui.copertina.as_deref() == copertina
         });
         if !riga_uguale {
             inserisci
@@ -2162,6 +2353,8 @@ fn applica_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError
                     playlist.at,
                     i64::from(playlist.smart),
                     playlist.regole,
+                    cartella,
+                    copertina,
                 ])
                 .map_err(|err| db_error("playlist ricevute", &err))?;
         }
@@ -2253,6 +2446,96 @@ fn applica_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError
                 .execute(rusqlite::params![id, track_id, posizione])
                 .map_err(|err| db_error("playlist ricevute", &err))?;
         }
+    }
+    Ok(scritte)
+}
+
+/// Le cartelle di playlist, con la regola della fusione: vince la più recente,
+/// e a parità quella viva, poi il nome più grande (vedi
+/// [`CartellaDiPlaylist`]).
+///
+/// La regola sta nella query e non solo nel fuso: fra la lettura del documento
+/// e questa scrittura la passata è stata in rete, e una cartella creata o
+/// rinominata qui in quel tempo è più nuova del fuso. Scrivere il fuso com'è
+/// la riporterebbe indietro.
+fn applica_cartelle_playlist(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError> {
+    if fuso.cartelle_playlist.is_empty() {
+        return Ok(0);
+    }
+    let mut scrivi = tx
+        .prepare(
+            "INSERT INTO playlist_cartelle (chiave, nome, at_ms, tolta) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(chiave) DO UPDATE SET
+                 nome = excluded.nome, at_ms = excluded.at_ms, tolta = excluded.tolta
+              WHERE excluded.at_ms > playlist_cartelle.at_ms
+                 OR (excluded.at_ms = playlist_cartelle.at_ms
+                     AND (excluded.tolta < playlist_cartelle.tolta
+                          OR (excluded.tolta = playlist_cartelle.tolta
+                              AND excluded.nome > playlist_cartelle.nome)))",
+        )
+        .map_err(|err| db_error("cartelle di playlist ricevute", &err))?;
+    let mut scritte = 0;
+    for (chiave, cartella) in &fuso.cartelle_playlist {
+        // Il `CHECK` della tabella: una chiave fuori misura cadrebbe con tutta
+        // la transazione.
+        if chiave.is_empty() || chiave.len() > 64 {
+            continue;
+        }
+        scritte += scrivi
+            .execute(rusqlite::params![
+                chiave,
+                cartella.nome,
+                cartella.at,
+                i64::from(cartella.tolta)
+            ])
+            .map_err(|err| db_error("cartelle di playlist ricevute", &err))?;
+    }
+    Ok(scritte)
+}
+
+/// I tipi di voce che si possono fissare: quelli del `CHECK` di
+/// `raccolta_fissati`. Un tipo nuovo, arrivato da una versione futura, si
+/// salta invece di far cadere la transazione.
+pub(crate) const TIPI_FISSABILI: [&str; 5] = [
+    "playlist",
+    "cartella_playlist",
+    "album",
+    "artista",
+    "preferiti",
+];
+
+/// Le voci fissate, con la regola dell'interruttore: vince la più recente, e a
+/// parità la fissata. Nella query, per la stessa ragione delle cartelle.
+fn applica_fissati(tx: &Transaction<'_>, fuso: &Fuso) -> Result<usize, AppError> {
+    if fuso.fissati.is_empty() {
+        return Ok(0);
+    }
+    let mut scrivi = tx
+        .prepare(
+            "INSERT INTO raccolta_fissati (tipo, chiave, fissato, at_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(tipo, chiave) DO UPDATE SET
+                 fissato = excluded.fissato, at_ms = excluded.at_ms
+              WHERE excluded.at_ms > raccolta_fissati.at_ms
+                 OR (excluded.at_ms = raccolta_fissati.at_ms
+                     AND excluded.fissato > raccolta_fissati.fissato)",
+        )
+        .map_err(|err| db_error("voci fissate ricevute", &err))?;
+    let mut scritte = 0;
+    for (voce, stato) in &fuso.fissati {
+        let Some((tipo, chiave)) = raccolta::tipo_e_chiave(voce) else {
+            continue;
+        };
+        if !TIPI_FISSABILI.contains(&tipo) {
+            continue;
+        }
+        scritte += scrivi
+            .execute(rusqlite::params![
+                tipo,
+                chiave,
+                i64::from(stato.on),
+                stato.at
+            ])
+            .map_err(|err| db_error("voci fissate ricevute", &err))?;
     }
     Ok(scritte)
 }
@@ -4566,6 +4849,9 @@ mod prove {
                     smart: false,
                     regole: None,
                     sequenza: Sequenza::dalla_lista("computer", &brani),
+                    cartella: None,
+                    copertina: None,
+                    senza_raccolta: false,
                 },
             );
         }
@@ -5991,6 +6277,297 @@ mod prove {
             "MISURA memoria: {} byte di JSON (solo vive: {} byte)",
             json.len(),
             serde_json::to_string(&vive).expect("json").len()
+        );
+    }
+
+    // ── la raccolta: cartelle, fissati, copertine (044) ─────────────────────
+
+    /// Il documento di un dispositivo, allineato adesso.
+    fn documento_raccolta(connection: &mut Connection, chi: &str, adesso: i64) -> Documento {
+        allinea(connection, chi, adesso).expect("allineamento");
+        let mio = contenuto(connection, chi, BTreeMap::new(), BTreeMap::new()).expect("contenuto");
+        Documento::nuovo(chi, mio, adesso)
+    }
+
+    fn id_di(connection: &Connection, chiave: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT id FROM playlists WHERE playlist_key = ?1",
+                [chiave],
+                |row| row.get(0),
+            )
+            .expect("playlist")
+    }
+
+    fn fissati_visibili(connection: &Connection) -> Vec<String> {
+        crate::raccolta::fissati(connection)
+            .expect("fissati")
+            .into_iter()
+            .map(|voce| format!("{}:{}", voce.tipo, voce.chiave))
+            .collect()
+    }
+
+    const IMPRONTA: &str = "ab0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd";
+
+    fn copertina_registrata(connection: &Connection) {
+        connection
+            .execute(
+                "INSERT INTO cover_art (hash, mime_type, source, created_at)
+                 VALUES (?1, 'image/jpeg', 'manual', 1)",
+                [IMPRONTA],
+            )
+            .expect("copertina");
+    }
+
+    #[test]
+    fn cartella_fissato_e_copertina_arrivano_su_un_altro_dispositivo() {
+        let mut computer = libreria();
+        playlist_con(&computer, "sera", &[1, 2]);
+        let sera = id_di(&computer, "sera");
+        crate::raccolta::crea_cartella(&computer, "k1", "Viaggi").expect("cartella");
+        crate::raccolta::sposta_playlist(&computer, sera, Some("k1")).expect("sposta");
+        crate::raccolta::fissa(&mut computer, "playlist", "sera").expect("fissa");
+        copertina_registrata(&computer);
+        computer
+            .execute(
+                "UPDATE playlists SET cover_art_hash = ?1, updated_at = updated_at + 1 WHERE id = ?2",
+                rusqlite::params![IMPRONTA, sera],
+            )
+            .expect("copertina della playlist");
+
+        let mut telefono = libreria();
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 10_000),
+            documento_raccolta(&mut telefono, "telefono", 10_000),
+        ]);
+        let cambiamenti = applica(&mut telefono, &fuso, 10_000).expect("applicazione");
+        assert!(cambiamenti.raccolta >= 2, "{cambiamenti:?}");
+        let arrivata =
+            crate::playlists::uno(&telefono, id_di(&telefono, "sera")).expect("arrivata");
+        assert_eq!(arrivata.cartella.as_deref(), Some("k1"));
+        // I byte della copertina non ci sono ancora: la playlist arriva senza,
+        // e la transazione non cade per la chiave esterna.
+        assert_eq!(arrivata.cover_art_hash, None);
+        assert_eq!(
+            crate::raccolta::cartelle(&telefono).expect("cartelle")[0].nome,
+            "Viaggi"
+        );
+        assert_eq!(fissati_visibili(&telefono), ["playlist:sera", "preferiti:"]);
+        // Finché i byte non arrivano, le passate dopo non riscrivono niente:
+        // una copertina che manca non è una playlist cambiata a ogni giro.
+        let di_nuovo = applica(&mut telefono, &fuso, 10_500).expect("di nuovo senza byte");
+        assert_eq!(
+            (di_nuovo.playlist, di_nuovo.raccolta),
+            (0, 0),
+            "{di_nuovo:?}"
+        );
+
+        // Arrivati i byte, la passata dopo la mette.
+        copertina_registrata(&telefono);
+        applica(&mut telefono, &fuso, 11_000).expect("di nuovo");
+        let arrivata =
+            crate::playlists::uno(&telefono, id_di(&telefono, "sera")).expect("arrivata");
+        assert_eq!(arrivata.cover_art_hash.as_deref(), Some(IMPRONTA));
+        // E il telefono ripubblica cartella e copertina: non le toglie.
+        let suo =
+            contenuto(&telefono, "telefono", BTreeMap::new(), BTreeMap::new()).expect("contenuto");
+        let sua = suo.playlist.get("sera").expect("la playlist");
+        assert_eq!(sua.cartella.as_deref(), Some("k1"));
+        assert_eq!(sua.copertina.as_deref(), Some(IMPRONTA));
+    }
+
+    #[test]
+    fn una_playlist_fissata_rinominata_arriva_fissata_col_nome_nuovo() {
+        let mut computer = libreria();
+        playlist_con(&computer, "sera", &[1]);
+        crate::raccolta::fissa(&mut computer, "playlist", "sera").expect("fissa");
+        let mut telefono = libreria();
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 10_000),
+            documento_raccolta(&mut telefono, "telefono", 10_000),
+        ]);
+        applica(&mut telefono, &fuso, 10_000).expect("prima passata");
+        assert_eq!(fissati_visibili(&telefono), ["playlist:sera", "preferiti:"]);
+
+        let rinominata =
+            crate::playlists::rename(&computer, id_di(&computer, "sera"), "Sera estate")
+                .expect("rinominata");
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 20_000),
+            documento_raccolta(&mut telefono, "telefono", 20_000),
+        ]);
+        applica(&mut telefono, &fuso, 20_000).expect("seconda passata");
+        assert_eq!(
+            fissati_visibili(&telefono),
+            [
+                format!("playlist:{}", rinominata.key),
+                "preferiti:".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn una_playlist_scaricata_rinominata_altrove_resta_scaricata_col_nome_nuovo() {
+        let mut computer = libreria();
+        playlist_con(&computer, "sera", &[1]);
+        // Un'altra playlist nata nello stesso millisecondo, che il telefono ha
+        // già: non è un'erede.
+        playlist_con(&computer, "mattina", &[2]);
+        let mut telefono = libreria();
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 10_000),
+            documento_raccolta(&mut telefono, "telefono", 10_000),
+        ]);
+        applica(&mut telefono, &fuso, 10_000).expect("prima passata");
+        crate::scaricati::accendi(&telefono, "playlist", "sera", 10_500).expect("scarica");
+
+        let rinominata =
+            crate::playlists::rename(&computer, id_di(&computer, "sera"), "Sera estate")
+                .expect("rinominata");
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 20_000),
+            documento_raccolta(&mut telefono, "telefono", 20_000),
+        ]);
+        applica(&mut telefono, &fuso, 20_000).expect("seconda passata");
+        let scaricate: Vec<String> = crate::scaricati::scaricate(&telefono)
+            .expect("scaricate")
+            .into_iter()
+            .map(|r| format!("{}:{}", r.tipo, r.chiave))
+            .collect();
+        assert_eq!(scaricate, [format!("playlist:{}", rinominata.key)]);
+    }
+
+    #[test]
+    fn una_playlist_scaricata_cancellata_altrove_non_resta_scaricata() {
+        let mut computer = libreria();
+        playlist_con(&computer, "sera", &[1]);
+        let mut telefono = libreria();
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 10_000),
+            documento_raccolta(&mut telefono, "telefono", 10_000),
+        ]);
+        applica(&mut telefono, &fuso, 10_000).expect("prima passata");
+        crate::scaricati::accendi(&telefono, "playlist", "sera", 10_500).expect("scarica");
+
+        let sera = id_di(&computer, "sera");
+        crate::playlists::delete(&mut computer, sera).expect("cancellata");
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 20_000),
+            documento_raccolta(&mut telefono, "telefono", 20_000),
+        ]);
+        applica(&mut telefono, &fuso, 20_000).expect("seconda passata");
+        // Una nuova con lo stesso nome non scenderebbe da sola.
+        assert!(
+            crate::scaricati::scaricate(&telefono)
+                .expect("scaricate")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn i_preferiti_sfissati_altrove_non_tornano_su_un_dispositivo_appena_aggiornato() {
+        let mut computer = libreria();
+        crate::raccolta::sfissa(&computer, "preferiti", "").expect("sfissa");
+        let mut telefono = libreria();
+        let fuso = fondi(&[
+            documento_raccolta(&mut computer, "computer", 10_000),
+            documento_raccolta(&mut telefono, "telefono", 10_000),
+        ]);
+        applica(&mut telefono, &fuso, 10_000).expect("applicazione");
+        applica(&mut computer, &fuso, 10_000).expect("applicazione");
+        assert!(fissati_visibili(&telefono).is_empty());
+        assert!(fissati_visibili(&computer).is_empty());
+    }
+
+    #[test]
+    fn una_cartella_rinominata_qui_durante_la_passata_non_torna_indietro() {
+        // Il fuso è più vecchio di quel che è successo qui mentre la passata
+        // era in rete: la scrittura segue la regola della fusione, e non lo
+        // riporta indietro.
+        let mut computer = libreria();
+        crate::raccolta::crea_cartella(&computer, "k1", "Viaggi").expect("cartella");
+        let fuso = fondi(&[documento_raccolta(&mut computer, "computer", 10_000)]);
+        computer
+            .execute(
+                "UPDATE playlist_cartelle SET nome = 'Viaggi 2026', at_ms = at_ms + 5",
+                [],
+            )
+            .expect("rinominata durante la passata");
+        applica(&mut computer, &fuso, 10_000).expect("applicazione");
+        assert_eq!(
+            crate::raccolta::cartelle(&computer).expect("cartelle")[0].nome,
+            "Viaggi 2026"
+        );
+    }
+
+    #[test]
+    fn le_copertine_si_aggiungono_al_documento_entro_il_tetto() {
+        let mut contenuto = Contenuto::default();
+        let mut playlist = PlaylistSincronizzata {
+            nome: "sera".to_owned(),
+            copertina: Some(IMPRONTA.to_owned()),
+            ..PlaylistSincronizzata::default()
+        };
+        contenuto
+            .playlist
+            .insert("sera".to_owned(), playlist.clone());
+        playlist.copertina = Some("cd".repeat(32));
+        contenuto.playlist.insert("grande".to_owned(), playlist);
+        aggiungi_le_copertine(&mut contenuto, |impronta| {
+            Some(if impronta == IMPRONTA {
+                vec![0xff, 0xd8]
+            } else {
+                vec![0; raccolta::COPERTINA_MASSIMA + 1]
+            })
+        });
+        assert_eq!(
+            contenuto
+                .copertine
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [IMPRONTA]
+        );
+        assert_eq!(
+            contenuto.copertine.get(IMPRONTA).map(String::as_str),
+            Some("ffd8")
+        );
+    }
+
+    #[test]
+    fn le_copertine_in_tutto_non_superano_il_tetto_del_documento() {
+        let mut contenuto = Contenuto::default();
+        // Abbastanza copertine al massimo del loro peso da superare il tetto
+        // complessivo più volte.
+        let quante = raccolta::COPERTINE_IN_TUTTO.div_euclid(raccolta::COPERTINA_MASSIMA) * 3;
+        for indice in 0..quante {
+            let impronta = format!("{indice:064x}");
+            contenuto.playlist.insert(
+                format!("p{indice}"),
+                PlaylistSincronizzata {
+                    nome: format!("p{indice}"),
+                    copertina: Some(impronta),
+                    ..PlaylistSincronizzata::default()
+                },
+            );
+        }
+        aggiungi_le_copertine(&mut contenuto, |_| {
+            Some(vec![7; raccolta::COPERTINA_MASSIMA])
+        });
+        let byte: usize = contenuto
+            .copertine
+            .values()
+            .map(|testo| testo.len().div_euclid(2))
+            .sum();
+        assert!(byte <= raccolta::COPERTINE_IN_TUTTO, "{byte}");
+        assert!(!contenuto.copertine.is_empty());
+        // E il documento che ne esce si legge ancora.
+        let documento = Documento::nuovo("qui", contenuto, 1);
+        let byte_scritti = rymembra_sync::documento::serializza(&documento).expect("scritto");
+        let letto = rymembra_sync::documento::interpreta(&byte_scritti).expect("letto");
+        assert_eq!(
+            letto.content.copertine.len(),
+            documento.content.copertine.len()
         );
     }
 }

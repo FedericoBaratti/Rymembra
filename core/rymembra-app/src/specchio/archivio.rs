@@ -83,7 +83,7 @@ use super::convalida::MAX_RIGHE_PER_DISPOSITIVO;
 use super::doppioni::{Qualita, RigaDoppione, identita_album, scegli};
 use super::{PREFISSO, SORGENTE, percorso};
 use crate::library::condivisa::{
-    BranoCatalogo, ID_PER_SECCHIO, RiassuntoCatalogo, SecchioCatalogo,
+    BranoCatalogo, ID_PER_SECCHIO, RiassuntoCatalogo, SecchioCatalogo, VolumeCatalogo,
 };
 use crate::library::{Toccati, db_error, ricostruisci_aggregati};
 
@@ -171,9 +171,10 @@ pub fn stato(connection: &Connection, dispositivo: &str) -> Result<StatoDisposit
         .map_err(|err| db_error(cosa, &err))?;
     let righe = secchi
         .query_map([dispositivo], |r| {
+            let impronta: String = r.get(2)?;
             Ok((
                 r.get::<_, i64>(0)?,
-                (r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
+                (r.get::<_, i64>(1)?, impronta_conservata(&impronta)),
             ))
         })
         .map_err(|err| db_error(cosa, &err))?;
@@ -192,6 +193,31 @@ pub fn stato(connection: &Connection, dispositivo: &str) -> Result<StatoDisposit
     )
     .unwrap_or(0);
     Ok(stato)
+}
+
+/// Il segno di formato davanti all'impronta di un secchio, com'è conservata.
+///
+/// # Perché
+///
+/// Dalla 3.3.1 le righe del catalogo possono portare il volume
+/// ([`VolumeCatalogo`]), e l'impronta di un secchio — la calcola il
+/// proprietario — lo comprende. Un telefono rimasto alla 3.3.0 mentre il PC
+/// passava alla 3.3.1 ha riletto quei secchi senza capire il campo, e ne ha
+/// conservato l'impronta nuova: aggiornato, la troverebbe uguale e non li
+/// rileggerebbe più — il volume dei brani del PC non arriverebbe mai, finché
+/// un ascolto o un tag non cambiassero quel secchio. Un'impronta conservata
+/// senza questo segno vale vuota: il secchio si rilegge **una volta**, e le
+/// righe senza volume non si riscrivono, perché il loro JSON è quello di
+/// prima.
+const FORMATO_DELL_IMPRONTA: &str = "v2:";
+
+/// L'impronta di un secchio com'era conservata, senza il segno di formato:
+/// vuota se il segno manca. Vedi [`FORMATO_DELL_IMPRONTA`].
+fn impronta_conservata(conservata: &str) -> String {
+    conservata
+        .strip_prefix(FORMATO_DELL_IMPRONTA)
+        .map(str::to_owned)
+        .unwrap_or_default()
 }
 
 /// Il riassunto di un altro dispositivo, nei tetti: i secchi malformati —
@@ -481,7 +507,69 @@ fn inserisci(
         ],
     )
     .map_err(|err| db_error(cosa, &err))?;
+    scrivi_il_volume(tx, id, riga.volume.as_ref(), adesso_ms)?;
     Ok(id)
+}
+
+/// Il volume che il proprietario sa di un brano, dove la riproduzione lo legge
+/// già: i tag nelle colonne `replaygain_*` della riga specchio, la misura in
+/// `track_intensita` per il suo id di qui. Una misura di un'altra versione non
+/// si scrive — misura un'altra cosa, e la riproduzione la ignorerebbe —, e
+/// senza misura quella di prima si toglie. Vedi [`VolumeCatalogo`].
+///
+/// Le righe specchio stanno fuori dalla passata del volume di qui
+/// (`crate::intensita`, `FUORI_DALLA_NUVOLA`): niente la sovrascrive, e la
+/// toglie con la riga il `ON DELETE CASCADE` della tabella.
+fn scrivi_il_volume(
+    tx: &Connection,
+    track_id: i64,
+    volume: Option<&VolumeCatalogo>,
+    adesso_ms: i64,
+) -> Result<(), AppError> {
+    let cosa = "volume di una riga specchio";
+    tx.execute(
+        "UPDATE tracks SET replaygain_track_db = ?2, replaygain_album_db = ?3 WHERE id = ?1",
+        params![
+            track_id,
+            volume.and_then(|v| v.tag_brano_db),
+            volume.and_then(|v| v.tag_album_db)
+        ],
+    )
+    .map_err(|err| db_error(cosa, &err))?;
+    let misura = volume.and_then(|v| match (v.versione, v.lufs, v.picco) {
+        (Some(versione), Some(lufs), Some(picco))
+            if versione == rymembra_play::intensita::VERSIONE =>
+        {
+            Some((lufs, picco, v.durata_ms))
+        }
+        _ => None,
+    });
+    match misura {
+        Some((lufs, picco, durata_ms)) => tx.execute(
+            "INSERT INTO track_intensita
+               (track_id, versione, lufs, picco, durata_ms, esito, tentato_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(track_id) DO UPDATE SET
+               versione = excluded.versione, lufs = excluded.lufs, picco = excluded.picco,
+               durata_ms = excluded.durata_ms, esito = excluded.esito,
+               tentato_at = excluded.tentato_at",
+            params![
+                track_id,
+                i64::from(rymembra_play::intensita::VERSIONE),
+                lufs,
+                picco,
+                durata_ms,
+                crate::intensita::OK,
+                adesso_ms
+            ],
+        ),
+        None => tx.execute(
+            "DELETE FROM track_intensita WHERE track_id = ?1",
+            params![track_id],
+        ),
+    }
+    .map_err(|err| db_error(cosa, &err))?;
+    Ok(())
 }
 
 /// La riga di `track_id` come la manda adesso il proprietario decide una scelta di
@@ -669,6 +757,7 @@ fn aggiorna(
         ],
     )
     .map_err(|err| db_error(cosa, &err))?;
+    scrivi_il_volume(tx, track_id, riga.volume.as_ref(), adesso_ms)?;
     Ok(cambia)
 }
 
@@ -839,7 +928,7 @@ impl Giro {
                 self.dispositivo,
                 secchio.da_id,
                 secchio.a_id,
-                secchio.impronta
+                format!("{FORMATO_DELL_IMPRONTA}{}", secchio.impronta)
             ],
         )
         .map_err(|err| db_error("secchio del catalogo", &err))?;
@@ -2136,6 +2225,9 @@ pub(crate) fn riallinea_le_chiavi_d_album(
         }
     }
     let mut da_cambiare: Vec<(i64, String)> = Vec::new();
+    // Le chiavi che si lasciano e quelle che si prendono: «Scarica» su un disco
+    // le segue (`scaricati::segui_le_chiavi_d_album`).
+    let mut spostate: BTreeSet<(String, String)> = BTreeSet::new();
     for righe in per_identita.values() {
         if !righe.iter().any(|r| r.dispositivo.is_some()) {
             // Solo righe di qui: due cartelle con lo stesso disco restano due
@@ -2176,6 +2268,7 @@ pub(crate) fn riallinea_le_chiavi_d_album(
             // stesso proprietario: i suoi dischi non si fondono fra loro.
             if r.chiave != canonica && di_chi != Some(suo) {
                 da_cambiare.push((r.id, canonica.to_owned()));
+                spostate.insert((r.chiave.clone(), canonica.to_owned()));
             }
         }
     }
@@ -2195,6 +2288,10 @@ pub(crate) fn riallinea_le_chiavi_d_album(
                 .map_err(|err| db_error(cosa, &err))?;
         }
     }
+    // Nella stessa transazione, come una playlist rinominata: senza, un disco
+    // scaricato perderebbe «Scarica» appena arriva la sua prima copia di qui, e i
+    // file scesi se ne andrebbero al giro dopo.
+    crate::scaricati::segui_le_chiavi_d_album(tx, &spostate)?;
     toccati.segna_brani(tx, &ids)?;
     Ok(da_cambiare.len())
 }
@@ -3590,5 +3687,125 @@ mod prove {
         );
         assert_eq!(stato(&c, &pc).unwrap(), StatoDispositivo::default());
         assert_eq!(n(&c, "SELECT COUNT(*) FROM lontano_brani"), 0);
+    }
+
+    /// L'id di qui della riga specchio di `id_remoto`.
+    fn id_di_qui(c: &Connection, pc: &str, id_remoto: i64) -> i64 {
+        c.query_row(
+            "SELECT id FROM tracks WHERE path = ?1",
+            [percorso(pc, id_remoto)],
+            |r| r.get(0),
+        )
+        .expect("la riga specchio c'è")
+    }
+
+    fn con_volume(id: i64, volume: VolumeCatalogo) -> BranoCatalogo {
+        BranoCatalogo {
+            volume: Some(volume),
+            ..riga(id)
+        }
+    }
+
+    /// Il volume che il proprietario sa arriva dove la riproduzione lo legge:
+    /// un brano del PC suonato qui ha il suo guadagno, senza misurarlo qui.
+    #[test]
+    fn il_volume_del_proprietario_arriva_alla_riproduzione() {
+        let c = libreria();
+        let pc = chiave(PC);
+        let versione = rymembra_play::intensita::VERSIONE;
+        let misurato = VolumeCatalogo {
+            versione: Some(versione),
+            lufs: Some(-8.0),
+            picco: Some(0.9),
+            durata_ms: Some(200_000),
+            ..VolumeCatalogo::default()
+        };
+        let col_tag = VolumeCatalogo {
+            tag_brano_db: Some(-4.5),
+            tag_album_db: Some(-5.0),
+            ..misurato
+        };
+        giro(
+            &c,
+            &pc,
+            &[con_volume(1, misurato), con_volume(2, col_tag), riga(3)],
+            ADESSO,
+        );
+
+        let scheda = |id_remoto: i64| {
+            crate::playback::scheda_sorgente(&c, id_di_qui(&c, &pc, id_remoto)).expect("scheda")
+        };
+        // Solo la misura: il guadagno è quello che la misura dice, col picco.
+        let uno = scheda(1);
+        let atteso = rymembra_play::intensita::guadagno_db(-8.0);
+        assert!(
+            uno.replaygain_db
+                .is_some_and(|g| (g - f64::from(atteso)).abs() < 1e-3),
+            "{:?}",
+            uno.replaygain_db
+        );
+        assert_eq!(uno.picco, Some(0.9));
+        // Col tag: vince il tag, come per un file di qui.
+        assert_eq!(scheda(2).replaygain_db, Some(-4.5));
+        // Senza volume: niente, come prima.
+        assert_eq!(scheda(3).replaygain_db, None);
+
+        // Il proprietario non lo sa più (rimisura in corso, un'altra
+        // versione): quel che c'era si toglie.
+        let altra = VolumeCatalogo {
+            versione: Some(versione.wrapping_add(1)),
+            ..misurato
+        };
+        giro(
+            &c,
+            &pc,
+            &[con_volume(1, altra), riga(2), riga(3)],
+            ADESSO + 1,
+        );
+        assert_eq!(scheda(1).replaygain_db, None);
+        assert_eq!(scheda(2).replaygain_db, None);
+        assert_eq!(
+            n(&c, "SELECT COUNT(*) FROM track_intensita"),
+            0,
+            "le misure del proprietario se ne vanno con lui"
+        );
+    }
+
+    /// Un secchio conservato senza il segno di formato — da una versione che
+    /// il volume non lo conosceva — si rilegge una volta, e poi non più.
+    #[test]
+    fn un_impronta_conservata_senza_segno_fa_rileggere_il_secchio_una_volta() {
+        let c = libreria();
+        let pc = chiave(PC);
+        giro(&c, &pc, &[riga(1), riga(2)], ADESSO);
+        let conservata: String = c
+            .query_row("SELECT impronta FROM lontano_secchi", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            conservata.starts_with(FORMATO_DELL_IMPRONTA),
+            "{conservata}"
+        );
+        let letto = stato(&c, &pc).unwrap();
+        let (_, impronta) = letto.secchi.get(&0).expect("il secchio");
+        assert_eq!(
+            format!("{FORMATO_DELL_IMPRONTA}{impronta}"),
+            conservata,
+            "a chi confronta torna l'impronta del proprietario, senza segno"
+        );
+
+        // Com'era prima della 3.3.1: senza segno.
+        c.execute(
+            "UPDATE lontano_secchi SET impronta = substr(impronta, ?1)",
+            [i64::try_from(FORMATO_DELL_IMPRONTA.len() + 1).unwrap()],
+        )
+        .unwrap();
+        let (_, conti) = giro_con(&c, &pc, &[riga(1), riga(2)], ADESSO + 1);
+        assert_eq!(conti.invariate, 2, "il secchio si rilegge, le righe no");
+        let (_, conti) = giro_con(&c, &pc, &[riga(1), riga(2)], ADESSO + 2);
+        assert_eq!(
+            conti.invariate + conti.aggiornate + conti.inserite,
+            0,
+            "la seconda volta non si rilegge niente"
+        );
     }
 }

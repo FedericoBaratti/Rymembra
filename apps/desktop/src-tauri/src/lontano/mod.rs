@@ -12,6 +12,8 @@
 //! - [`specchio`]: la libreria unica — il catalogo degli altri dispositivi come
 //!   righe di `tracks`, la posta in uscita, le copertine prese pigramente.
 //! - [`identita`]: la chiave di questo dispositivo, nel portachiavi.
+//! - [`connect`]: il lettore degli altri dispositivi, comandato da qui, e la
+//!   musica spostata da uno all'altro.
 //!
 //! # Collegarsi
 //!
@@ -35,11 +37,14 @@
 //! la sua causa: può contenere un indirizzo. Il diario ha già quel che serve,
 //! dagli eventi del nodo.
 
+pub(crate) mod cache;
+pub(crate) mod connect;
 mod filo;
 mod identita;
 pub(crate) mod insieme;
 mod ipc;
 mod ospite;
+pub(crate) mod scaricati;
 pub(crate) mod scarico;
 mod servizio;
 pub(crate) mod sfoglia;
@@ -62,6 +67,7 @@ use crate::stato::adesso_ms;
 use filo::{Comune, Modifica, Posta, leggi_a_parte, prendi, scrivi_in_libreria};
 
 pub use ipc::{InvitoIpc, LinkIpc, StatoLontanoIpc};
+pub(crate) use servizio::{copia_per_insieme, prepara_copia_per_insieme};
 pub(crate) use sfoglia::rete_a_consumo;
 pub(crate) use sfoglia::{ConLaPagina, ascolto_in_fila, ripulisci_le_copertine_di_prima};
 pub(crate) use specchio::{
@@ -143,6 +149,26 @@ pub fn ferma(app: &impl ComeNucleo) {
     filo::scrivi_prima_di_uscire(app, &stato.comune);
 }
 
+/// Il dispositivo collegato `chiave` (la sua chiave del collegamento) ha
+/// dichiarato la capacità `sigla`?
+///
+/// `None` quando non lo si sa: non si è presentato — spento, irraggiungibile da
+/// qui — o il collegamento di questo dispositivo è spento. «Ascolta insieme» lo
+/// usa per non aspettare una risposta che una versione di prima non darà: con
+/// `None` prova lo stesso, perché una sessione in casa non passa da qui.
+pub(crate) fn dichiara(app: &Nucleo, chiave: &str, sigla: &str) -> Option<bool> {
+    let stato = app.try_state::<StatoLontano>()?;
+    let presenze = filo::prendi(&stato.comune.presenze);
+    presenze
+        .get(chiave)
+        .or_else(|| {
+            presenze
+                .iter()
+                .find_map(|(sua, presenza)| sua.eq_ignore_ascii_case(chiave).then_some(presenza))
+        })
+        .map(|presenza| presenza.dichiara(sigla))
+}
+
 /// Quel che questo dispositivo dice di sé è cambiato fuori dal filo — «Ascolta
 /// insieme» ha cominciato o smesso di ospitare, si è acceso o spento: lo si
 /// rilegge e lo si annuncia subito, senza aspettare il giro. Non aspetta.
@@ -212,6 +238,8 @@ pub fn cambio_di_rete(app: &impl ComeNucleo) {
     if let Some(stato) = app.try_state::<StatoLontano>() {
         stato.comune.sveglia(Posta::CambioDiRete);
     }
+    // Un brano fermato dalla rete riprova adesso: vedi `riprendi_da_sola`.
+    crate::riproduzione::sveglia_la_ripresa();
 }
 
 /// Il posto del link `rymembra://collega/…` aperto da fuori: **uno solo**, e il
@@ -357,6 +385,48 @@ fn senza_causa_di_rete(err: AppError) -> AppError {
     }
 }
 
+/// Il collegamento visto dal battito di salute delle build di prova
+/// (`sonda`): se il nodo è acceso e, per ogni dispositivo che risponde, la sua
+/// piattaforma e la strada — `diretta` o `relay`, col tempo d'andata e
+/// ritorno. Niente chiavi, indirizzi o nomi: come le righe di
+/// `filo::guarda_le_vie`.
+#[cfg(debug_assertions)]
+pub(crate) fn per_il_battito(app: &Nucleo) -> String {
+    use rymembra_lontano::Via;
+    let Ok(comune) = comune(app) else {
+        return "assente".to_owned();
+    };
+    let Some(nodo) = prendi(&comune.nodo).clone() else {
+        return "spento".to_owned();
+    };
+    let presenti: Vec<(String, String)> = prendi(&comune.presenze)
+        .iter()
+        .map(|(chiave, presenza)| {
+            let piattaforma: String = presenza
+                .piattaforma
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(16)
+                .collect();
+            (chiave.clone(), piattaforma)
+        })
+        .collect();
+    let vie: Vec<String> = presenti
+        .iter()
+        .map(|(chiave, piattaforma)| match nodo.via(chiave) {
+            Some((Via::Diretta, rtt)) => format!("{piattaforma} diretta {}ms", rtt.as_millis()),
+            Some((Via::Relay, rtt)) => format!("{piattaforma} relay {}ms", rtt.as_millis()),
+            None => format!("{piattaforma} senza connessione"),
+        })
+        .collect();
+    format!(
+        "acceso presenti={} in_volo={} vie=[{}]",
+        presenti.len(),
+        comune.in_volo.load(Ordering::Relaxed),
+        vie.join(", ")
+    )
+}
+
 fn comune(app: &Nucleo) -> Result<Arc<Comune>, AppError> {
     app.try_state::<StatoLontano>()
         .map(|stato| Arc::clone(&stato.comune))
@@ -476,6 +546,39 @@ pub async fn lontano_dati_mobili(app: Nucleo, scelta: DatiMobili) -> Esito<Stato
     in_disparte(move || {
         scrivi_in_libreria(&app, |c| dispositivi::scegli_dati_mobili(c, scelta))?;
         rileggi_e_aspetta(&app)
+    })
+    .await
+}
+
+/// «Qualità in streaming»: il livello sul Wi-Fi e quello sui dati mobili. Lo
+/// decide chi ascolta, quindi c'è su ogni piattaforma; il nodo non riparte, e
+/// vale dal prossimo brano che si apre.
+#[tauri::command]
+pub async fn lontano_qualita(app: Nucleo, qualita: dispositivi::Qualita) -> Esito<StatoLontanoIpc> {
+    in_disparte(move || {
+        scrivi_in_libreria(&app, |c| dispositivi::scegli_qualita(c, qualita))?;
+        rileggi_e_aspetta(&app)
+    })
+    .await
+}
+
+/// La cache dei brani degli altri dispositivi (solo il telefono): quanto usa.
+/// `None` dove non c'è.
+#[tauri::command]
+pub async fn lontano_cache(app: Nucleo) -> Esito<Option<cache::CacheDeiBrani>> {
+    in_disparte(move || Ok(cache::della_app(&app).map(|cache| cache.stato()))).await
+}
+
+/// «Svuota» della cache dei brani: butta tutte le copie, e risponde con quel
+/// che resta.
+#[tauri::command]
+pub async fn lontano_cache_svuota(app: Nucleo) -> Esito<Option<cache::CacheDeiBrani>> {
+    in_disparte(move || {
+        let Some(cache) = cache::della_app(&app) else {
+            return Ok(None);
+        };
+        cache.svuota()?;
+        Ok(Some(cache.stato()))
     })
     .await
 }

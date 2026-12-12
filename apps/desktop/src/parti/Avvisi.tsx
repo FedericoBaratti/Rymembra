@@ -54,6 +54,7 @@ import { Annuncio } from "./Annuncio";
 import { Icona, type NomeIcona } from "./Icone";
 import { t } from "../lingue";
 import { useAscolto } from "../pagine";
+import { RigaAvviso } from "./RigaAvviso";
 
 export type Livello = "nota" | "avviso" | "blocco" | "esito";
 
@@ -268,19 +269,25 @@ export function AvvisoDatabase({ onVaiAiDati }: { onVaiAiDati: () => void }) {
 
   if (!danneggiato) return null;
   const dove = `${t("nav.settings")} › ${t("settings.section.dati")}`;
+  // Uno stato della riga degli avvisi: resta finché il nucleo non lo dice
+  // sano; scorso via, tace nella riga e resta in Attività.
   return (
-    <div className="errore toast-card" role="alert" data-avviso="database">
-      <Icona nome="i-alert" dim={16} />
-      <span>
-        <strong>{t("db.damaged.what")}</strong> {t("db.damaged.how", { dove })}
-      </span>
-      <button
-        type="button"
-        className="bottone minuto btn-ghost"
-        onClick={onVaiAiDati}
-      >
-        {t("db.damaged.go", { dove: t("settings.section.dati") })}
-      </button>
-    </div>
+    <RigaAvviso
+      chiave="database"
+      tono="errore"
+      icona="i-alert"
+      testo={
+        <>
+          <strong>{t("db.damaged.what")}</strong> {t("db.damaged.how", { dove })}
+        </>
+      }
+      durata={null}
+      dati={{ "data-avviso": "database" }}
+      azioni={
+        <button type="button" className="bottone minuto btn-ghost" onClick={onVaiAiDati}>
+          {t("db.damaged.go", { dove: t("settings.section.dati") })}
+        </button>
+      }
+    />
   );
 }

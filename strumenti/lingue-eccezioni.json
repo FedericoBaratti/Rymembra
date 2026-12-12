@@ -38,7 +38,9 @@
     "Download your data": "Il bottone del sito di Spotify.",
     "-wal": "Il suffisso di un file del database.",
     "_": "Un carattere del nome di un carattere tipografico.",
-    "-": "Un carattere del nome di un carattere tipografico."
+    "-": "Un carattere del nome di un carattere tipografico.",
+    "Riprendi su …": "Il titolo della notifica di Android che fa ripartire la musica dopo lo stacco (`ripartenza_titolo` in `res/values*/strings.xml`): le frasi di Android stanno lì.",
+    "Resume on …": "Il titolo della notifica di Android che fa ripartire la musica dopo lo stacco (`ripartenza_titolo` in `res/values*/strings.xml`): le frasi di Android stanno lì."
   },
   "contatori": {
     "folders.confirm.": "La variante `.selection` si usa solo con più di una riga selezionata (`una = righe <= 1`): «I {righe} elementi scelti» non è mai «1 elementi».",
@@ -69,7 +71,8 @@
       "eq.preset.Rock",
       "eq.preset.Pop",
       "skin.anim.pop",
-      "license.openMusic"
+      "license.openMusic",
+      "player.shuffle.smart"
     ],
     "Parola di uso comune in informatica e in musica, scritta allo stesso modo in italiano e in inglese (menù, generi, tipi di file, nomi di schede).": [
       "format.channels.mono",
@@ -106,6 +109,10 @@
       "track.stream.badge",
       "link.kind.album",
       "link.kind.playlist",
+      "library.kind.playlist",
+      "library.kind.album",
+      "library.folder.count.uno",
+      "playlist.sort.album",
       "link.attribution",
       "link.attribution.by",
       "studio.chat.sel.token",

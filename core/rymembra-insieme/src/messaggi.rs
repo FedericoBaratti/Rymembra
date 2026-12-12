@@ -211,6 +211,46 @@ pub enum Messaggio {
         codice: Option<String>,
     },
 
+    // ── i brani che chi ospita chiede a un membro ──────────────────────────
+    /// Chi ospita chiede a un membro di offrire alla sessione alcuni brani
+    /// della **sua** libreria: quelli che chi ospita vede fra le righe della
+    /// libreria unica (`lontano`) e che stanno solo sul dispositivo del membro.
+    /// Host → membro.
+    ///
+    /// Il membro li offre come se li aggiungesse lui — i byte li serve lui, chi
+    /// ospita li inoltra agli altri, e lui li suona dal suo disco — e risponde
+    /// **sempre** con [`Messaggio::BraniOfferti`], anche vuoto: chi ospita
+    /// tiene in sospeso il gesto che li ha chiesti. Li offre solo se chi ospita
+    /// è un suo dispositivo collegato e se le righe sono nelle cartelle che
+    /// condivide: è la stessa porta di [`SorgenteSulFilo::DiChiOspita`], vista
+    /// dall'altra parte.
+    ///
+    /// Un membro di una versione di prima lo riceve come
+    /// [`Messaggio::Sconosciuto`] e tace: chi ospita lo sa dalla capacità
+    /// `insieme-offerte` del collegamento, e se non la sa smette di aspettare.
+    RichiestaBrani {
+        /// Il numero della richiesta, per la risposta.
+        richiesta: u64,
+        /// Gli id delle righe nella libreria del membro, nell'ordine del gesto.
+        righe: Vec<i64>,
+        /// Il gesto fa partire uno di questi brani: il membro aspetta i
+        /// descrittori per meno tempo, come per un suo doppio clic.
+        #[serde(default)]
+        suona: bool,
+    },
+    /// La risposta a [`Messaggio::RichiestaBrani`]. Membro → host.
+    BraniOfferti {
+        /// Il numero della richiesta.
+        richiesta: u64,
+        /// Le voci offerte, servite dal membro come quelle che aggiunge lui:
+        /// mai [`SorgenteSulFilo::DiChiOspita`].
+        voci: Vec<VoceSulFilo>,
+        /// Per ogni voce, il posto della sua riga fra le `righe` della
+        /// richiesta. Le righe che il membro non offre — non sue, non
+        /// condivise, il file sparito — non hanno voce.
+        posti: Vec<u32>,
+    },
+
     /// Un tipo che questo PC non conosce: si ignora. Vedi «Versioni».
     #[serde(other)]
     Sconosciuto,
@@ -383,6 +423,23 @@ pub enum SorgenteSulFilo {
     Catalogo {
         /// Il riferimento stabile, `riferimento_da_testo` lo sa leggere.
         riferimento: String,
+    },
+    /// Un brano della libreria **di chi ospita**, per il suo id là: solo in
+    /// un [`Azione::Aggiungi`] di un membro.
+    ///
+    /// È il brano che un dispositivo collegato col QR vede nella sua libreria
+    /// unica (una riga `lontano://` che punta a chi ospita): il membro non ha
+    /// il file, e non lo può servire. Chi ospita lo apre dalla sua libreria
+    /// come i suoi brani, e lo offre a tutti come le sue voci — se il membro è
+    /// un dispositivo collegato e il brano è fra quelli che gli condivide.
+    ///
+    /// Chi ospita non la manda mai: in uno [`StatoSessione`] fa scartare il
+    /// messaggio (vedi [`Messaggio::valida`]). Una versione che non la conosce
+    /// la legge come [`SorgenteSulFilo::Sconosciuta`], e risponde
+    /// `insieme.gestoNonDisponibile`.
+    DiChiOspita {
+        /// L'id del brano nella libreria di chi ospita.
+        riga: i64,
     },
     /// Una sorgente che questo PC non conosce: la voce si mostra ma non si
     /// suona. Vedi «Versioni».
@@ -570,6 +627,8 @@ impl std::fmt::Debug for SorgenteSulFilo {
                 .field("segmento", segmento)
                 .finish_non_exhaustive(),
             Self::Catalogo { .. } => f.debug_struct("Catalogo").finish_non_exhaustive(),
+            // Senza l'id: nel diario solo numeri che non dicono quale brano.
+            Self::DiChiOspita { .. } => f.debug_struct("DiChiOspita").finish_non_exhaustive(),
             Self::Sconosciuta => f.write_str("Sconosciuta"),
         }
     }
@@ -608,6 +667,32 @@ impl Messaggio {
                 None => Ok(()),
             },
             Self::Comando { azione, .. } => azione.valida(),
+            Self::RichiestaBrani { righe, .. } => {
+                if righe.len() > MASSIMO_AGGIUNTE {
+                    return Err(Fuori("righe"));
+                }
+                Ok(())
+            }
+            Self::BraniOfferti { voci, posti, .. } => {
+                if voci.len() > MASSIMO_AGGIUNTE || posti.len() != voci.len() {
+                    return Err(Fuori("offerte"));
+                }
+                if posti
+                    .iter()
+                    .any(|posto| usize::try_from(*posto).map_or(true, |p| p >= MASSIMO_AGGIUNTE))
+                {
+                    return Err(Fuori("offerte"));
+                }
+                for voce in voci {
+                    voce.valida()?;
+                    // Il membro offre i suoi file: un brano «di chi ospita»
+                    // chi ospita ce l'ha già.
+                    if matches!(voce.sorgente, SorgenteSulFilo::DiChiOspita { .. }) {
+                        return Err(Fuori("offerte"));
+                    }
+                }
+                Ok(())
+            }
             Self::Invito { .. }
             | Self::RispostaInvito { .. }
             | Self::Chiedi
@@ -633,6 +718,11 @@ impl StatoSessione {
         }
         for voce in &self.coda {
             voce.valida()?;
+            // Un brano «di chi ospita» lo nomina solo un membro: chi ospita
+            // manda le sue voci col loro gettone.
+            if matches!(voce.sorgente, SorgenteSulFilo::DiChiOspita { .. }) {
+                return Err(Fuori("coda"));
+            }
         }
         Ok(())
     }
@@ -673,6 +763,14 @@ impl VoceSulFilo {
             }
             SorgenteSulFilo::Catalogo { riferimento } => {
                 testo(riferimento, MASSIMO_RIFERIMENTO, "riferimento")?;
+            }
+            // Gli id della libreria sono positivi: un numero negativo è una
+            // maniglia di chi ospita (una voce della sessione, magari di un
+            // altro membro), che un membro non deve poter nominare.
+            SorgenteSulFilo::DiChiOspita { riga } => {
+                if *riga <= 0 {
+                    return Err(Fuori("riga"));
+                }
             }
             // Niente da controllare, e niente che si userà: vedi «Versioni».
             SorgenteSulFilo::Sconosciuta => {}
@@ -1115,6 +1213,106 @@ mod prove {
         );
     }
 
+    #[test]
+    fn la_richiesta_di_brani_e_la_risposta_vanno_e_tornano_e_hanno_i_loro_tetti() {
+        let richiesta = Messaggio::RichiestaBrani {
+            richiesta: 9,
+            righe: vec![41, 42],
+            suona: true,
+        };
+        let json = serde_json::to_string(&richiesta).expect("si serializza");
+        assert!(json.contains(r#""tipo":"richiestaBrani""#), "{json}");
+        assert_eq!(letto(&json), richiesta);
+        // Senza `suona`, come la manderebbe chi non lo sa: vale «non parte».
+        assert_eq!(
+            letto(r#"{"tipo":"richiestaBrani","richiesta":3,"righe":[]}"#),
+            Messaggio::RichiestaBrani {
+                richiesta: 3,
+                righe: Vec::new(),
+                suona: false
+            }
+        );
+        let offerti = Messaggio::BraniOfferti {
+            richiesta: 9,
+            voci: vec![voce()],
+            posti: vec![1],
+        };
+        let json = serde_json::to_string(&offerti).expect("si serializza");
+        assert!(json.contains(r#""tipo":"braniOfferti""#), "{json}");
+        assert_eq!(letto(&json), offerti);
+        // Vuota è una risposta: «non ne offro nessuno».
+        assert_eq!(
+            letto(r#"{"tipo":"braniOfferti","richiesta":9,"voci":[],"posti":[]}"#),
+            Messaggio::BraniOfferti {
+                richiesta: 9,
+                voci: Vec::new(),
+                posti: Vec::new()
+            }
+        );
+
+        let troppe = Messaggio::RichiestaBrani {
+            richiesta: 1,
+            righe: vec![1; MASSIMO_AGGIUNTE + 1],
+            suona: false,
+        };
+        assert_eq!(troppe.valida(), Err(Fuori("righe")));
+        let senza_posto = Messaggio::BraniOfferti {
+            richiesta: 1,
+            voci: vec![voce()],
+            posti: Vec::new(),
+        };
+        assert_eq!(senza_posto.valida(), Err(Fuori("offerte")));
+        let posto_fuori = Messaggio::BraniOfferti {
+            richiesta: 1,
+            voci: vec![voce()],
+            posti: vec![u32::try_from(MASSIMO_AGGIUNTE).expect("sta in u32")],
+        };
+        assert_eq!(posto_fuori.valida(), Err(Fuori("offerte")));
+        let mut di_chi_ospita = voce();
+        di_chi_ospita.sorgente = SorgenteSulFilo::DiChiOspita { riga: 5 };
+        let rimandata = Messaggio::BraniOfferti {
+            richiesta: 1,
+            voci: vec![di_chi_ospita],
+            posti: vec![0],
+        };
+        assert_eq!(rimandata.valida(), Err(Fuori("offerte")));
+    }
+
+    #[test]
+    fn una_versione_di_prima_legge_la_richiesta_di_brani_come_sconosciuta() {
+        // Quel che fa la 3.3.0: il suo `Messaggio` non ha i due tipi, e
+        // `#[serde(other)]` li fa diventare `Sconosciuto`, che si ignora.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "tipo", rename_all = "camelCase")]
+        enum DiPrima {
+            Esito {
+                id: u32,
+                codice: Option<String>,
+            },
+            #[serde(other)]
+            Sconosciuto,
+        }
+        for nuovo in [
+            Messaggio::RichiestaBrani {
+                richiesta: 1,
+                righe: vec![7],
+                suona: true,
+            },
+            Messaggio::BraniOfferti {
+                richiesta: 1,
+                voci: vec![voce()],
+                posti: vec![0],
+            },
+        ] {
+            let json = serde_json::to_string(&nuovo).expect("si serializza");
+            assert_eq!(
+                serde_json::from_str::<DiPrima>(&json).expect("si legge"),
+                DiPrima::Sconosciuto,
+                "{json}"
+            );
+        }
+    }
+
     /// Il messaggio letto da quel JSON, e già passato da `valida`.
     fn letto(json: &str) -> Messaggio {
         let messaggio: Messaggio = serde_json::from_str(json).expect("si legge");
@@ -1333,5 +1531,58 @@ mod prove {
             assert_eq!(azione.ambito(), Some(Ambito::Coda), "{azione:?}");
         }
         assert_eq!(Azione::Sconosciuta.ambito(), None);
+    }
+
+    /// Un brano della libreria di chi ospita: lo nomina un membro in un
+    /// `Aggiungi`, per un id di libreria; uno stato che lo porta si scarta.
+    #[test]
+    fn un_brano_di_chi_ospita_viaggia_solo_da_un_membro_e_per_un_id_di_libreria() {
+        let di_chi_ospita = |riga: i64| {
+            let mut v = voce();
+            v.sorgente = SorgenteSulFilo::DiChiOspita { riga };
+            v.copia = None;
+            v
+        };
+        let comando = |voci| Messaggio::Comando {
+            id: 1,
+            azione: Azione::Aggiungi {
+                voci,
+                dove: Dove::Dopo,
+                suona: true,
+            },
+        };
+        let mandato = comando(vec![voce(), di_chi_ospita(77)]);
+        let json = serde_json::to_string(&mandato).expect("si serializza");
+        assert!(
+            json.contains(r#"{"tipo":"diChiOspita","riga":77}"#),
+            "{json}"
+        );
+        let letto = letto(&json);
+        assert_eq!(letto, mandato);
+        let Messaggio::Comando { azione, .. } = letto else {
+            panic!("un comando");
+        };
+        assert!(azione.conosciuta());
+        assert_eq!(azione.ambito(), Some(Ambito::Coda));
+        // Un numero che non è un id di libreria — una maniglia, lo zero — no.
+        for riga in [0, -1, i64::MIN] {
+            assert_eq!(
+                comando(vec![di_chi_ospita(riga)]).valida(),
+                Err(Fuori("riga")),
+                "{riga}"
+            );
+        }
+        // Chi ospita manda le sue voci col gettone: in uno stato no.
+        assert_eq!(
+            stato(vec![voce(), di_chi_ospita(77)], 2).valida(),
+            Err(Fuori("coda"))
+        );
+        // Un PC che non la conosce la legge come sconosciuta, e risponde
+        // `insieme.gestoNonDisponibile` (vedi «Versioni»).
+        let vecchio = json.replace(r#""tipo":"diChiOspita""#, r#""tipo":"altraSorgente""#);
+        let Messaggio::Comando { azione, .. } = super::prove::letto(&vecchio) else {
+            panic!("un comando");
+        };
+        assert!(!azione.conosciuta());
     }
 }

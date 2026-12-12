@@ -1,11 +1,6 @@
 /** Parte del contratto con il nucleo: l'errore come arriva, e come si legge. La riesporta `ipc.ts`: si importa da lì. */
 import { t, tSe } from "../lingue";
-import {
-  chiaveDelMotivoDelSalto,
-  chiaveDelTestoErrore,
-  chiaveSecondoIDatiMobili,
-  fasciaDaRitirarePerDatiMobili,
-} from "../lontano";
+import { chiaveDelMotivoDelSalto, fasciaDaRitirarePerDatiMobili } from "../lontano";
 import type { DatiMobili } from "./lontano";
 
 /** Un errore, come lo manda il nucleo. */
@@ -79,9 +74,7 @@ export function eRitentabile(value: unknown): boolean {
  */
 export function testoErrore(value: unknown): string {
   if (eErroreIpc(value)) {
-    // La chiave è quella del codice, tranne dove la frase dipende da una scelta di
-    // chi legge: «sei sui dati mobili» con «Chiedi» non è «Solo Wi-Fi» (S11-4).
-    return tSe(chiaveDelTestoErrore(value.i18nKey), value.serviceText ?? value.cause ?? value.code, valoriDi(value));
+    return tSe(value.i18nKey, value.serviceText ?? value.cause ?? value.code, valoriDi(value));
   }
   return value instanceof Error ? value.message : String(value);
 }
@@ -136,9 +129,8 @@ export interface Guasto {
   codice?: string | null;
   /**
    * La chiave della frase e i dati che nomina, come li ha mandati il nucleo: da
-   * qui [`guastoAdesso`] ricompone `testo` quando la frase dipende da una scelta
-   * di chi legge e quella cambia a fascia aperta. Assenti per un guasto che non
-   * viene dal nucleo.
+   * qui [`guastoAdesso`] ricompone `testo` a ogni disegno della fascia. Assenti
+   * per un guasto che non viene dal nucleo.
    */
   chiave?: string | null;
   valori?: Record<string, string> | undefined;
@@ -167,24 +159,17 @@ export function guastoDa(value: unknown): Guasto | null {
 }
 
 /**
- * Lo stesso guasto con la frase che l'impostazione «Dati mobili» di **adesso**
- * sceglie (AVD-2).
+ * Lo stesso guasto con la frase ricomposta adesso, dalla chiave e dai dati che il
+ * nucleo ha mandato. Se la frase non cambia torna lo stesso oggetto.
  *
- * La frase di «sei sui dati mobili» è una per «Solo Wi-Fi» e un'altra per «Chiedi»
- * (`chiaveSecondoIDatiMobili`). `guastoDa` la sceglie quando il guasto nasce, e la
- * fascia resta aperta finché qualcuno non la chiude: chi sceglieva «Solo Wi-Fi»
- * dalla finestrella continuava a leggere «premi play e ti chiederà se usare i dati
- * mobili». Quel che non dipende dall'impostazione torna com'era, lo stesso oggetto.
- *
- * Con «Sì» nessuna frase dice il vero, e la regola della chiave sceglierebbe «Solo
- * Wi-Fi è attivo»: il guasto resta com'era, per i pochi istanti prima che `App` lo
+ * «Sei sui dati mobili e non si può» con «Download con rete mobile» acceso non dice
+ * più il vero: il guasto resta com'era, per i pochi istanti prima che `App` lo
  * ritiri (`fasciaDaRitirarePerDatiMobili`).
  */
 export function guastoAdesso(guasto: Guasto | null, datiMobili: DatiMobili | null): Guasto | null {
   if (guasto === null || guasto.chiave === undefined || guasto.chiave === null) return guasto;
   if (fasciaDaRitirarePerDatiMobili(guasto.codice, datiMobili)) return guasto;
-  const chiave = chiaveSecondoIDatiMobili(guasto.chiave, datiMobili);
-  const testo = tSe(chiave, guasto.testo, guasto.valori);
+  const testo = tSe(guasto.chiave, guasto.testo, guasto.valori);
   return testo === guasto.testo ? guasto : { ...guasto, testo };
 }
 
@@ -193,9 +178,8 @@ export function guastoAdesso(guasto: Guasto | null, datiMobili: DatiMobili | nul
  * perché non si apriva, con l'impostazione «Dati mobili» di **adesso**.
  *
  * L'avviso resta in vista qualche secondo, e `App` la ricompone se in quei secondi
- * l'impostazione cambia: nata con «Chiedi», diceva «premi play e ti chiederà» anche
- * a chi aveva appena scelto «Solo Wi-Fi» dalle Impostazioni (D-5 della ripresa di
- * AVD-2). Con «Sì» il motivo dei dati mobili non vale più, e resta il solo brano.
+ * l'impostazione cambia (D-5 della ripresa di AVD-2): con «Sì» il motivo dei dati
+ * mobili non vale più, e resta il solo brano.
  */
 export function fraseDelSalto(
   titolo: string | null,

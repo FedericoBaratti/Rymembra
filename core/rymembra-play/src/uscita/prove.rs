@@ -412,6 +412,105 @@ fn un_anello_vuoto_da_silenzio_e_lo_conta() {
     assert_eq!(stato.vuoti.load(Ordering::Relaxed), 4);
 }
 
+// ── l'attesa della rete ──
+
+#[test]
+fn la_regola_dell_attesa_della_rete() {
+    // Si entra solo se la sorgente aspetta la rete e l'anello non basta per
+    // il blocco; si resta finché non c'è abbastanza per ripartire; e non si
+    // aspetta mai una musica che non arriverà più.
+    assert!(resta_a_secco(false, 3, 5, 200, true, false));
+    assert!(!resta_a_secco(false, 3, 5, 200, false, false));
+    assert!(!resta_a_secco(false, 5, 5, 200, true, false));
+    assert!(resta_a_secco(true, 199, 5, 200, false, false));
+    assert!(!resta_a_secco(true, 200, 5, 200, true, false));
+    assert!(!resta_a_secco(true, 3, 5, 200, true, true));
+    assert!(!resta_a_secco(false, 0, 5, 200, true, true));
+}
+
+#[test]
+fn senza_rete_la_musica_si_ferma_netta_e_riparte_con_due_secondi() {
+    // Mono a cento fotogrammi al secondo: la porta è un fotogramma, e due
+    // secondi sono duecento campioni.
+    let stato = condiviso(1);
+    stato.affamato.store(true, Ordering::Relaxed);
+    let (mut scrittore, lettore) = rtrb::RingBuffer::<f32>::new(1_000);
+    for _ in 0..3 {
+        let _ = scrittore.push(0.5);
+    }
+    let (_manda, mut voce) = voce(lettore, SECCA);
+
+    // Tre campioni non bastano per un blocco di quattro: la porta si chiude,
+    // escono zeri contati come buchi, e l'anello resta com'è.
+    let mut dati = [1.0f32; 4];
+    riempi(&mut dati, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    assert_eq!(dati, [0.0; 4]);
+    assert_eq!(stato.vuoti.load(Ordering::Relaxed), 4);
+    assert_eq!(voce.lettore.slots(), 3);
+    assert_eq!(stato.fotogrammi.load(Ordering::Relaxed), 0);
+
+    // Arriva un po' di musica, non abbastanza: si aspetta ancora, anche se in
+    // questo istante la sorgente ha pacchetti.
+    for _ in 0..100 {
+        let _ = scrittore.push(0.5);
+    }
+    stato.affamato.store(false, Ordering::Relaxed);
+    riempi(&mut dati, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    assert_eq!(dati, [0.0; 4]);
+    assert_eq!(voce.lettore.slots(), 103);
+
+    // Due secondi nell'anello: si riparte, salendo da zero.
+    for _ in 0..97 {
+        let _ = scrittore.push(0.5);
+    }
+    let mut dopo = [0.0f32; 64];
+    riempi(&mut dopo, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    assert_eq!(voce.lettore.slots(), 200 - 64);
+    assert_eq!(stato.fotogrammi.load(Ordering::Relaxed), 64);
+    assert!(dopo.iter().all(|v| *v >= 0.0 && *v <= 0.5));
+    assert!(dopo.iter().any(|v| *v > 0.0));
+    assert_eq!(stato.vuoti.load(Ordering::Relaxed), 8);
+}
+
+#[test]
+fn a_coda_finita_non_si_aspetta_la_rete() {
+    let stato = condiviso(1);
+    stato.affamato.store(true, Ordering::Relaxed);
+    stato.esaurito.store(true, Ordering::Relaxed);
+    let (_manda, mut voce) = voce(anello(16, 3, 0.5), SECCA);
+    let mut dati = [1.0f32; 4];
+    riempi(&mut dati, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    assert_eq!(dati, [0.5, 0.5, 0.5, 0.0]);
+    assert_eq!(stato.vuoti.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn la_pausa_scioglie_l_attesa_della_rete() {
+    let stato = condiviso(1);
+    stato.affamato.store(true, Ordering::Relaxed);
+    let (_manda, mut voce) = voce(anello(16, 3, 0.5), SECCA);
+    let mut dati = [1.0f32; 4];
+    riempi(&mut dati, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    assert!(voce.andamento.secco);
+    stato.in_pausa.store(true, Ordering::Release);
+    riempi(&mut dati, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    assert!(!voce.andamento.secco);
+    // In pausa il silenzio non è un buco.
+    assert_eq!(stato.vuoti.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn i_suonati_non_tornano_a_zero_con_lo_svuotamento() {
+    let stato = condiviso(2);
+    let (_manda, mut voce) = voce(anello(32, 16, 0.5), SECCA);
+    let mut dati = [0.0f32; 8];
+    riempi(&mut dati, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    stato.fotogrammi.store(0, Ordering::Relaxed);
+    riempi(&mut dati, &mut voce, &stato, &SENZA_OROLOGIO, |v| v);
+    assert_eq!(stato.fotogrammi.load(Ordering::Relaxed), 4);
+    assert_eq!(stato.suonati.load(Ordering::Relaxed), 8);
+}
+
 #[test]
 fn i_fotogrammi_si_contano_per_canale_non_per_campione() {
     let stato = condiviso(2);

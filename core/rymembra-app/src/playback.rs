@@ -16,7 +16,7 @@
 use rusqlite::Connection;
 use rymembra_domain::errors::{AppError, ErrorCode};
 use rymembra_domain::listen::Listen;
-use rymembra_domain::queue::{QueueSnapshot, RepeatMode};
+use rymembra_domain::queue::{Origine, QueueSnapshot, RepeatMode};
 
 use crate::library::db_error;
 
@@ -25,15 +25,20 @@ mod sorgente;
 
 pub use impostazioni::{
     BERSAGLIO_ALTO_DB, BERSAGLIO_BASSO_DB, BERSAGLIO_PREDEFINITO_DB, CHIAVE_AUTOPLAY,
-    CHIAVE_CROSSFADE, CHIAVE_LATENZA, CHIAVE_LATENZA_PER_USCITA, CHIAVE_USCITA,
+    CHIAVE_CROSSFADE, CHIAVE_LATENZA, CHIAVE_LATENZA_PER_USCITA, CHIAVE_MONO, CHIAVE_USCITA,
     CROSSFADE_MASSIMO_S, Equalizzazione, FonteLatenza, LATENZA_MASSIMA_MS, LatenzaUscita,
     LatenzeLette, LatenzePerUscita, Normalizzazione, PresetEq, Qualita, Volume, cancella_preset,
     dichiara_latenza, latenza_effettiva, load_autoplay, load_crossfade, load_eq,
-    load_formato_visibile, load_latenza, load_latenze_per_uscita, load_preset_eq, load_replaygain,
-    load_spettro_bande, load_spettro_qualita, load_spettro_visibile, load_uscita, load_volume,
-    normalizza, salva_preset, save_autoplay, save_crossfade, save_eq, save_formato_visibile,
-    save_latenza, save_latenza_per_uscita, save_preset_eq, save_replaygain, save_spettro_bande,
-    save_spettro_qualita, save_spettro_visibile, save_uscita, save_volume,
+    load_formato_visibile, load_latenza, load_latenze_per_uscita, load_mono, load_preset_eq,
+    load_replaygain, load_spettro_bande, load_spettro_qualita, load_spettro_visibile, load_uscita,
+    load_volume, normalizza, salva_preset, save_autoplay, save_crossfade, save_eq,
+    save_formato_visibile, save_latenza, save_latenza_per_uscita, save_mono, save_preset_eq,
+    save_replaygain, save_spettro_bande, save_spettro_qualita, save_spettro_visibile, save_uscita,
+    save_volume,
+};
+pub use impostazioni::{
+    TAMPONE_DI_SERIE_S, TAMPONE_MASSIMO_S, TAMPONE_MINIMO_S, TamponeRete, load_tampone_rete,
+    save_tampone_rete,
 };
 pub(crate) use sorgente::collocazione_su_disco;
 pub use sorgente::{
@@ -106,6 +111,16 @@ pub const CHIAVE_SPETTRO_QUALITA: &str = "player.spectrum.quality";
 /// ragione: «voglio leggere com'è fatto il file» è un gusto di chi ascolta, non
 /// un fatto di questa macchina, e resta vero su qualunque computer.
 pub const CHIAVE_FORMATO_VISIBILE: &str = "player.fileFormat.visible";
+
+/// Quanta musica tenere in memoria davanti al cursore, per i brani che
+/// arrivano dalla rete e sono di chi ascolta: quelli di un altro suo
+/// dispositivo, e delle sue cartelle cloud. Vedi [`TamponeRete`].
+///
+/// **Non** viaggia nel profilo: dice di una linea, non di un gusto. Il
+/// telefono sui dati mobili e il computer sulla fibra hanno ragione di volere
+/// due numeri diversi, e portare quello dell'uno sull'altro vorrebbe dire
+/// correggere una rete con i numeri di un'altra.
+pub const CHIAVE_TAMPONE_RETE: &str = "player.tampone_rete";
 
 /// Registra un ascolto finito.
 ///
@@ -294,6 +309,11 @@ pub fn record_play_specchio_e_in_fila(
 /// Un tipo a parte invece di serializzare `QueueSnapshot` direttamente: il
 /// dominio non ha serde fra le dipendenze, e non deve averlo. Il formato con cui
 /// una cosa si scrive è una decisione di chi la scrive, non della cosa.
+///
+/// `origini` e `smart` sono della 3.3.1, e opzionali nei due versi: una coda
+/// scritta prima non li ha, e vale tutta contesto; una versione di prima che
+/// legge questa li ignora — `serde` salta i campi che non conosce — e ritrova
+/// la stessa coda, piatta.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct CodaSuDisco {
     tracks: Vec<i64>,
@@ -301,6 +321,32 @@ struct CodaSuDisco {
     order_pos: Option<usize>,
     shuffle: bool,
     repeat: String,
+    /// Una lettera per brano, allineata a `tracks`: vedi [`Origine::lettera`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    origini: String,
+    #[serde(default)]
+    smart: bool,
+}
+
+/// Le origini in una stringa: una lettera per brano. Vuota se sono tutte del
+/// contesto — la coda di prima, e la più comune —, così non si scrive niente
+/// di più.
+fn origini_in_lettere(origini: &[Origine]) -> String {
+    if origini.iter().all(|o| *o == Origine::Contesto) {
+        return String::new();
+    }
+    origini.iter().map(|o| o.lettera()).collect()
+}
+
+/// Il contrario di [`origini_in_lettere`]. Una lettera sconosciuta vale
+/// tutta la stringa illeggibile, e la coda torna piatta: vedi
+/// `Queue::restore`, che lo fa anche per una lunghezza sbagliata.
+fn origini_da_lettere(lettere: &str) -> Vec<Origine> {
+    lettere
+        .chars()
+        .map(Origine::da_lettera)
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 const fn nome_ripetizione(repeat: RepeatMode) -> &'static str {
@@ -461,6 +507,8 @@ pub fn save_queue(connection: &Connection, coda: &QueueSnapshot) -> Result<(), A
         order_pos: coda.order_pos,
         shuffle: coda.shuffle,
         repeat: nome_ripetizione(coda.repeat).to_owned(),
+        origini: origini_in_lettere(&coda.origini),
+        smart: coda.smart,
     };
     let json = serde_json::to_string(&su_disco).unwrap_or_else(|_| "{}".to_owned());
     crate::settings::write(connection, CHIAVE_CODA, &json)
@@ -502,7 +550,79 @@ pub fn load_queue(connection: &Connection) -> Result<QueueSnapshot, AppError> {
         order_pos: su_disco.order_pos,
         shuffle: su_disco.shuffle,
         repeat: ripetizione_da_nome(&su_disco.repeat),
+        origini: origini_da_lettere(&su_disco.origini),
+        smart: su_disco.smart,
     })
+}
+
+/// Il contesto della coda: da dove viene quel che suona dopo la fila
+/// dell'utente — «Prossimi da: Kind of Blue». Accanto a [`CHIAVE_CODA`], ma
+/// in una chiave sua: la coda è del dominio e non sa che un disco ha un nome.
+///
+/// Fuori dai profili e dai backup come la coda: l'elenco delle preferenze che
+/// viaggiano (`profilo`) non la nomina.
+pub const CHIAVE_CONTESTO_CODA: &str = "player.queue.context";
+
+/// Quanto può essere lungo un nome o una chiave di contesto, in caratteri: un
+/// titolo vero ci sta, un errore di chi chiama no.
+const LUNGHEZZA_DEL_CONTESTO: usize = 512;
+
+/// Da dove viene il contesto che suona, e come si chiama.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContestoCoda {
+    /// Uno di [`crate::raccolta::TIPI_DI_CONTESTO`], o `radio`.
+    pub tipo: String,
+    /// Chi è, nel suo tipo: la chiave dell'album, l'id della playlist, il nome.
+    pub chiave: String,
+    /// Il nome da mostrare. Vuoto per «Brani preferiti», che la finestra
+    /// traduce da sé.
+    pub nome: String,
+}
+
+impl ContestoCoda {
+    /// Il contesto, se è uno che la coda conosce: un tipo sconosciuto non è un
+    /// contesto, e un nome troppo lungo si accorcia.
+    #[must_use]
+    pub fn ripulito(self) -> Option<Self> {
+        let tipo = self.tipo.as_str();
+        if !(crate::raccolta::TIPI_DI_CONTESTO.contains(&tipo) || tipo == "radio")
+            || self.chiave.chars().count() > LUNGHEZZA_DEL_CONTESTO
+        {
+            return None;
+        }
+        let nome = self.nome.chars().take(LUNGHEZZA_DEL_CONTESTO).collect();
+        Some(Self { nome, ..self })
+    }
+}
+
+/// Conserva il contesto della coda, o la sua assenza.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn save_queue_context(
+    connection: &Connection,
+    contesto: Option<&ContestoCoda>,
+) -> Result<(), AppError> {
+    let json = serde_json::to_string(&contesto).unwrap_or_else(|_| "null".to_owned());
+    crate::settings::write(connection, CHIAVE_CONTESTO_CODA, &json)
+}
+
+/// Rilegge il contesto della coda. Illeggibile, o di un tipo che la coda non
+/// conosce, vale «nessuno»: si perde un nome sopra la coda, non la coda.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn load_queue_context(connection: &Connection) -> Result<Option<ContestoCoda>, AppError> {
+    let Some(json) = crate::settings::read(connection, CHIAVE_CONTESTO_CODA)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<Option<ContestoCoda>>(&json)
+        .ok()
+        .flatten()
+        .and_then(ContestoCoda::ripulito))
 }
 
 /// Toglie dalla coda **salvata**, e dal segno di «dov'eri rimasto», le righe che
@@ -657,6 +777,7 @@ impl CodaIntera {
             order_pos,
             shuffle: self.shuffle,
             repeat: ripetizione_da_nome(&self.repeat),
+            ..Default::default()
         }
     }
 
@@ -675,6 +796,7 @@ impl CodaIntera {
             order_pos,
             shuffle: self.shuffle,
             repeat: ripetizione_da_nome(&self.repeat),
+            ..Default::default()
         }
     }
 }
@@ -844,14 +966,93 @@ struct DescrittoreBrano {
 /// proprietario non ha tolto.
 fn riga_specchio_di(connection: &Connection, descrittore: &serde_json::Value) -> Option<i64> {
     let suo = serde_json::from_value::<Descrittore>(descrittore.clone()).ok()?;
+    riga_specchio(connection, &suo.dispositivo, suo.brano.id)
+        .ok()
+        .flatten()
+}
+
+/// La riga specchio del brano `id_remoto` di `dispositivo`, se il proprietario
+/// non l'ha tolta.
+fn riga_specchio(
+    connection: &Connection,
+    dispositivo: &str,
+    id_remoto: i64,
+) -> rusqlite::Result<Option<i64>> {
+    use rusqlite::OptionalExtension as _;
     connection
-        .query_row(
+        .prepare_cached(
             "SELECT track_id FROM lontano_brani
               WHERE dispositivo = ?1 AND id_remoto = ?2 AND sparito_ms IS NULL",
-            rusqlite::params![suo.dispositivo, suo.brano.id],
-            |riga| riga.get(0),
+        )?
+        .query_row(rusqlite::params![dispositivo, id_remoto], |riga| {
+            riga.get(0)
+        })
+        .optional()
+}
+
+// ── Connect ─────────────────────────────────────────────────────────────────
+
+/// Come Connect nomina la riga `id` a un altro dispositivo: la chiave di chi ha
+/// il file e l'id del brano nella sua libreria. È la coppia delle righe
+/// specchio, letta nei due versi da [`riga_da_connect`].
+///
+/// - Una riga specchio dice il suo proprietario e l'id che ha da lui.
+/// - Una riga di qui che la libreria condivide dice `mia_chiave` e il suo id.
+/// - Le altre — del cloud, fuori dalle cartelle condivise, specchio di un brano
+///   che il proprietario ha tolto — `None`: l'altro non le saprebbe suonare.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn brano_per_connect(
+    connection: &Connection,
+    mia_chiave: &str,
+    id: i64,
+) -> Result<Option<(String, i64)>, AppError> {
+    use rusqlite::OptionalExtension as _;
+    let specchio: Option<(String, i64, bool)> = connection
+        .prepare_cached(
+            "SELECT dispositivo, id_remoto, sparito_ms IS NOT NULL
+               FROM lontano_brani WHERE track_id = ?1",
         )
-        .ok()
+        .and_then(|mut domanda| {
+            domanda
+                .query_row([id], |riga| Ok((riga.get(0)?, riga.get(1)?, riga.get(2)?)))
+                .optional()
+        })
+        .map_err(|err| db_error("il proprietario di un brano per Connect", &err))?;
+    match specchio {
+        Some((dispositivo, id_remoto, false)) => Ok(Some((dispositivo, id_remoto))),
+        Some((_, _, true)) => Ok(None),
+        None => {
+            Ok(crate::library::condivisa::brano(connection, id)?
+                .map(|_| (mia_chiave.to_owned(), id)))
+        }
+    }
+}
+
+/// La riga di qui per un brano nominato da Connect ([`brano_per_connect`]):
+/// la propria, se è di questo dispositivo e la libreria la condivide ancora; la
+/// specchio, se è di un altro e il proprietario non l'ha tolta. `None` per
+/// quel che qui non c'è.
+///
+/// Un id di qui fuori dalle cartelle condivise non si suona: è la stessa porta
+/// delle altre domande di un dispositivo associato.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn riga_da_connect(
+    connection: &Connection,
+    mia_chiave: &str,
+    dispositivo: &str,
+    id: i64,
+) -> Result<Option<i64>, AppError> {
+    if dispositivo == mia_chiave {
+        return Ok(crate::library::condivisa::brano(connection, id)?.map(|_| id));
+    }
+    riga_specchio(connection, dispositivo, id)
+        .map_err(|err| db_error("la riga di un brano di Connect", &err))
 }
 
 // ── dov'eri rimasto ─────────────────────────────────────────────────────────

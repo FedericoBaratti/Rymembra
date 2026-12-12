@@ -43,9 +43,10 @@
 //!
 //! # La rete
 //!
-//! Come lo streaming: «Solo Wi-Fi» vale (`dati_permessi`, guardato a ogni
-//! file, perché il Wi-Fi può andarsene a metà coda), e finché scende qualcosa
-//! il nodo del telefono non va a dormire (`InVolo`).
+//! Sui dati mobili si scarica solo con «Download con rete mobile» acceso
+//! (`scaricamenti_permessi`, guardato a ogni file, perché il Wi-Fi può
+//! andarsene a metà coda), e finché scende qualcosa il nodo del telefono non va
+//! a dormire (`InVolo`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -63,7 +64,7 @@ use rymembra_lontano::protocollo::MASSIMO_PEZZO;
 use serde::Serialize;
 
 use super::filo::{leggi_a_parte, prendi};
-use super::sfoglia::{InVolo, Pezzi, ViaNodo, dati_permessi, estensione_buona};
+use super::sfoglia::{InVolo, Pezzi, ViaNodo, estensione_buona, scaricamenti_permessi};
 use super::{comune, in_disparte};
 use crate::errore::Esito;
 use crate::nota;
@@ -125,6 +126,10 @@ impl StatoScaricoIpc {
 struct Lavoro {
     dispositivo: String,
     brano: BranoRemoto,
+    /// Per una raccolta scaricata (vedi `super::scaricati`), e non per «Scarica
+    /// qui»: il file che scrive si ricorda, e se ne andrà quando la raccolta si
+    /// spegne.
+    per_raccolta: bool,
 }
 
 /// Le code di «Scarica qui»: una per dispositivo, ognuna col suo filo.
@@ -145,6 +150,9 @@ struct Coda {
     fili: BTreeSet<String>,
     /// Il titolo del brano che ogni filo sta scaricando.
     in_corso: BTreeMap<String, String>,
+    /// E il suo id nella libreria dell'altro: una raccolta non lo rimette in
+    /// coda mentre scende.
+    id_in_corso: BTreeMap<String, i64>,
     /// Di quale dispositivo la finestra vede il brano e i byte: uno solo alla
     /// volta, perché una barra che ballasse fra due brani non direbbe niente.
     primo_piano: Option<String>,
@@ -179,6 +187,7 @@ impl Coda {
             attese: BTreeMap::new(),
             fili: BTreeSet::new(),
             in_corso: BTreeMap::new(),
+            id_in_corso: BTreeMap::new(),
             primo_piano: None,
             giro: 0,
             scritti: 0,
@@ -194,11 +203,37 @@ impl Coda {
     /// Mette in coda i brani di `dispositivo`. `true` se per lui serve un filo
     /// nuovo: ce l'ha già se uno ne gira, e quello di un altro non conta.
     fn aggiungi(&mut self, dispositivo: &str, brani: Vec<BranoRemoto>) -> bool {
+        self.aggiungi_con(dispositivo, brani, false)
+    }
+
+    /// [`Coda::aggiungi`] per una raccolta scaricata: un brano che aspetta già,
+    /// o che sta scendendo, non si aggiunge una seconda volta. Senza, ogni giro
+    /// dello specchio rimetterebbe in coda quel che non è ancora sceso.
+    fn aggiungi_per_raccolta(&mut self, dispositivo: &str, brani: Vec<BranoRemoto>) -> bool {
+        let gia: BTreeSet<i64> = self
+            .attese
+            .get(dispositivo)
+            .into_iter()
+            .flatten()
+            .map(|lavoro| lavoro.brano.id)
+            .chain(self.id_in_corso.get(dispositivo).copied())
+            .collect();
+        let nuovi = brani.into_iter().filter(|b| !gia.contains(&b.id)).collect();
+        self.aggiungi_con(dispositivo, nuovi, true)
+    }
+
+    fn aggiungi_con(
+        &mut self,
+        dispositivo: &str,
+        brani: Vec<BranoRemoto>,
+        per_raccolta: bool,
+    ) -> bool {
         if self.fili.is_empty() {
             // Una coda nuova: i conti ricominciano.
             self.stato = StatoScaricoIpc::FERMO;
             self.scritti = 0;
             self.in_corso.clear();
+            self.id_in_corso.clear();
             self.primo_piano = None;
         }
         for brano in brani {
@@ -212,6 +247,7 @@ impl Coda {
                 .push_back(Lavoro {
                     dispositivo: dispositivo.to_owned(),
                     brano,
+                    per_raccolta,
                 });
         }
         self.stato.in_coda = self.in_attesa();
@@ -244,6 +280,7 @@ impl Coda {
                 self.stato.in_coda = 0;
                 self.primo_piano = None;
                 self.in_corso.clear();
+                self.id_in_corso.clear();
             }
             return Prossimo::Finito {
                 ultimo,
@@ -253,6 +290,8 @@ impl Coda {
         self.stato.in_coda = self.in_attesa();
         self.in_corso
             .insert(dispositivo.to_owned(), lavoro.brano.title.clone());
+        self.id_in_corso
+            .insert(dispositivo.to_owned(), lavoro.brano.id);
         if self.primo_piano.is_none() {
             self.primo_piano = Some(dispositivo.to_owned());
         }
@@ -297,6 +336,7 @@ impl Coda {
     /// primo piano, la barra passa a un altro brano che sta scendendo.
     fn finito(&mut self, dispositivo: &str) {
         self.in_corso.remove(dispositivo);
+        self.id_in_corso.remove(dispositivo);
         if self.primo_piano.as_deref() == Some(dispositivo) {
             self.primo_piano = self.in_corso.keys().next().cloned();
             self.stato.titolo = self
@@ -344,7 +384,7 @@ const FILO_SCARICO: &str = "rymembra-lontano-scarico";
 
 /// Com'è finito un brano.
 #[derive(Debug, PartialEq, Eq)]
-enum Fatto {
+pub(super) enum Fatto {
     Scritto(PathBuf),
     /// C'era già, con la stessa dimensione.
     Uguale,
@@ -548,7 +588,14 @@ fn copia(
             .as_ref()
             .map_or(MASSIMO_PEZZO, |(totale, _)| totale.saturating_sub(da))
             .min(MASSIMO_PEZZO);
-        let (byte, dimensione, versione) = pezzi.pezzo(brano.id, da, quanti)?;
+        // L'annullo arriva fino al nodo: un pezzo da due mebibyte su una rete
+        // lenta sono secondi, e chi ha annullato lo scaricamento non deve
+        // aspettarli.
+        let esito = pezzi.pezzo(brano.id, da, quanti, &|| !annullato(giro));
+        if annullato(giro) {
+            return Err(interrotto());
+        }
+        let (byte, dimensione, versione) = esito?;
         // Un file cambiato sotto la copia darebbe un brano fatto di due: si
         // ferma, come lo streaming.
         match &fissati {
@@ -721,7 +768,7 @@ fn scarica_uno(app: &Nucleo, lavoro: &Lavoro, giro: u64) -> Result<Fatto, AppErr
     if !comune.associato(&lavoro.dispositivo) {
         return Err(AppError::new(ErrorCode::LontanoNonAssociato));
     }
-    dati_permessi(&comune)?;
+    scaricamenti_permessi(&comune)?;
     let cartella = app
         .con_finestra(crate::procura::cartella_download)
         .flatten()
@@ -738,6 +785,13 @@ fn scarica_uno(app: &Nucleo, lavoro: &Lavoro, giro: u64) -> Result<Fatto, AppErr
         Posto::Uguale => return Ok(Fatto::Uguale),
         Posto::Libero(percorso) => percorso,
     };
+    // Una raccolta scende da sola, anche per ore: il suo GB libero si guarda a
+    // ogni file, non solo quando entra in coda (vedi `scaricati::c_e_posto`).
+    // «Scarica qui» l'ha chiesto qualcuno, brano per brano, e il disco pieno
+    // glielo dice la scrittura.
+    if lavoro.per_raccolta && !super::scaricati::c_e_posto(totale) {
+        return Err(AppError::new(ErrorCode::FsDiskFull { path: None }));
+    }
     fs::create_dir_all(&cartella).map_err(|err| guasto_io(&cartella, &err))?;
     // Le parti di un arresto di prima, di questo dispositivo, in questa cartella:
     // il filo di un dispositivo è uno solo, e fra un brano e l'altro nessuna sua
@@ -816,6 +870,15 @@ fn gira(app: &Nucleo, dispositivo: &str) {
                     detail: Some("lo scaricamento di un brano è caduto".to_owned()),
                 }))
             });
+        let annullato = prendi(&CODA).giro != giro;
+        super::scaricati::dopo_il_brano(
+            app,
+            lavoro.per_raccolta,
+            dispositivo,
+            &lavoro.brano,
+            &esito,
+            annullato,
+        );
         let mut coda = prendi(&CODA);
         coda.finito(dispositivo);
         match esito {
@@ -827,7 +890,11 @@ fn gira(app: &Nucleo, dispositivo: &str) {
                 let codice = err.code().kind().code();
                 nota!("[lontano] un brano non è sceso codice={codice}");
                 coda.stato.falliti = coda.stato.falliti.saturating_add(1);
-                coda.stato.errore = Some(codice.to_owned());
+                // Il guasto di un download che nessuno ha chiesto adesso non va
+                // nella fascia: si riprova al giro dopo (vedi `super::scaricati`).
+                if !lavoro.per_raccolta {
+                    coda.stato.errore = Some(codice.to_owned());
+                }
             }
         }
         drop(coda);
@@ -853,6 +920,24 @@ fn accoda(
     chiave: &str,
     brani: Vec<BranoRemoto>,
 ) -> Result<StatoScaricoIpc, AppError> {
+    accoda_con(app, chiave, brani, false)
+}
+
+/// [`accoda`] per le raccolte scaricate: vedi [`Coda::aggiungi_per_raccolta`].
+pub(super) fn accoda_per_raccolta(
+    app: &Nucleo,
+    chiave: &str,
+    brani: Vec<BranoRemoto>,
+) -> Result<StatoScaricoIpc, AppError> {
+    accoda_con(app, chiave, brani, true)
+}
+
+fn accoda_con(
+    app: &Nucleo,
+    chiave: &str,
+    brani: Vec<BranoRemoto>,
+    per_raccolta: bool,
+) -> Result<StatoScaricoIpc, AppError> {
     let comune = comune(app)?;
     if !comune.associato(chiave) {
         return Err(AppError::new(ErrorCode::LontanoNonAssociato));
@@ -860,7 +945,7 @@ fn accoda(
     if comune.nodo().is_none() {
         return Err(AppError::new(ErrorCode::LontanoSpento));
     }
-    dati_permessi(&comune)?;
+    scaricamenti_permessi(&comune)?;
     if app
         .con_finestra(crate::procura::cartella_download)
         .flatten()
@@ -873,7 +958,11 @@ fn accoda(
 
     let (parte, stato) = {
         let mut coda = prendi(&CODA);
-        let parte = coda.aggiungi(chiave, brani);
+        let parte = if per_raccolta {
+            coda.aggiungi_per_raccolta(chiave, brani)
+        } else {
+            coda.aggiungi(chiave, brani)
+        };
         (parte, coda.stato.clone())
     };
 
@@ -1212,6 +1301,7 @@ mod prove {
             _brano: i64,
             da: u64,
             quanti: u64,
+            _avanti: &dyn Fn() -> bool,
         ) -> Result<(Vec<u8>, u64, String), AppError> {
             let fatte = self.domande.fetch_add(1, Ordering::Relaxed);
             let da = usize::try_from(da).unwrap();
@@ -1309,6 +1399,7 @@ mod prove {
             _brano: i64,
             da: u64,
             quanti: u64,
+            _avanti: &dyn Fn() -> bool,
         ) -> Result<(Vec<u8>, u64, String), AppError> {
             if self.domande.fetch_add(1, Ordering::Relaxed) >= self.al_massimo {
                 return Err(AppError::new(ErrorCode::InternalAborted {
@@ -1463,6 +1554,7 @@ mod prove {
                 _brano: i64,
                 _da: u64,
                 _quanti: u64,
+                _avanti: &dyn Fn() -> bool,
             ) -> Result<(Vec<u8>, u64, String), AppError> {
                 let prima = self.0.fetch_add(1, Ordering::Relaxed) == 0;
                 Ok((
@@ -1607,6 +1699,31 @@ mod prove {
             Prossimo::Lavoro { lavoro, .. } => Some(lavoro.brano.title),
             Prossimo::Finito { .. } => None,
         }
+    }
+
+    /// Una raccolta scaricata, a ogni giro dello specchio, chiede di nuovo quel
+    /// che non è ancora sceso: un brano che aspetta o che sta scendendo non si
+    /// rimette in coda, e «N di M» non cresce da solo.
+    #[test]
+    fn una_raccolta_non_rimette_in_coda_quel_che_aspetta_o_scende() {
+        let con_id = |titolo: &str, id: i64| BranoRemoto {
+            id,
+            ..brano(titolo)
+        };
+        let mut coda = Coda::nuova();
+        assert!(coda.aggiungi_per_raccolta("pc", vec![con_id("a", 1), con_id("b", 2)]));
+        assert_eq!(preso(&mut coda, "pc").as_deref(), Some("a"));
+        // Il giro dopo: l'uno scende, il due aspetta, il tre è nuovo.
+        assert!(
+            !coda.aggiungi_per_raccolta("pc", vec![con_id("a", 1), con_id("b", 2), con_id("c", 3)])
+        );
+        assert_eq!(coda.in_attesa(), 2);
+        coda.finito("pc");
+        assert_eq!(preso(&mut coda, "pc").as_deref(), Some("b"));
+        assert_eq!(preso(&mut coda, "pc").as_deref(), Some("c"));
+        // «Scarica qui» non guarda: lo chiede chi lo vuole.
+        coda.aggiungi("pc", vec![con_id("c", 3)]);
+        assert_eq!(coda.in_attesa(), 1);
     }
 
     /// §7.2.5: ogni dispositivo ha il suo posto. Un PC lento — o via relay — con

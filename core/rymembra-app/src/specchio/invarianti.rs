@@ -23,7 +23,7 @@
 //! | `enrich.rs`, il gruppo d'album | mai nel gruppo: il disco candidato si rilegge per `album_key`, e le righe specchio hanno la chiave di qui; non si interrogano, non si riscrivono, non si annotano | `il_gruppo_d_arricchimento_non_porta_le_righe_specchio`, `l_arricchimento_non_riscrive_una_riga_specchio`, `dimentica_l_arricchimento_non_conta_le_righe_specchio` |
 //! | `scrobble.rs` | mai scrobblate da qui: lo scrobble lo fa il proprietario | `una_riga_specchio_non_si_scrobbla_da_qui` |
 //! | `cancellazione.rs`, trasloco, sorveglianza, analisi | agiscono su file veri e percorsi veri: la guardia sta sotto (`LocalFiles`, `sola_lettura`, `known_tracks`) | le prove di sopra |
-//! | Ascolta insieme | il cancello di oggi resta, controllato sullo schema del percorso | `riproduzione::insieme::prove::una_riga_della_libreria_unica_non_entra_in_una_sessione` |
+//! | Ascolta insieme | chi ospita non la apre da sé (offrirebbe un file che raggiunge solo attraverso un terzo dispositivo): la riconosce dallo schema del percorso e la chiede al dispositivo che la ha, se è nella sessione, che la offre come un brano suo; chi segue la offre solo a un dispositivo collegato e solo se condivisa | `riproduzione::insieme::prove::una_riga_della_libreria_unica_senza_copia_di_qui_si_chiede_al_suo_dispositivo`, `chi_segue_offre_a_chi_ospita_solo_i_brani_che_gli_condivide` |
 //! | ricerca | le trova già: i trigger `tracks_fts_*` le indicizzano | `library::prove_catalogo` |
 
 #[cfg(test)]

@@ -55,7 +55,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rymembra_domain::errors::{AppError, Domain, ErrorCodeKind};
 use rymembra_insieme::messaggi::Azione;
-use rymembra_insieme::messaggi::{AncoraSulFilo, Diritti, Messaggio, Persona, StatoSessione};
+use rymembra_insieme::messaggi::{
+    AncoraSulFilo, Diritti, Messaggio, Persona, StatoSessione, VoceSulFilo,
+};
 use rymembra_insieme::{ChiavePubblica, IdConnessione};
 
 use super::gesti::Secchiello;
@@ -123,6 +125,9 @@ pub const AVVISO_CHIUSA: &str = "together.notice.closed";
 /// `errors.insieme.connessioneCaduta`: per chi segue è una notizia, non un
 /// guasto da chiudere a mano.
 pub const AVVISO_HOST_SPARITO: &str = "together.notice.hostGone";
+/// Chi comincia a ospitare: i brani della coda che stanno solo su un altro
+/// dispositivo restano fuori dalla sessione. Il «nome» è quanti sono.
+pub const AVVISO_RESTANO_FUORI: &str = "together.notice.leftOut";
 /// Chi ospita: «invito mandato a {invitato}».
 pub const AVVISO_INVITO_MANDATO: &str = "together.notice.inviteSent";
 /// Chi ospita: «{invitato} ha detto di no».
@@ -581,6 +586,30 @@ pub enum Effetto {
         comando: u32,
         /// Che cosa.
         azione: Box<Azione>,
+    },
+    /// Chi segue: chi ospita chiede alcuni brani di questo PC per la sessione
+    /// (`Messaggio::RichiestaBrani`). Il filo li legge fuori da sé e li offre
+    /// come un'aggiunta propria; risponde comunque.
+    OffriBrani {
+        /// Il numero della richiesta.
+        richiesta: u64,
+        /// Le righe chieste, della libreria di questo PC.
+        righe: Vec<i64>,
+        /// Il gesto fa partire uno di questi brani.
+        suona: bool,
+    },
+    /// Chi ospita: un membro ha risposto a una `RichiestaBrani`.
+    BraniOfferti {
+        /// La connessione del membro.
+        da: IdConnessione,
+        /// Il suo numero.
+        membro: u32,
+        /// Il numero della richiesta.
+        richiesta: u64,
+        /// Le voci offerte.
+        voci: Vec<VoceSulFilo>,
+        /// Il posto di ciascuna fra le righe chieste.
+        posti: Vec<u32>,
     },
     /// Comincia l'associazione nel trasporto.
     AssociaInRete {

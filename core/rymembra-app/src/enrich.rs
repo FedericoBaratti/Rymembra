@@ -73,7 +73,7 @@ use rymembra_domain::keys::{TrackKey, TrackKeyInput};
 use rymembra_domain::paths::file_stem;
 use rymembra_meta::copertine::{Copertina, Sorgenti};
 use rymembra_meta::deposito::{Deposito, Voce};
-use rymembra_meta::{Fornitori, Pareri};
+use rymembra_meta::{Fornitori, Pareri, Portata, Sigla};
 use serde::{Deserialize, Serialize};
 
 use crate::covers::{CoverSource, CoverStore, StoredCover};
@@ -126,6 +126,15 @@ pub fn pareri(connection: &Connection) -> Result<Pareri, AppError> {
 
 /// Ogni quanto si ritenta un brano rimasto incerto o andato in errore.
 pub const RITENTA_INCERTI_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Lo stato di un brano la cui domanda il servizio ha rifiutato.
+///
+/// `error`, che [`candidato_where`] ritenta insieme agli incerti, dopo
+/// [`RITENTA_INCERTI_MS`]. Non `no-match`: nessuno ha detto «non c'è», e il
+/// pannello conterebbe il brano fra quelli «senza corrispondenza» e lo
+/// rimanderebbe di un mese per una domanda che nessuno ha guardato. Vedi
+/// [`Decisione::rifiutati`].
+const STATO_RIFIUTATO: &str = "error";
 
 /// Ogni quanto si ritenta un brano che nessun catalogo ha riconosciuto.
 ///
@@ -272,12 +281,24 @@ pub struct Decisione {
     pub scritture: Vec<Scrittura>,
     /// I brani su cui ci si è astenuti, col verdetto da ricordare.
     pub astensioni: Vec<(i64, Verdetto)>,
-    /// Nessuna fonte ha risposto.
+    /// I brani la cui domanda il servizio ha rifiutato, con la sigla del
+    /// rifiuto: la domanda del disco, che li rimanda tutti (vedi [`decidi`]),
+    /// o quella del brano.
+    ///
+    /// Un rifiuto è della **domanda** e non del servizio (vedi
+    /// [`Sigla::portata`]): non ferma la passata, e si ricorda. Non come un
+    /// «non c'è», che nessuno ha detto, ma come un tentativo andato male
+    /// ([`STATO_RIFIUTATO`]), da rifare fra una settimana. Senza ricordarlo il
+    /// gruppo restava il più recente dei candidati, e lo si rifaceva per primo
+    /// a ogni passata, per sempre.
+    pub rifiutati: Vec<(i64, Sigla)>,
+    /// Nessuna fonte ha risposto, per un guasto del servizio: la sigla del
+    /// perché.
     ///
     /// Non si scrive niente **e non si ricorda niente**: marchiare come
     /// introvabili i brani incontrati mentre il portatile era staccato dal wifi
     /// vorrebbe dire non riprovarli per un mese.
-    pub non_raggiungibile: bool,
+    pub non_raggiungibile: Option<Sigla>,
 }
 
 // ── fase uno: leggere i candidati ───────────────────────────────────────────
@@ -292,11 +313,12 @@ pub struct Decisione {
 /// I due segnaposto sono le scadenze di ritentativo: `?1` per gli incerti, `?2`
 /// per quelli che nessuno ha riconosciuto.
 ///
-/// `error` compare ancora fra gli stati da ritentare, e ci resta: dalla 2.3.1
-/// **nessuno lo scrive più** — la fase che poteva fallire su un brano era la
-/// scrittura dei tag sul file, e quella non c'è più — ma le librerie arricchite
-/// dalle versioni passate ne hanno in tabella, e toglierlo di qui lascerebbe
-/// quei brani fuori dai candidati per sempre.
+/// `error` ([`STATO_RIFIUTATO`]) è il brano la cui domanda il servizio ha
+/// rifiutato, e si ritenta con gli incerti: lo scrive [`registra`] dalla 3.3.1
+/// (vedi [`Decisione::rifiutati`]). Fra la 2.3.1 e la 3.3.0 non lo scriveva
+/// nessuno — prima lo scriveva la scrittura dei tag sul file, che non c'è più
+/// — e le righe di allora, che le librerie arricchite da quelle versioni hanno
+/// ancora in tabella, si ritentano allo stesso modo.
 ///
 /// Gli stati che non compaiono qui — `ok`, e `undone` scritto da [`dimentica`]
 /// — sono **terminali**: il gruppo di condizioni sugli stati li esclude tutti.
@@ -325,12 +347,13 @@ fn candidato_where() -> String {
          )
          AND (
            t.enrich_status IS NULL
-           OR (t.enrich_status IN ('needs-review', 'error')
+           OR (t.enrich_status IN ('needs-review', '{rifiutato}')
                AND COALESCE(t.enrich_attempted_at, 0) < ?1)
            OR (t.enrich_status = 'no-match'
                AND COALESCE(t.enrich_attempted_at, 0) < ?2)
          )",
         fuori = crate::nuvola::FUORI_DALLA_NUVOLA,
+        rifiutato = STATO_RIFIUTATO,
     )
 }
 
@@ -585,11 +608,28 @@ pub fn decidi(fornitori: &Fornitori, gruppo: &Gruppo) -> Decisione {
                 return decisione;
             }
             Ok(None) => {}
-            Err(_) => {
+            // La domanda dell'album rifiutata rimanda il gruppo intero, e non
+            // scende al percorso per brano. Con la sola MusicBrainz un brano
+            // sciolto non arriva mai ad «applica» (vedi `rymembra_meta::Pareri`):
+            // scendere voleva dire una richiesta per brano per segnarli tutti
+            // «da rivedere» o «non c'è» — un mese, e nel conto «senza
+            // corrispondenza» — per un disco che nessuno ha guardato, e senza
+            // che il rifiuto arrivasse al diario. Rimandati come rifiutati, si
+            // riprovano fra una settimana e la passata lo dice.
+            Err(sigla) if sigla.portata() == Portata::Domanda => {
+                decisione.rifiutati = gruppo
+                    .brani
+                    .iter()
+                    .filter(|brano| !brano.gia_arricchito && !brano.bloccato)
+                    .map(|brano| (brano.brano.id, sigla))
+                    .collect();
+                return decisione;
+            }
+            Err(sigla) => {
                 // MusicBrainz non risponde: senza di lui il percorso per brano
                 // può al massimo raccogliere due pareri su tre, e nessuno dei
                 // due porta gli identificativi. Si smette e si riprova dopo.
-                decisione.non_raggiungibile = true;
+                decisione.non_raggiungibile = Some(sigla);
                 return decisione;
             }
         }
@@ -604,8 +644,10 @@ pub fn decidi(fornitori: &Fornitori, gruppo: &Gruppo) -> Decisione {
             Esito::Astenuto(verdetto) => {
                 decisione.astensioni.push((brano.brano.id, verdetto));
             }
-            Esito::NonRaggiungibile => {
-                decisione.non_raggiungibile = true;
+            // Si ricorda e si va al brano dopo: vedi `Decisione::rifiutati`.
+            Esito::Rifiutato(sigla) => decisione.rifiutati.push((brano.brano.id, sigla)),
+            Esito::NonRaggiungibile(sigla) => {
+                decisione.non_raggiungibile = Some(sigla);
                 return decisione;
             }
         }
@@ -616,8 +658,10 @@ pub fn decidi(fornitori: &Fornitori, gruppo: &Gruppo) -> Decisione {
 /// Prova ad abbinare l'album intero.
 ///
 /// `Ok(None)` significa «ho chiesto e non l'ho trovato»: si scende al percorso
-/// per brano. `Err` significa «non ho potuto chiedere».
-fn per_album(fornitori: &Fornitori, gruppo: &Gruppo) -> Result<Option<Vec<Scrittura>>, AppError> {
+/// per brano. `Err` significa «non ho potuto chiedere», o «mi hanno rifiutato
+/// la domanda»: quale dei due, lo dice [`Sigla::portata`], e in nessuno dei due
+/// casi si scende — vedi [`decidi`].
+fn per_album(fornitori: &Fornitori, gruppo: &Gruppo) -> Result<Option<Vec<Scrittura>>, Sigla> {
     let locali: Vec<LocalTrack> = gruppo.brani.iter().map(|b| b.brano.clone()).collect();
     let pubblicazioni = fornitori.pubblicazioni(&gruppo.titolo, &gruppo.artista, locali.len())?;
 
@@ -724,15 +768,20 @@ enum Esito {
     Applicato(Box<Scrittura>),
     /// C'è o non c'è, ma non si scrive.
     Astenuto(Verdetto),
-    /// Nessuna fonte ha risposto.
-    NonRaggiungibile,
+    /// Nessuna fonte ha risposto, perché la domanda è stata rifiutata.
+    Rifiutato(Sigla),
+    /// Nessuna fonte ha risposto, per un guasto del servizio.
+    NonRaggiungibile(Sigla),
 }
 
 /// Risolve un singolo brano contro tutte e tre le fonti.
 fn per_brano(fornitori: &Fornitori, brano: &BranoDaArricchire) -> Esito {
     let esito = fornitori.candidati(&brano.brano.title, &brano.brano.artist);
-    if esito.tutte_giu {
-        return Esito::NonRaggiungibile;
+    if let Some(sigla) = esito.tutte_giu {
+        return match sigla.portata() {
+            Portata::Servizio => Esito::NonRaggiungibile(sigla),
+            Portata::Domanda => Esito::Rifiutato(sigla),
+        };
     }
     let Some(abbinamento) = resolve_track(&brano.brano, &esito.candidati) else {
         return Esito::Astenuto(Verdetto::Nessuno);
@@ -889,6 +938,9 @@ pub struct Registrati {
     pub applicati: usize,
     /// Brani su cui ci si è astenuti.
     pub astenuti: usize,
+    /// Brani la cui domanda è stata rifiutata, rimandati di una settimana:
+    /// vedi [`Decisione::rifiutati`].
+    pub rifiutati: usize,
     /// Copertine nuove salvate.
     pub copertine: usize,
 }
@@ -970,6 +1022,17 @@ pub fn registra(
         }
         segna_astensione(tx, *track_id, *verdetto, adesso)?;
         conto.astenuti = conto.astenuti.saturating_add(1);
+    }
+
+    // Con le stesse guardie di un'astensione — non una riga specchio, non un
+    // brano già identificato, non uno dimenticato — e per la stessa ragione:
+    // è un tentativo da ricordare, non una scrittura.
+    for (track_id, _) in &decisione.rifiutati {
+        if e_una_riga_specchio(tx, *track_id)? {
+            continue;
+        }
+        segna_tentativo(tx, *track_id, STATO_RIFIUTATO, adesso)?;
+        conto.rifiutati = conto.rifiutati.saturating_add(1);
     }
 
     // Un brano arricchito può cambiare album e chiavi: i doppioni e i dischi di
@@ -1673,16 +1736,29 @@ fn segna_astensione(
     verdetto: Verdetto,
     adesso: i64,
 ) -> Result<(), AppError> {
+    segna_tentativo(tx, track_id, verdetto.as_str(), adesso)
+}
+
+/// Ricorda un tentativo senza scrittura: lo `stato`, e quando.
+///
+/// Il corpo di [`segna_astensione`], con le sue due guardie, e la stessa riga
+/// per un brano la cui domanda è stata rifiutata ([`STATO_RIFIUTATO`]): un
+/// tentativo andato male non declassa un brano identificato, e non riapre uno
+/// dimenticato, più di quanto lo faccia un'astensione.
+fn segna_tentativo(
+    tx: &Transaction<'_>,
+    track_id: i64,
+    stato: &str,
+    adesso: i64,
+) -> Result<(), AppError> {
     tx.prepare_cached(
         "UPDATE tracks SET enrich_status = ?2, enrich_attempted_at = ?3
          WHERE id = ?1 AND mb_recording_id IS NULL
            AND COALESCE(enrich_status, '') <> 'undone'",
     )
-    .and_then(|mut statement| {
-        statement.execute(rusqlite::params![track_id, verdetto.as_str(), adesso])
-    })
+    .and_then(|mut statement| statement.execute(rusqlite::params![track_id, stato, adesso]))
     .map(|_| ())
-    .map_err(|err| db_error("annotazione di un'astensione", &err))
+    .map_err(|err| db_error("annotazione di un tentativo", &err))
 }
 
 /// Ricostruisce gli aggregati dopo una passata.
@@ -2441,7 +2517,7 @@ mod prove {
         }
         let decisione = decidi(&fornitori, &gruppo);
         assert!(
-            !decisione.non_raggiungibile,
+            decisione.non_raggiungibile.is_none(),
             "nessuna fonte doveva essere interrogata"
         );
         assert!(decisione.scritture.is_empty());
@@ -3040,6 +3116,79 @@ mod prove {
             quanti_mancano(&connection, adesso).expect("conteggio"),
             1,
             "dopo un mese si riprova"
+        );
+    }
+
+    /// Un disco che MusicBrainz respinge sempre non tiene ferma la libreria.
+    ///
+    /// Era il difetto: i gruppi vanno dal più recente, e un gruppo la cui
+    /// domanda tornava con un `400` non lasciava traccia — quindi tornava primo
+    /// alla passata dopo, e a quella dopo ancora. Registrato il rifiuto, il
+    /// primo candidato è il gruppo dopo; il respinto torna dopo una settimana,
+    /// come un incerto, e non dopo un mese come un «non c'è».
+    #[test]
+    fn un_gruppo_respinto_lascia_il_posto_al_gruppo_dopo() {
+        let (cartella, mut connection, _percorso) = libreria();
+        connection
+            .execute("UPDATE tracks SET date_added = 2000 WHERE id = 1", [])
+            .expect("il respinto è il più recente");
+        connection
+            .execute(
+                "INSERT INTO tracks (id, path, track_key, title, artist, album, album_key,
+                                     duration_ms, file_size, date_added, date_modified)
+                 VALUES (2, ?1, 'k2', 'Altro', ?2, ?3, 'dopo', 180000, 100, 1000, 0)",
+                rusqlite::params![
+                    cartella.path().join("altro.mp3").display().to_string(),
+                    UNKNOWN_ARTIST,
+                    UNKNOWN_ALBUM
+                ],
+            )
+            .expect("il gruppo dopo");
+        let adesso = 100 * 24 * 60 * 60 * 1000_i64;
+        let primo = |connection: &Connection, quando: i64| -> Option<String> {
+            candidati(connection, quando, LOTTO)
+                .expect("candidati")
+                .first()
+                .map(|g| g.album_key.clone())
+        };
+        assert_eq!(primo(&connection, adesso).as_deref(), Some("gruppo"));
+
+        let rifiuto = Sigla::di(&AppError::new(ErrorCode::NetHttp {
+            status: 400,
+            url: None,
+        }));
+        let decisione = Decisione {
+            album_key: "gruppo".to_owned(),
+            rifiutati: vec![(1, rifiuto)],
+            ..Decisione::default()
+        };
+        let tx = connection.transaction().expect("transazione");
+        let conto = registra(&tx, &decisione, &[], &[], adesso).expect("registrazione");
+        tx.commit().expect("commit");
+        assert_eq!(conto.rifiutati, 1);
+        assert_eq!(conto.astenuti, 0, "un rifiuto non è un'astensione");
+
+        let stato: Option<String> = connection
+            .query_row("SELECT enrich_status FROM tracks WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("lettura");
+        assert_eq!(stato.as_deref(), Some(STATO_RIFIUTATO));
+        assert_eq!(
+            primo(&connection, adesso).as_deref(),
+            Some("dopo"),
+            "il respinto non torna primo alla passata dopo"
+        );
+        assert_eq!(
+            candidati(
+                &connection,
+                adesso.saturating_add(RITENTA_INCERTI_MS + 1),
+                LOTTO
+            )
+            .expect("candidati")
+            .len(),
+            2,
+            "dopo una settimana il respinto si riprova"
         );
     }
 

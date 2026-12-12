@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rymembra_app::library::TrackSummary;
 use rymembra_app::playback;
 use rymembra_domain::errors::AppError;
-use rymembra_domain::queue::{Queue, QueueSnapshot, RepeatMode};
+use rymembra_domain::queue::{CONSIGLIATI_OGNI, Origine, Queue, QueueSnapshot, RepeatMode};
 use serde::Serialize;
 
 use crate::disparte::leggi_la_libreria;
@@ -25,9 +25,9 @@ use crate::stato::{Stato, adesso_ms, con_libreria};
 
 use super::fili::prepara_prossimo;
 use super::{
-    Lettore, StatoLettore, Strada, Verso, avvia_corrente, avvia_o_salta, avvio_fallito, brano_di,
-    chiudi_ascolto, con_lettore, insieme, manda_stato, manda_stato_con_posizione, ospiti, seme,
-    strada, voci_dalla_strada,
+    FINE_DEL_BRANO, Lettore, StatoLettore, Strada, Verso, avvia_corrente, avvia_o_salta,
+    avvio_fallito, brano_di, chiudi_ascolto, con_lettore, insieme, manda_stato,
+    manda_stato_con_posizione, ospiti, seme, strada, voci_dalla_strada,
 };
 use crate::insieme::Gesto;
 
@@ -56,6 +56,17 @@ const SOGLIA_DI_UNA_SESSIONE: usize = 25;
 /// riapertura del dispositivo, che il lettore lo ricostruisce.
 static SOSTITUZIONI: AtomicU64 = AtomicU64::new(0);
 
+/// Quante volte il contesto della coda è stato sostituito: il numero che
+/// [`metti_il_contesto`] confronta, perché un nome arrivato in ritardo non
+/// finisca sopra la coda di un gesto venuto dopo.
+///
+/// Il nome lo manda la finestra **dopo** `suona`, e passa per la fila della
+/// libreria (`contesto_ascoltato`): con una scansione in corso può arrivare
+/// secondi dopo, quando l'utente ha già fatto partire i risultati di una
+/// ricerca, che un nome non ce l'hanno. Statico per la stessa ragione di
+/// [`SOSTITUZIONI`].
+static CONTESTI: AtomicU64 = AtomicU64::new(0);
+
 /// La coda com'era prima che un gesto la sostituisse.
 pub(super) struct CodaDiPrima {
     /// Quale sostituzione l'ha messa da parte; vedi [`SOSTITUZIONI`].
@@ -64,6 +75,8 @@ pub(super) struct CodaDiPrima {
     istantanea: QueueSnapshot,
     /// Se era stata costruita a mano: torna com'era insieme alla coda.
     curata: bool,
+    /// Il suo contesto, che torna con lei.
+    contesto: Option<playback::ContestoCoda>,
     /// A che punto del brano si era, in millisecondi.
     ms: u64,
     /// Il motore aveva un brano in mano: se no, la coda torna e la musica no.
@@ -104,7 +117,7 @@ pub(super) fn ricorda_coda_di_prima(app: &Nucleo, lettore: &mut Lettore, nuovi: 
         return;
     }
     let istantanea = lettore.coda.snapshot();
-    if !c_e_da_rimettere(&istantanea.tracks, nuovi) {
+    if !c_e_da_rimettere(&istantanea.tracks, &brani_del_contesto(&istantanea), nuovi) {
         return;
     }
     // La coda che il giro guidato ha messo lì e nessuno ha toccato: vedi
@@ -122,6 +135,7 @@ pub(super) fn ricorda_coda_di_prima(app: &Nucleo, lettore: &mut Lettore, nuovi: 
         numero,
         istantanea,
         curata,
+        contesto: lettore.contesto.clone(),
         ms: posizione.ms,
         avviata: posizione.track_id.is_some(),
         suonava: posizione.track_id.is_some() && !posizione.in_pausa,
@@ -139,15 +153,80 @@ pub(super) fn ricorda_coda_di_prima(app: &Nucleo, lettore: &mut Lettore, nuovi: 
 }
 
 /// C'è una coda da poter rimettere? Non se è vuota, e non se i brani nuovi
-/// sono gli stessi — la lista che suona già riavviata da un altro brano.
-/// `nuovi` è `None` per «Svuota».
+/// sono gli stessi del contesto — la lista che suona già riavviata da un altro
+/// brano: quel che l'utente ha messo in coda resta comunque (vedi
+/// `Queue::play_tracks`), e non conta. `nuovi` è `None` per «Svuota».
 ///
 /// Le regole di [`ricorda_coda_di_prima`] stanno in tre funzioni pure perché si
 /// possano provare senza un motore: sbagliate non si vedono — una coda curata
 /// che sparisce senza avviso, o un «Annulla» a ogni doppio clic — finché non
 /// costano qualcosa a qualcuno.
-fn c_e_da_rimettere(coda: &[i64], nuovi: Option<&[i64]>) -> bool {
-    !coda.is_empty() && nuovi != Some(coda)
+fn c_e_da_rimettere(coda: &[i64], contesto: &[i64], nuovi: Option<&[i64]>) -> bool {
+    !coda.is_empty() && nuovi != Some(contesto)
+}
+
+/// I brani del contesto, nell'ordine dell'elenco: senza quelli dell'utente, i
+/// proposti e le scelte dell'autoplay.
+fn brani_del_contesto(istantanea: &QueueSnapshot) -> Vec<i64> {
+    istantanea
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|&(indice, _)| {
+            istantanea
+                .origini
+                .get(indice)
+                .is_none_or(|origine| *origine == Origine::Contesto)
+        })
+        .map(|(_, &id)| id)
+        .collect()
+}
+
+/// Cambia il contesto della coda, e lo dice a [`metti_il_contesto`]: un nome
+/// chiesto prima di adesso non è più di questa coda.
+pub(super) fn contesto_sostituito(lettore: &mut Lettore, contesto: Option<playback::ContestoCoda>) {
+    CONTESTI.fetch_add(1, Ordering::AcqRel);
+    lettore.contesto = contesto;
+}
+
+/// Il numero da ripassare a [`metti_il_contesto`]: si legge **prima** di
+/// cercare il nome, subito dopo il gesto che ha fatto partire la coda.
+#[must_use]
+pub fn numero_del_contesto() -> u64 {
+    CONTESTI.load(Ordering::Acquire)
+}
+
+/// Dà alla coda il suo contesto, se intanto non ne è partita un'altra (vedi
+/// [`CONTESTI`]) e se non si è in sessione.
+pub fn metti_il_contesto(app: &Nucleo, numero: u64, contesto: Option<playback::ContestoCoda>) {
+    let Some(stato) = app.try_state::<StatoLettore>() else {
+        return;
+    };
+    let _ = con_lettore(&stato, |lettore| {
+        if lettore.sessione.is_some()
+            || CONTESTI.load(Ordering::Acquire) != numero
+            || lettore.contesto == contesto
+        {
+            return Ok(());
+        }
+        lettore.contesto = contesto;
+        salva_coda(app, lettore);
+        manda_stato(app, lettore);
+        Ok(())
+    });
+}
+
+/// Le parti della coda per lo stato: vedi [`super::PartiDellaCoda`].
+pub(super) fn parti_della_coda(lettore: &Lettore) -> super::PartiDellaCoda {
+    super::PartiDellaCoda {
+        in_coda: lettore.coda.in_coda(),
+        consigliati: lettore.coda.posizioni_di(Origine::Consigliata),
+        autoplay: lettore.coda.posizioni_di(Origine::Autoplay),
+        contesto: lettore
+            .contesto
+            .clone()
+            .filter(|_| lettore.sessione.is_none()),
+    }
 }
 
 /// La coda è quella che il giro guidato ha messo e nessuno ha toccato? Vedi
@@ -187,7 +266,7 @@ fn merita_l_avviso(svuota: bool, curata: bool, brani: usize) -> bool {
 /// fuori dal filo della finestra — il deposito passa dalla stessa strada — e
 /// una presa lunga finisce nel diario col suo numero, come quelle della
 /// scansione.
-pub(super) fn scegli_da_solo(
+fn scegli_da_solo(
     app: &Nucleo,
     corrente: i64,
     esclusi: &[i64],
@@ -204,6 +283,167 @@ pub(super) fn scegli_da_solo(
     )
     .ok()
     .flatten()
+}
+
+/// Accoda la scelta dell'autoplay, se la coda è ancora quella fotografata
+/// prima di scegliere: lo stesso corrente, nessun dopo, gli stessi brani. Dice
+/// se l'ha accodata.
+///
+/// Altrimenti chi l'ha cambiata nel frattempo ha già deciso lui cosa viene
+/// dopo, e la scelta si butta.
+pub(super) fn accoda_la_scelta(
+    coda: &mut Queue,
+    corrente: i64,
+    esclusi: &[i64],
+    scelta: i64,
+) -> bool {
+    if coda.current() != Some(corrente)
+        || coda.peek_next().is_some()
+        || coda.in_play_order() != esclusi
+    {
+        return false;
+    }
+    coda.enqueue_come(&[scelta], Origine::Autoplay);
+    true
+}
+
+/// Quanti brani Smart Shuffle propone, al più: quelli di una radio.
+const MASSIMO_PROPOSTI: usize = rymembra_app::autoplay::RADIO;
+
+/// I brani che Smart Shuffle propone per la coda di adesso: una radio dal
+/// brano che suona, senza quelli che in coda ci sono già. Uno ogni
+/// [`CONSIGLIATI_OGNI`] brani del contesto, fino a [`MASSIMO_PROPOSTI`].
+///
+/// La radio e non i semi di tutta la playlist: è la stessa scelta, dalla
+/// stessa libreria, che l'utente conosce già dal tasto «Radio», e sceglie
+/// solo brani che adesso si possono suonare (`origine_che_suona`). Legge la
+/// libreria: si chiama a lettore lasciato.
+fn scegli_i_proposti(app: &Nucleo, corrente: i64, esclusi: &[i64]) -> Vec<i64> {
+    let quanti = esclusi
+        .len()
+        .div_ceil(CONSIGLIATI_OGNI)
+        .clamp(1, MASSIMO_PROPOSTI);
+    let Ok(stato) = super::libreria_di(app, "smart shuffle") else {
+        return Vec::new();
+    };
+    let origine = crate::lontano::origine_che_suona(app);
+    let radio = con_libreria(&stato, |libreria| {
+        rymembra_app::autoplay::radio(
+            &libreria.connection,
+            corrente,
+            quanti.saturating_add(esclusi.len().min(MASSIMO_PROPOSTI)),
+            adesso_ms(),
+            &origine,
+        )
+    })
+    .unwrap_or_default();
+    radio
+        .into_iter()
+        .filter(|id| !esclusi.contains(id))
+        .take(quanti)
+        .collect()
+}
+
+/// Smart Shuffle: sceglie i proposti per la coda di adesso e li mette. Dice
+/// se li ha messi.
+///
+/// I tre tempi di [`accoda_l_autoplay_se_serve`]: sotto lucchetto si fotografa,
+/// fuori si sceglie, sotto lucchetto si mette — solo se il brano corrente è
+/// ancora quello, altrimenti i proposti erano per un'altra coda. Mai in
+/// sessione: la coda è di tutti, e i proposti verrebbero dalla libreria di uno.
+/// `solo_se_acceso`: per una coda nuova, che li riceve solo se Smart Shuffle
+/// era già acceso.
+pub(super) fn proponi_per_smart(app: &Nucleo, stato: &StatoLettore, solo_se_acceso: bool) -> bool {
+    let foto = con_lettore(stato, |lettore| {
+        if lettore.sessione.is_some() || (solo_se_acceso && !lettore.coda.smart()) {
+            return Ok(None);
+        }
+        Ok(lettore
+            .coda
+            .current()
+            .map(|corrente| (corrente, lettore.coda.in_play_order())))
+    });
+    let Ok(Some((corrente, esclusi))) = foto else {
+        return false;
+    };
+    let proposti = scegli_i_proposti(app, corrente, &esclusi);
+    if proposti.is_empty() {
+        return false;
+    }
+    con_lettore(stato, |lettore| {
+        if lettore.sessione.is_some() || lettore.coda.current() != Some(corrente) {
+            return Ok(false);
+        }
+        lettore.coda.accendi_smart(&proposti, seme());
+        prepara_prossimo(app, lettore);
+        salva_coda(app, lettore);
+        manda_stato(app, lettore);
+        Ok(true)
+    })
+    .unwrap_or(false)
+}
+
+/// Se la coda non ha un dopo e l'autoplay vale, sceglie il brano che viene
+/// dopo e lo accoda. Dice se l'ha accodato.
+///
+/// La chiamano in due: il preparatore, appena un brano comincia, e il tasto
+/// «Avanti» ([`super::prossimo_ora`]) prima di saltare. Il secondo esiste
+/// perché la notifica, l'auto e le cuffie mostrano «Avanti» anche sull'ultimo
+/// brano quando l'autoplay continuerà (`media::android`), e un «Avanti»
+/// premuto prima che il preparatore abbia scelto non deve fermare la musica.
+///
+/// Scegliere legge la libreria, e si fa **fuori** dal lucchetto del lettore:
+/// prima si faceva dentro, e per tutta la scelta la pausa premuta dalla
+/// finestra aspettava. Tre passi: sotto lucchetto si guarda se serve e si
+/// fotografa la coda; fuori si sceglie; sotto lucchetto si accoda — solo se
+/// nel frattempo la coda è rimasta quella fotografata, altrimenti chi l'ha
+/// cambiata ha già deciso lui cosa viene dopo.
+pub(super) fn accoda_l_autoplay_se_serve(app: &Nucleo, stato: &StatoLettore) -> bool {
+    let da_scegliere = con_lettore(stato, |lettore| {
+        let fine = stato.spegnimento.load(Ordering::Relaxed) == FINE_DEL_BRANO;
+        // In sessione l'autoplay tace: sceglierebbe dalla cronologia di uno
+        // solo un brano per tutti, e la coda di sessione è fatta di voci, non
+        // di righe. La preferenza resta scritta com'era, e torna all'uscita.
+        // Vedi `insieme::autoplay`.
+        if fine || !insieme::autoplay(lettore) || lettore.coda.peek_next().is_some() {
+            return Ok(None);
+        }
+        Ok(lettore
+            .coda
+            .current()
+            .map(|corrente| (corrente, lettore.coda.in_play_order())))
+    });
+    let Ok(Some((corrente, esclusi))) = da_scegliere else {
+        return false;
+    };
+    let Some(scelta) = scegli_da_solo(app, corrente, &esclusi) else {
+        // Non c'è niente da suonare dopo questo brano: lo si ricorda, e la
+        // notifica spegne «Avanti» invece di offrire un tasto che ferma tutto.
+        let _ = con_lettore(stato, |lettore| {
+            if lettore.coda.current() == Some(corrente)
+                && lettore.autoplay_a_vuoto != Some(corrente)
+            {
+                lettore.autoplay_a_vuoto = Some(corrente);
+                manda_stato(app, lettore);
+            }
+            Ok(())
+        });
+        return false;
+    };
+    con_lettore(stato, |lettore| {
+        if !accoda_la_scelta(&mut lettore.coda, corrente, &esclusi, scelta.id) {
+            return Ok(false);
+        }
+        lettore.motivo_prossimo = Some((scelta.id, scelta.motivo.codice()));
+        // La coda è cambiata, e lo dice come ogni altro gesto: la finestra vede
+        // coda e «perché» solo dallo stato, e senza il salvataggio la scelta non
+        // arrivava sul disco uscendo durante l'ultimo brano. In sessione
+        // l'autoplay tace, quindi agli altri PC non parte niente di nuovo.
+        salva_coda(app, lettore);
+        manda_stato(app, lettore);
+        Ok(true)
+    })
+    .unwrap_or(false)
 }
 
 /// Conserva la coda — fra un attimo.
@@ -241,17 +481,19 @@ pub(super) fn scrivi_coda(
     // all'uscita la bandiera si rialza con la coda di prima. Vedi
     // `insieme::coda_si_scrive`.
     let istantanea = con_lettore(stato, |lettore| {
-        Ok(insieme::coda_si_scrive(lettore).then(|| lettore.coda.snapshot()))
+        Ok(insieme::coda_si_scrive(lettore)
+            .then(|| (lettore.coda.snapshot(), lettore.contesto.clone())))
     })
     .ok()?;
-    let Some(istantanea) = istantanea else {
+    let Some((istantanea, contesto)) = istantanea else {
         return Some(Ok(()));
     };
     // Un brano di un altro dispositivo è una riga della libreria unica, e sta in
     // coda come ogni altra: non c'è più una coda intera accanto.
     let stato_app = app.try_state::<Stato>()?;
     crate::stato::con_libreria_entro(&stato_app, entro, |libreria| {
-        playback::save_queue(&libreria.connection, &istantanea)
+        playback::save_queue(&libreria.connection, &istantanea)?;
+        playback::save_queue_context(&libreria.connection, contesto.as_ref())
     })
 }
 
@@ -391,10 +633,13 @@ pub(super) struct Salvato {
     /// La coda, se si è letta. Il guasto, se no, l'ha già scritto nel diario
     /// [`leggi_il_salvato`].
     coda: Option<Queue>,
+    /// Da dove veniva la coda: illeggibile, nessuno.
+    contesto: Option<playback::ContestoCoda>,
     volume: playback::Volume,
     eq: playback::Equalizzazione,
     normalizzazione: playback::Normalizzazione,
     autoplay: bool,
+    mono: bool,
     dissolvenza_s: u64,
     /// La latenza **globale**: il ripiego delle uscite senza un numero loro.
     /// Quella che va al motore la sceglie [`rimetti_il_salvato`], che sa su
@@ -456,14 +701,24 @@ pub(super) fn leggi_il_salvato(app: &Nucleo) -> Salvato {
                     }
                 }
             });
+            // Il buffer dei brani in rete non è del motore: lo legge chi apre
+            // un brano, da una casella in memoria. La si riempie qui, con le
+            // altre preferenze, prima che parta il primo.
+            let tampone = playback::load_tampone_rete(c).unwrap_or_default();
+            super::tampone::scegli(super::tampone::Tampone {
+                automatico: tampone.automatico,
+                massimo_s: tampone.massimo_s,
+            });
             Ok((
                 righe,
                 Salvato {
                     coda: None,
+                    contesto: playback::load_queue_context(c).unwrap_or(None),
                     volume: playback::load_volume(c).unwrap_or_default(),
                     eq: playback::load_eq(c).unwrap_or_default(),
                     normalizzazione: playback::load_replaygain(c).unwrap_or_default(),
                     autoplay: playback::load_autoplay(c).unwrap_or(false),
+                    mono: playback::load_mono(c).unwrap_or(false),
                     dissolvenza_s: playback::load_crossfade(c).unwrap_or(0),
                     latenza_ms: playback::load_latenza(c).unwrap_or(0),
                     latenze: latenze.voci,
@@ -480,10 +735,12 @@ pub(super) fn leggi_il_salvato(app: &Nucleo) -> Salvato {
             Err(err),
             Salvato {
                 coda: None,
+                contesto: None,
                 volume: playback::Volume::default(),
                 eq: playback::Equalizzazione::default(),
                 normalizzazione: playback::Normalizzazione::default(),
                 autoplay: false,
+                mono: false,
                 dissolvenza_s: 0,
                 latenza_ms: 0,
                 latenze: playback::LatenzePerUscita::new(),
@@ -519,6 +776,7 @@ pub(super) fn rimetti_il_salvato(
     if let Some(coda) = salvato.coda {
         lettore.coda = coda;
     }
+    lettore.contesto = salvato.contesto;
     lettore.volume = salvato.volume;
     lettore
         .motore
@@ -540,6 +798,10 @@ pub(super) fn rimetti_il_salvato(
     // L'autoplay non si manda al motore — il motore non sa cosa sia una
     // libreria, ed è giusto così. Serve solo a `prepara_prossimo`, che è di qui.
     lettore.autoplay = salvato.autoplay;
+
+    // Il mono sì, come l'equalizzatore: lo fa il motore.
+    lettore.mono = salvato.mono;
+    lettore.motore.mono(salvato.mono);
 
     // La dissolvenza invece sì: è il motore a doverla fare, ed è l'unico che sa
     // quando un brano sta per finire. Si manda anche quando vale zero, per la
@@ -616,13 +878,25 @@ pub(super) fn gesto_di_coda(
     stato: &StatoLettore,
     gesto: impl FnOnce(&mut Lettore) -> Result<bool, AppError>,
 ) -> Result<(), AppError> {
+    gesto_di_coda_da(app, stato, false, 0, gesto)
+}
+
+/// [`gesto_di_coda`], con il brano che parte da `da_ms`, e fermo se
+/// `in_pausa`: Connect, che porta qui la musica da dove suonava altrove.
+pub(super) fn gesto_di_coda_da(
+    app: &Nucleo,
+    stato: &StatoLettore,
+    in_pausa: bool,
+    da_ms: u64,
+    gesto: impl FnOnce(&mut Lettore) -> Result<bool, AppError>,
+) -> Result<(), AppError> {
     gesto_di_coda_con(stato, gesto, |gesti| {
-        avvia_corrente(app, stato, false, 0, gesti)
+        avvia_corrente(app, stato, in_pausa, da_ms, gesti)
     })
 }
 
 /// [`gesto_di_coda`] per «avanti» e «indietro»: se il brano che parte non si apre
-/// per colpa sua e nessuno può rispondere a «Usare i dati mobili?», si passa a
+/// per colpa sua e il gesto non viene dalla finestra, che lo direbbe, si passa a
 /// quello oltre nel `verso` invece di fermarsi su di lui. Vedi
 /// [`avvia_o_salta`](super::avvia_o_salta).
 pub(super) fn gesto_di_coda_saltando(
@@ -689,7 +963,8 @@ pub async fn coda_accoda(app: Nucleo, brani: Vec<i64>) -> Esito<()> {
     .await
 }
 
-/// Accoda in fondo.
+/// «Aggiungi alla coda»: in fondo a quel che l'utente ha già messo in coda,
+/// prima del resto del contesto.
 pub fn coda_accoda_ora(app: Nucleo, stato: StatoLettore, brani: Vec<i64>) -> Esito<()> {
     let gesto = Gesto::Accoda { ids: brani.clone() };
     let Some(voci) = voci_dalla_strada(&app, &gesto).map_err(errore)? else {
@@ -703,7 +978,14 @@ pub fn coda_accoda_ora(app: Nucleo, stato: StatoLettore, brani: Vec<i64>) -> Esi
         let era_vuota = lettore.coda.is_empty();
         // In sessione la coda ha un tetto: vedi `insieme::entrano`.
         let brani = insieme::entrano(&app, lettore, &brani);
-        lettore.coda.enqueue(brani);
+        // Fuori da una sessione nella fila dell'utente, «In coda»; in sessione
+        // la coda è di tutti e non ha parti. Vedi «Due parti» in
+        // `rymembra_domain::queue`.
+        if lettore.sessione.is_some() {
+            lettore.coda.enqueue(brani);
+        } else {
+            lettore.coda.accoda(brani);
+        }
         lettore.coda_curata = true;
         if era_vuota {
             return Ok(true);
@@ -726,7 +1008,7 @@ pub async fn coda_dopo(app: Nucleo, brani: Vec<i64>) -> Esito<()> {
     .await
 }
 
-/// Mette subito dopo il brano corrente.
+/// «Riproduci dopo»: subito dopo il brano corrente, in testa a «In coda».
 pub fn coda_dopo_ora(app: Nucleo, stato: StatoLettore, brani: Vec<i64>) -> Esito<()> {
     let gesto = Gesto::Dopo { ids: brani.clone() };
     let Some(voci) = voci_dalla_strada(&app, &gesto).map_err(errore)? else {
@@ -738,7 +1020,12 @@ pub fn coda_dopo_ora(app: Nucleo, stato: StatoLettore, brani: Vec<i64>) -> Esito
         insieme::dimentica_voci(&app, &da_dimenticare);
         let era_vuota = lettore.coda.is_empty();
         let brani = insieme::entrano(&app, lettore, &brani);
-        lettore.coda.play_next(brani);
+        // Come in `coda_accoda_ora`: in testa alla fila dell'utente.
+        if lettore.sessione.is_some() {
+            lettore.coda.play_next(brani);
+        } else {
+            lettore.coda.metti_dopo(brani);
+        }
         lettore.coda_curata = true;
         if era_vuota {
             return Ok(true);
@@ -1078,6 +1365,9 @@ pub fn coda_svuota_ora(app: Nucleo, stato: StatoLettore) -> Esito<()> {
         let tenute = insieme::tenute_dal_lettore(&stato, lettore);
         lettore.coda.clear();
         lettore.coda_curata = false;
+        if lettore.sessione.is_none() {
+            contesto_sostituito(lettore, None);
+        }
         lettore.ferma();
         // In sessione le voci della coda svuotata escono dal registro: vedi
         // `insieme::dimentica_le_uscite`.
@@ -1112,6 +1402,7 @@ pub async fn coda_prepara(app: Nucleo, brani: Vec<i64>) -> Esito<bool> {
             }
             lettore.coda.play_tracks(brani, 0, seme());
             lettore.coda_curata = false;
+            contesto_sostituito(lettore, None);
             lettore.coda_del_giro = Some(lettore.coda.snapshot().tracks);
             salva_coda(&app, lettore);
             manda_stato(&app, lettore);
@@ -1163,6 +1454,7 @@ pub fn coda_ripristina_ora(app: Nucleo, stato: StatoLettore, numero: u64) -> Esi
         chiudi_ascolto(&app, lettore);
         lettore.coda = Queue::restore(prima.istantanea);
         lettore.coda_curata = prima.curata;
+        contesto_sostituito(lettore, prima.contesto);
         let corrente = lettore.coda.current().filter(|_| prima.avviata);
         let Some(id) = corrente else {
             lettore.ferma();
@@ -1305,8 +1597,20 @@ pub async fn mescola(app: Nucleo) -> Esito<()> {
 }
 
 /// [`mescola`], sul posto: vedi [`ripeti_ora`].
+///
+/// Il giro di Spotify: spento → shuffle → Smart Shuffle → spento. Smart
+/// Shuffle vuole i suoi proposti, e se non ce n'è nessuno — una libreria
+/// senza niente di simile, una sessione — dallo shuffle si torna a spento,
+/// come se non ci fosse.
 pub fn mescola_ora(app: Nucleo, stato: StatoLettore) -> Esito<()> {
     if let Strada::Fatto = strada(&app, &Gesto::Shuffle).map_err(errore)? {
+        return Ok(());
+    }
+    let verso_smart = con_lettore(&stato, |lettore| {
+        Ok(lettore.sessione.is_none() && lettore.coda.shuffle() && !lettore.coda.smart())
+    })
+    .map_err(errore)?;
+    if verso_smart && proponi_per_smart(&app, &stato, false) {
         return Ok(());
     }
     con_lettore(&stato, |lettore| {
@@ -1425,6 +1729,102 @@ pub fn righe_della_coda(
 mod prove {
     use super::*;
 
+    /// La scelta dell'autoplay entra solo nella coda che si era fotografata,
+    /// e chi accoda lo sa: è la risposta che decide se lo stato parte.
+    #[test]
+    fn la_scelta_dell_autoplay_si_accoda_solo_sulla_coda_fotografata() {
+        let mut coda = Queue::new();
+        coda.play_tracks(vec![1, 2], 1, 0);
+        let esclusi = coda.in_play_order();
+        assert!(accoda_la_scelta(&mut coda, 2, &esclusi, 9));
+        assert_eq!(coda.peek_next(), Some(9));
+        // Adesso un dopo c'è: una seconda scelta non entra, e non si dice.
+        assert!(!accoda_la_scelta(&mut coda, 2, &esclusi, 8));
+        // Il corrente è cambiato nel frattempo: chi l'ha cambiato ha deciso.
+        let mut altra = Queue::new();
+        altra.play_tracks(vec![1, 3], 1, 0);
+        assert!(!accoda_la_scelta(&mut altra, 2, &esclusi, 9));
+        assert_eq!(altra.peek_next(), None);
+    }
+
+    /// Una scelta accodata senza mandare lo stato non si vede: la finestra
+    /// aggiorna coda e «perché» solo da `riproduzione:stato`, e il pannello
+    /// restava senza il brano dopo per tutto l'ultimo brano. E la coda non si
+    /// salvava: uscendo in quel momento la scelta non arrivava sul disco.
+    #[test]
+    fn l_autoplay_che_accoda_manda_lo_stato_e_salva_la_coda() {
+        let codice = include_str!("coda.rs");
+        let codice = codice.split("\n#[cfg(test)]").next().unwrap_or(codice);
+        let inizio = codice
+            .find("fn accoda_l_autoplay_se_serve(")
+            .expect("la regola c'è");
+        let corpo = &codice[inizio..];
+        let accoda = corpo
+            .find("accoda_la_scelta(&mut lettore.coda")
+            .expect("si accoda passando dalla regola");
+        let dopo = &corpo[accoda..];
+        let ramo = &dopo[..dopo.find("Ok(true)").expect("il ramo finisce")];
+        assert!(ramo.contains("salva_coda("), "la coda non si salva: {ramo}");
+        assert!(ramo.contains("manda_stato("), "lo stato non parte: {ramo}");
+    }
+
+    /// Il preparatore e il tasto «Avanti» passano tutti e due dalla stessa
+    /// regola: un «Avanti» premuto dalla notifica sull'ultimo brano, prima che
+    /// il preparatore abbia scelto, trova il brano dell'autoplay invece di
+    /// fermare la musica.
+    #[test]
+    fn preparatore_e_avanti_accodano_l_autoplay_con_la_stessa_regola() {
+        let fili = include_str!("fili.rs");
+        let inizio = fili
+            .find("fn prepara_prossimo_adesso(")
+            .expect("il preparatore c'è");
+        assert!(fili[inizio..].contains("accoda_l_autoplay_se_serve(app, &stato)"));
+        let principale = include_str!("mod.rs");
+        let inizio = principale
+            .find("pub fn prossimo_ora(")
+            .expect("il tasto «Avanti» c'è");
+        let corpo = &principale[inizio..];
+        let corpo = &corpo[..corpo.find("\n}\n").expect("la funzione finisce")];
+        let regola = corpo
+            .find("accoda_l_autoplay_se_serve(")
+            .expect("«Avanti» passa dalla regola");
+        let salto = corpo
+            .find("gesto_di_coda_saltando(")
+            .expect("«Avanti» salta");
+        assert!(regola < salto, "la regola va prima del salto");
+    }
+
+    /// Il timer «alla fine di questo brano» non si spegne per una rete caduta a
+    /// metà brano — la ripresa lo riprende, e deve ancora fermarsi alla sua
+    /// fine — ma si spegne quando la ripresa da sola viene lasciata e la musica
+    /// resta ferma.
+    #[test]
+    fn il_timer_di_fine_brano_sopravvive_a_una_rete_caduta() {
+        let principale = include_str!("mod.rs");
+        let inizio = principale
+            .find("fn fermato(app: &Nucleo")
+            .expect("il ramo `Fermato` c'è");
+        let corpo = &principale[inizio..];
+        let corpo = &corpo[..corpo.find("\n}\n").expect("la funzione finisce")];
+        assert!(
+            corpo.contains(
+                "if !rete_caduta {\n        spegni_il_timer_di_fine_brano(stato_lettore);"
+            ),
+            "il timer si spegne solo se la fermata non è di una rete caduta"
+        );
+        assert_eq!(corpo.matches("spegnimento.compare_exchange").count(), 0);
+        let riapertura = include_str!("riapertura.rs");
+        let inizio = riapertura
+            .find("fn tenta_finche_serve(")
+            .expect("la ripresa da sola c'è");
+        let corpo = &riapertura[inizio..];
+        let corpo = &corpo[..corpo.find("\n}\n").expect("la funzione finisce")];
+        let lasciata = corpo
+            .find("ripresa da sola lasciata")
+            .expect("la ripresa si lascia");
+        assert!(corpo[lasciata..].contains("spegni_il_timer_di_fine_brano(&stato)"));
+    }
+
     // ── la coda di «Sfoglia» che arriva dopo il catalogo (D6) ──
 
     fn coda_di(tracks: Vec<i64>) -> QueueSnapshot {
@@ -1435,6 +1835,7 @@ mod prove {
             order_pos: Some(0),
             shuffle: false,
             repeat: RepeatMode::Off,
+            ..Default::default()
         }
     }
 
@@ -1471,6 +1872,7 @@ mod prove {
             order_pos: Some(1),
             shuffle: true,
             repeat: RepeatMode::All,
+            ..Default::default()
         };
         let senza = senza_i_brani(&prima, &[30_001]).expect("ne nominava uno");
         assert_eq!(senza.tracks, vec![1, 2]);
@@ -1507,11 +1909,15 @@ mod prove {
     /// diversa sì.
     #[test]
     fn la_stessa_lista_riavviata_non_si_mette_da_parte() {
-        assert!(!c_e_da_rimettere(&[1, 2], Some(&[1, 2])));
-        assert!(!c_e_da_rimettere(&[], Some(&[1, 2])));
-        assert!(!c_e_da_rimettere(&[], None));
-        assert!(c_e_da_rimettere(&[1, 2], Some(&[3])));
-        assert!(c_e_da_rimettere(&[1, 2], None));
+        assert!(!c_e_da_rimettere(&[1, 2], &[1, 2], Some(&[1, 2])));
+        assert!(!c_e_da_rimettere(&[], &[], Some(&[1, 2])));
+        assert!(!c_e_da_rimettere(&[], &[], None));
+        assert!(c_e_da_rimettere(&[1, 2], &[1, 2], Some(&[3])));
+        assert!(c_e_da_rimettere(&[1, 2], &[1, 2], None));
+        // Con due brani dell'utente in coda: la stessa lista riavviata non ha
+        // perso niente, e «Svuota» sì.
+        assert!(!c_e_da_rimettere(&[1, 2, 9, 8], &[1, 2], Some(&[1, 2])));
+        assert!(c_e_da_rimettere(&[9, 8], &[], None));
     }
 
     /// La coda del giro guidato, intatta, non è una coda di qualcuno.

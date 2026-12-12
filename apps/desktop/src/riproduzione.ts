@@ -27,6 +27,7 @@ import {
   type Tempo,
 } from "./ipc";
 import { CODA_VUOTA, laCodaChiesta, laCodaDelloStato, statoConLaCoda } from "./codaTenuta";
+import { NESSUNA_PARTE } from "./partiCoda";
 import { ETA, FINESTRA, SALTO, creaOrologio } from "./orologio";
 import { useAscolto } from "./pagine";
 import { apreAncora } from "./apertura";
@@ -56,12 +57,15 @@ const FERMO: StatoRiproduzione = {
   posizioneMs: 0,
   durataMs: 0,
   shuffle: false,
+  mono: false,
+  smart: false,
   ripeti: "off",
   volume: 1,
   muto: false,
   coda: [],
   versioneCoda: 0,
   posizioneCoda: null,
+  parti: NESSUNA_PARTE,
   eqAttivo: false,
   eqGuadagni: [],
   // `normale`, come il motore: il valore di ripiego finché il nucleo non
@@ -70,6 +74,7 @@ const FERMO: StatoRiproduzione = {
   replaygain: "normale",
   spegnimentoMs: null,
   autoplay: false,
+  continuaDaSolo: false,
   dissolvenzaS: 0,
   latenzaMs: 0,
   // Zero **non** è il valore vero dell'anticipo: è «il nucleo non l'ha ancora
@@ -387,7 +392,11 @@ export function useRiproduzione(): Riproduzione {
       const { inPausa, durataMs } = ancora.current;
       // Fermo: la posizione è quella dell'ancora, e l'ha già scritta
       // `ancoraggio`. Non ci si riarma — riaccende lei quando riparte.
-      if (inPausa) {
+      //
+      // Nascosta, lo stesso: nessuno guarda la barra, e sul telefono il nucleo
+      // smette di mandare colpi alla pagina che non si vede. Torna in vista, e
+      // il primo colpo che arriva riaccende da `ancoraggio`.
+      if (inPausa || document.hidden) {
         prossimo.current = 0;
         return;
       }
@@ -496,6 +505,19 @@ export function useRiproduzione(): Riproduzione {
     return () => {
       vivo.current = false;
     };
+  }, []);
+  // La pagina dice al nucleo se si vede: al montaggio — una WebView nuova
+  // nasce visibile senza nessun `visibilitychange` — e a ogni cambio. Sul
+  // telefono l'orologio del lettore manda la posizione solo alla pagina in
+  // vista, e a schermo spento la musica non sveglia più la WebView quattro
+  // volte al secondo. Sul computer il nucleo la registra e basta.
+  useEffect(() => {
+    const di = () => {
+      ipc.telefonoInVista(!document.hidden).catch(() => undefined);
+    };
+    di();
+    document.addEventListener("visibilitychange", di);
+    return () => document.removeEventListener("visibilitychange", di);
   }, []);
   // La coda in mano, e la versione con cui il nucleo l'ha numerata (S7-5): l'evento
   // non la porta se non è cambiata, e questo è l'unico posto che la rimette nello

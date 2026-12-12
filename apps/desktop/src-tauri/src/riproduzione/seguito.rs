@@ -429,6 +429,9 @@ pub(super) fn abbozzo(app: &Nucleo, lettore: &Lettore) -> Abbozzo {
             .filter(|nome| !lettore.motore.filo_caduto() && nome == lettore.motore.dispositivo());
         guasto
     });
+    // Solo una lettura atomica: `try_state` restituisce il registro, non prende
+    // il lucchetto — che del resto è già in mano a chi ci ha chiamati.
+    let spegnimento_ms = stato_lettore.as_ref().and_then(quanto_manca);
     Abbozzo {
         // La voce di calibrazione non sta in coda: mentre suona, la barra
         // mostra lei e non il brano che ripartirà dopo, che con la posizione
@@ -452,6 +455,8 @@ pub(super) fn abbozzo(app: &Nucleo, lettore: &Lettore) -> Abbozzo {
             posizione_ms: insieme::posizione_da_mostrare(lettore, &posizione)
                 .unwrap_or(posizione.ms),
             shuffle: lettore.coda.shuffle(),
+            mono: lettore.mono,
+            smart: lettore.coda.smart(),
             ripeti: nome_ripetizione(lettore.coda.repeat()).to_owned(),
             volume: lettore.volume.volume,
             muto: lettore.volume.muto,
@@ -460,14 +465,22 @@ pub(super) fn abbozzo(app: &Nucleo, lettore: &Lettore) -> Abbozzo {
             coda_in_pagina: None,
             versione_coda: 0,
             posizione_coda: lettore.coda.position(),
+            parti: super::coda::parti_della_coda(lettore),
+            in_attesa_della_rete: super::riapertura::riprende_da_sola(),
             eq_attivo: lettore.eq.attivo,
             eq_guadagni: lettore.eq.guadagni.clone(),
             replaygain: nome_normalizzazione(lettore.normalizzazione).to_owned(),
-            // Solo una lettura atomica: `try_state` restituisce il registro,
-            // non prende il lucchetto — che del resto è già in mano a chi ci ha
-            // chiamati.
-            spegnimento_ms: stato_lettore.as_ref().and_then(quanto_manca),
+            spegnimento_ms,
             autoplay: lettore.autoplay,
+            // `Some(0)` è il timer «alla fine di questo brano»: dopo non viene
+            // niente, autoplay o no. Vedi `fili::quanto_manca`.
+            // E se l'autoplay ha già cercato dopo questo brano senza trovare
+            // niente (`autoplay_a_vuoto`), «Avanti» fermerebbe la musica.
+            continua_da_solo: insieme::autoplay(lettore)
+                && spegnimento_ms != Some(0)
+                && lettore
+                    .autoplay_a_vuoto
+                    .is_none_or(|brano| lettore.coda.current() != Some(brano)),
             dissolvenza_s: lettore.dissolvenza_s,
             latenza_ms: lettore.latenza_ms,
             // Dal dominio, non da qui: è la stessa costante che `riga_attiva`

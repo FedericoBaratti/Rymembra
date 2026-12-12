@@ -856,3 +856,120 @@ fn i_brani_di_un_album_hanno_il_tetto_della_cornice() {
         3
     );
 }
+
+/// Una misura riuscita del volume per il brano `id`, com'è scritta dalla passata.
+fn misura(c: &Connection, id: i64, lufs: f64, picco: f64, tentato_at: i64) {
+    c.execute(
+        "INSERT INTO track_intensita (track_id, versione, lufs, picco, durata_ms, esito, tentato_at)
+         VALUES (?1, ?2, ?3, ?4, 180000, 'ok', ?5)
+         ON CONFLICT(track_id) DO UPDATE SET lufs = excluded.lufs, picco = excluded.picco,
+           tentato_at = excluded.tentato_at",
+        rusqlite::params![
+            id,
+            i64::from(rymembra_play::intensita::VERSIONE),
+            lufs,
+            picco,
+            tentato_at
+        ],
+    )
+    .expect("misura");
+}
+
+#[test]
+fn il_catalogo_porta_il_volume_che_si_sa_e_niente_quando_non_si_sa() {
+    let c = libreria();
+    locali(&c, [1, 2, 3]);
+    misura(&c, 1, -9.5, 0.98, 10);
+    c.execute(
+        "UPDATE tracks SET replaygain_track_db = -6.5, replaygain_album_db = -7.25 WHERE id = 2",
+        [],
+    )
+    .unwrap();
+    // Una misura non riuscita non parte: non è un numero.
+    c.execute(
+        "INSERT INTO track_intensita (track_id, versione, esito, tentato_at)
+         VALUES (3, ?1, 'lento', 10)",
+        [i64::from(rymembra_play::intensita::VERSIONE)],
+    )
+    .unwrap();
+    let pagina = condivisa::pagina_catalogo(&c, 0, 499).unwrap();
+    let volume = |id: i64| {
+        pagina
+            .brani
+            .iter()
+            .find(|b| b.id == id)
+            .and_then(|b| b.volume)
+    };
+    let misurato = volume(1).expect("il brano misurato porta il volume");
+    assert_eq!(misurato.lufs, Some(-9.5));
+    assert_eq!(misurato.picco, Some(0.98));
+    assert_eq!(misurato.versione, Some(rymembra_play::intensita::VERSIONE));
+    assert_eq!(misurato.durata_ms, Some(180_000));
+    assert_eq!(misurato.tag_brano_db, None);
+    let col_tag = volume(2).expect("il brano coi tag porta il volume");
+    assert_eq!(col_tag.tag_brano_db, Some(-6.5));
+    assert_eq!(col_tag.tag_album_db, Some(-7.25));
+    assert_eq!(col_tag.lufs, None);
+    assert_eq!(volume(3), None, "una misura lenta non è un volume");
+
+    // Senza volume il campo non c'è proprio: la riga è quella di un
+    // dispositivo che non lo conosce, e l'impronta del suo secchio con lei.
+    let senza = pagina.brani.iter().find(|b| b.id == 3).unwrap();
+    let json = serde_json::to_value(senza).unwrap();
+    assert!(json.get("volume").is_none(), "{json}");
+}
+
+#[test]
+fn una_misura_nuova_cambia_il_secchio_del_suo_brano_anche_col_riassunto_ricordato() {
+    // La passata del volume non scrive su `tracks`: la generazione resta
+    // quella, e il riassunto ricordato non deve nascondere la misura.
+    let c = libreria();
+    locali(&c, [1, 2, 600]);
+    let cache = Mutex::new(Ricordate::default());
+    let prima = condivisa::riassunto_con(&c, &cache).unwrap();
+    misura(&c, 600, -14.0, 0.7, 20);
+    let dopo = condivisa::riassunto_con(&c, &cache).unwrap();
+    assert_eq!(dopo.generazione, prima.generazione, "tracks non è cambiata");
+    assert_eq!(cache.lock().unwrap().costruiti(), 2, "ma si è ricalcolato");
+    let diversi: Vec<i64> = prima
+        .secchi
+        .iter()
+        .zip(&dopo.secchi)
+        .filter(|(a, b)| a.impronta != b.impronta)
+        .map(|(a, _)| a.da_id)
+        .collect();
+    assert_eq!(diversi, vec![500], "solo il secchio del brano misurato");
+    // Rimisurato uguale ma più tardi: si ricalcola, e l'impronta non cambia.
+    misura(&c, 600, -14.0, 0.7, 30);
+    let ancora = condivisa::riassunto_con(&c, &cache).unwrap();
+    assert_eq!(ancora.secchi, dopo.secchi);
+}
+
+#[test]
+fn il_volume_storto_di_un_altro_dispositivo_vale_niente_e_non_la_pagina() {
+    // Un campo che serve solo al volume non deve far rifiutare la pagina: il
+    // secchio resterebbe aperto e si rileggerebbe uguale ogni cinque minuti.
+    let c = libreria();
+    locali(&c, [1]);
+    let pagina = condivisa::pagina_catalogo(&c, 0, 499).unwrap();
+    let mut json = serde_json::to_value(&pagina).unwrap();
+    for storto in [
+        serde_json::json!("forte"),
+        serde_json::json!({ "lufs": "tanto" }),
+        serde_json::Value::Null,
+        serde_json::json!([1, 2]),
+    ] {
+        json["brani"][0]["volume"] = storto.clone();
+        let letta: condivisa::PaginaCatalogo =
+            serde_json::from_value(json.clone()).expect("la pagina si legge lo stesso");
+        assert_eq!(letta.brani[0].volume, None, "{storto}");
+        assert_eq!(letta.brani[0].title, pagina.brani[0].title);
+    }
+    // E uno giusto si legge.
+    json["brani"][0]["volume"] = serde_json::json!({ "tagBranoDb": -3.5 });
+    let letta: condivisa::PaginaCatalogo = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        letta.brani[0].volume.and_then(|v| v.tag_brano_db),
+        Some(-3.5)
+    );
+}

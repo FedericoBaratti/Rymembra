@@ -2060,6 +2060,65 @@ pub(crate) fn file_da_mostrare(
     Ok(immagine.unwrap_or(percorso))
 }
 
+/// Il file da condividere per un brano: il suo, se sta su questo dispositivo.
+///
+/// Le regole di [`file_da_mostrare`] — niente catalogo, niente righe di un
+/// altro dispositivo — e in più due: niente cloud, che qui non ha un file
+/// (`nuvola://…`), e niente pezzi di un'immagine CD, il cui file è il disco
+/// intero e non il brano. La finestra offre «Condividi il file» solo dove si
+/// può; il controllo sta qui perché un comando è una porta.
+///
+/// # Errori
+///
+/// Quelli di [`file_da_mostrare`]; `cloud.readOnly` per un brano del
+/// cloud; `playback.sourceUnavailable` per il pezzo di un'immagine CD.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn file_da_condividere(
+    connection: &rusqlite::Connection,
+    id: i64,
+) -> Result<String, AppError> {
+    let percorso = file_da_mostrare(connection, id)?;
+    if rymembra_domain::nuvola::e_nuvola(&percorso) {
+        return Err(AppError::new(ErrorCode::CloudReadOnly));
+    }
+    let d_immagine: bool = connection
+        .query_row(
+            "SELECT immagine IS NOT NULL FROM tracks WHERE id = ?1",
+            [id],
+            |riga| riga.get(0),
+        )
+        .map_err(|err| rymembra_app::db::codice_da_sqlite("immagine di un brano", &err))?;
+    if d_immagine {
+        return Err(AppError::new(ErrorCode::PlaybackSourceUnavailable {
+            track_id: Some(id),
+            path: None,
+        })
+        .with_cause("il pezzo di un'immagine CD non ha un file suo".to_owned()));
+    }
+    Ok(percorso)
+}
+
+/// Il tipo MIME di un file audio, dall'estensione, per il foglio di
+/// condivisione: chi riceve sceglie l'app giusta. Quel che non si riconosce è
+/// `audio/*`, che resta audio.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn tipo_audio(percorso: &str) -> &'static str {
+    let estensione = std::path::Path::new(percorso)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match estensione.as_deref() {
+        Some("mp3") => "audio/mpeg",
+        Some("flac") => "audio/flac",
+        Some("m4a" | "aac" | "alac" | "mp4") => "audio/mp4",
+        Some("ogg" | "oga" | "opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("aif" | "aiff") => "audio/aiff",
+        Some("wma") => "audio/x-ms-wma",
+        _ => "audio/*",
+    }
+}
+
 /// Apre nel browser la pagina pubblica di un brano di catalogo.
 ///
 /// # Perché esiste accanto a `esplora::esplora_apri_pagina`
@@ -2453,7 +2512,13 @@ pub struct Casa {
     pub aggiunti: Vec<AlbumSummary>,
     /// Quel che non si ascolta da mesi.
     pub trascurati: Vec<TrackSummary>,
+    /// I contesti da cui si è ascoltato di recente — album, playlist,
+    /// artisti, i preferiti — per la griglia in cima alla Home del telefono.
+    pub contesti: Vec<rymembra_app::raccolta::Contesto>,
 }
+
+/// Quanti contesti nella griglia della Home: due colonne per quattro righe.
+const CONTESTI_DELLA_CASA: usize = 8;
 
 /// Compone la Home.
 ///
@@ -2493,12 +2558,15 @@ pub async fn casa(app: tauri::AppHandle) -> Esito<Casa> {
         // vedi `rymembra_app::library::trascurati`.
         let trascurati = rymembra_app::library::trascurati(connection, adesso_ms(), 12)?;
 
+        let contesti = rymembra_app::raccolta::contesti(connection, CONTESTI_DELLA_CASA)?;
+
         Ok(Casa {
             riprendi,
             riprendi_ms,
             recenti,
             aggiunti,
             trascurati,
+            contesti,
         })
     })
     .await
@@ -2882,6 +2950,7 @@ const ANCORE_GUIDA: &[&str] = &[
     "playback",
     "output",
     "crossfade",
+    "streaming",
     "sleep",
     "spectrum",
     "shortcuts",
@@ -3519,6 +3588,53 @@ mod prove_della_scansione {
             !format!("{rifiutata:?}").contains(&"a".repeat(64)),
             "il rifiuto non porta la chiave dell'altro dispositivo"
         );
+    }
+
+    /// «Condividi il file»: il file di un brano di qui sì; il pezzo di
+    /// un'immagine CD e un brano del cloud no. Catalogo e righe specchio li
+    /// rifiuta già `file_da_mostrare`, con le sue prove.
+    #[test]
+    fn condividere_vuole_un_file_di_qui_tutto_suo() {
+        let dir = tempfile::tempdir().expect("cartella");
+        let stato = Stato::apri(dir.path().to_path_buf());
+        let mut guardia = stato.libreria.lock().expect("lucchetto");
+        let libreria = guardia.as_mut().expect("libreria aperta");
+        libreria
+            .connection
+            .execute_batch(
+                "INSERT INTO tracks (id, path, track_key, title, artist, album, album_key,
+                                     duration_ms, file_size, date_added, date_modified)
+                 VALUES (1, '/storage/Music/a.flac', 'k1', 'T', 'A', 'Al', 'g', 1000, 1, 0, 0),
+                        (3, 'nuvola://onedrive-k3x7q2ab/Musica/b.mp3', 'k3', 'T', 'A', 'Al', 'g',
+                         1000, 1, 0, 0);
+                 INSERT INTO tracks (id, path, track_key, title, artist, album, album_key,
+                                     duration_ms, file_size, date_added, date_modified,
+                                     immagine, inizio_cd, fine_cd)
+                 VALUES (2, '/storage/Music/Album.cue|03', 'k2', 'T3', 'A', 'Al', 'g', 1000, 1,
+                         0, 0, '/storage/Music/Album.ape', 7500, 15000);",
+            )
+            .expect("banco");
+        assert_eq!(
+            file_da_condividere(&libreria.connection, 1).expect("un file"),
+            "/storage/Music/a.flac"
+        );
+        let codice = |id| {
+            file_da_condividere(&libreria.connection, id)
+                .expect_err("non si condivide")
+                .code()
+                .kind()
+                .code()
+        };
+        assert_eq!(codice(2), "playback.sourceUnavailable");
+        assert_eq!(codice(3), "cloud.readOnly");
+    }
+
+    #[test]
+    fn il_tipo_audio_viene_dall_estensione() {
+        assert_eq!(tipo_audio("/m/a.FLAC"), "audio/flac");
+        assert_eq!(tipo_audio("/m/a.mp3"), "audio/mpeg");
+        assert_eq!(tipo_audio("/m/a.opus"), "audio/ogg");
+        assert_eq!(tipo_audio("/m/senza"), "audio/*");
     }
 
     /// Il ciclo intero dell'attesa del turno, in una prova sola: i due posti

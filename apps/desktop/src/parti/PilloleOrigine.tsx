@@ -8,8 +8,8 @@
  *
  * Sul computer sono un gruppo di scelte (`Segmentato`, un `radiogroup`: le
  * opzioni si escludono, e le frecce girano dentro il gruppo); sul telefono una
- * fila di pillole che scorre di lato, come quella della Libreria
- * (`PilloleLibreria`), con `aria-pressed` perché ognuna è un pulsante.
+ * fila di pillole che scorre di lato, come i chip della Libreria
+ * (`schermate/Raccolta.tsx`), con `aria-pressed` perché ognuna è un pulsante.
  *
  * Legge il pannello da sé e non da una prop: la barra della testata è un
  * disegno che non deve rifarsi a ogni `lontano:stato`.

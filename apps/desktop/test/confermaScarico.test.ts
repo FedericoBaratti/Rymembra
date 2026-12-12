@@ -133,14 +133,10 @@ test("«Scarica qui» chiede prima di accodare, e dopo aver tolto i dispositivi 
   );
   // Il «Scarica» della finestrella accoda e dice gli errori: non li lascia cadere.
   assert.match(corpo, /fai: \(\) => \{\s*accodaRighe\(ids\)\.catch\(segnalaErrore\);/);
-  // E l'accodamento è a blocchi, ripartendo da dove si era fermato dopo il sì ai dati mobili.
+  // E l'accodamento è a blocchi.
   const accodamento = corpoDi("accodaRighe");
   assert.ok(accodamento.includes("inBlocchi(ids, PER_VOLTA_SCARICO)"));
   assert.ok(accodamento.includes("ipc.lontanoScaricaRighe("));
-  assert.ok(
-    accodamento.indexOf("let fatti = 0") < accodamento.indexOf("conIlSiDeiDatiMobili("),
-    "`fatti` sta fuori dal gesto che si rifà",
-  );
 });
 
 test("il comando del nucleo che dice quanto pesa è registrato e la finestra lo chiama", () => {

@@ -11,7 +11,8 @@ use rymembra_domain::errors::{AppError, ErrorCodeKind};
 
 use super::{
     BranoAperto, Comando, Contesto, Evento, Intese, MARGINE_DEL_RITIRO_MS, PASSI_EQ, Posizione,
-    Segno, Sfumatura, Voce, avvicina, fattore_di_sfumatura, fotogrammi_da_ms, ms_da_fotogrammi,
+    Segno, Sfumatura, Spedito, Voce, avvicina, fattore_di_sfumatura, fotogrammi_da_ms,
+    ms_da_fotogrammi,
 };
 use crate::ancora::Mappa;
 use crate::decodifica::Decodificatore;
@@ -65,7 +66,7 @@ impl Contesto {
                   lo stesso elenco"
     )]
     pub(super) fn nuovo(
-        comandi: Receiver<Comando>,
+        comandi: Receiver<Spedito>,
         produttore: rtrb::Producer<f32>,
         coefficienti: rtrb::Producer<Coefficienti>,
         condiviso: Arc<Condiviso>,
@@ -95,6 +96,9 @@ impl Contesto {
             ascolto_entrante: 0,
             sfumatura: None,
             riallinea_segno: false,
+            svolta_sospesa: false,
+            blocco_sospeso: None,
+            via_della_fonte: None,
             uscenti: VecDeque::new(),
             prossimo: None,
             segni: VecDeque::new(),
@@ -127,6 +131,7 @@ impl Contesto {
             eq_bersaglio: [0.0; BANDE],
             eq_passi: 0,
             eq_in_attesa: None,
+            mono: false,
             campanello,
         }
     }
@@ -159,6 +164,26 @@ impl Contesto {
                 } else {
                     Ok(())
                 };
+                // Un brano in rete non ha ancora in mano il suo primo blocco —
+                // e, avviato a metà, sta ancora atterrando: la svolta si conta
+                // all'arrivo, e fino ad allora la pausa in corso resta dov'è.
+                // Vedi `Contesto::svolta_sospesa`. L'errore del salto, se c'è,
+                // lo consegnerà la prima lettura.
+                //
+                // Anche dall'inizio, e non solo a metà: contata subito, la
+                // callback ripartiva su un anello vuoto e suonava silenzio —
+                // contandolo fra i vuoti e facendo avanzare l'orologio — per
+                // le decine di millisecondi che il primo pacchetto ci mette ad
+                // arrivare dalla rete. Il brano risultava cominciato prima del
+                // suo primo campione.
+                if self
+                    .corrente
+                    .as_ref()
+                    .is_some_and(|corrente| corrente.in_atterraggio() || corrente.legge_altrove())
+                {
+                    self.svolta_sospesa = true;
+                    return;
+                }
                 // Contata **dopo** aver buttato l'anello, e la pausa in corso
                 // allineata dopo ancora: finché la svolta risulta in viaggio,
                 // `Intese::riprendi` lascia la pausa in corso alzata, e una
@@ -237,6 +262,10 @@ impl Contesto {
                 self.eq_bersaglio = if attivo { guadagni } else { [0.0; BANDE] };
                 self.eq_passi = PASSI_EQ;
             }
+            // Vale dal prossimo blocco decodificato: quel che è già
+            // nell'anello esce com'era. Un secondo o due, per una preferenza
+            // che si sceglie nelle Impostazioni e non a tempo di musica.
+            Comando::Mono { acceso } => self.mono = acceso,
             Comando::Chiudi => {}
         }
     }
@@ -377,6 +406,9 @@ impl Contesto {
     fn scarta_in_volo(&mut self) -> u64 {
         self.campanello.suona();
         self.resto.clear();
+        // Un blocco che aspettava l'entrante è del punto di prima, come
+        // `resto`: se ne va con lui.
+        self.blocco_sospeso = None;
         self.condiviso.svuota.store(true, Ordering::Release);
         // La callback gira ogni pochi millisecondi: un decimo di secondo senza
         // risposta vuol dire un flusso che non gira. Vedi sopra cosa succede
@@ -426,6 +458,7 @@ impl Contesto {
         let livello = brano.livello;
         let etichetta = brano.etichetta;
         let formato = brano.decodificatore.formato_suonato();
+        self.conta_la_svolta_sospesa();
         self.scarta_in_volo();
         self.corrente = Some(brano.decodificatore);
         self.etichetta_corrente = etichetta;
@@ -491,6 +524,25 @@ impl Contesto {
         self.riallinea_segno = true;
         self.mappa_sporca = true;
         cercato
+    }
+
+    /// Un brano avviato a metà è atterrato: la svolta si conta e la pausa in
+    /// corso va dove la vuole chi comanda, come `esegui(Suona)` fa subito per
+    /// un file. Vedi [`Contesto::svolta_sospesa`].
+    pub(super) fn chiudi_la_svolta_sospesa(&mut self) {
+        if std::mem::take(&mut self.svolta_sospesa) {
+            self.intese.eseguite.fetch_add(1, Ordering::SeqCst);
+            self.intese.allinea(&self.condiviso);
+        }
+    }
+
+    /// Una svolta sospesa che non atterrerà più — un altro brano, uno stop —
+    /// si conta lo stesso, o `Intese::in_viaggio` resterebbe vero per sempre.
+    /// La pausa no: la mette a posto la svolta che la sostituisce.
+    fn conta_la_svolta_sospesa(&mut self) {
+        if std::mem::take(&mut self.svolta_sospesa) {
+            self.intese.eseguite.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Il numero di un ascolto che comincia adesso: vedi [`Segno::ascolto`].
@@ -567,6 +619,7 @@ impl Contesto {
     /// come se suonasse. La posizione vuota si scrive **prima** dell'annuncio,
     /// perché l'annuncio se la porta dietro — vedi [`Annuncio::posizione`].
     pub(super) fn ferma(&mut self) {
+        self.conta_la_svolta_sospesa();
         self.scarta_in_volo();
         self.corrente = None;
         self.prossimo = None;

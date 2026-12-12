@@ -46,7 +46,7 @@ test("dopo una coda finita il brano nuovo si dice", () => {
 test("la regione del brano sta sotto #radice, sempre montata, e si dice gentile", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   // Accanto alle due regioni delle notizie, fuori da `.finestra-app`.
-  const dopo = app.slice(app.indexOf("<Annuncio testo={notizia} />"));
+  const dopo = app.slice(app.indexOf("<Annuncio testo={notizia?.testo ?? null} />"));
   assert.match(dopo.slice(0, dopo.indexOf("{Studio !== null")), /<AnnuncioDelBrano \/>/);
   const annuncio = readFileSync(new URL("../src/parti/Annuncio.tsx", import.meta.url), "utf8");
   const regione = annuncio.slice(annuncio.indexOf("export function AnnuncioDelBrano"));

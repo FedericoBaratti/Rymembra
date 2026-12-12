@@ -47,7 +47,7 @@ function pannello(online: boolean): StatoLontano {
     chiave: null,
     impronta: null,
     relay: null,
-    datiMobili: "chiedi",
+    datiMobili: "no",
     errore: null,
     dispositivi: [dispositivo(online)],
     invito: null,

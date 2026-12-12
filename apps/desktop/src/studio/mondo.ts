@@ -171,6 +171,17 @@ export const CASA: Casa = {
   recenti: BRANI.slice(0, 8),
   aggiunti: ALBUM.slice(4, 10),
   trascurati: BRANI.slice(20, 28),
+  contesti: [
+    ...ALBUM.slice(0, 5).map((a, i) => ({
+      tipo: "album" as const,
+      chiave: a.albumKey,
+      ultimoMs: 1_000 - i,
+      titolo: a.title,
+      sottotitolo: a.artist,
+      copertina: a.coverArtHash,
+    })),
+    { tipo: "preferiti" as const, chiave: "", ultimoMs: 900, titolo: null, sottotitolo: null, copertina: null },
+  ],
 };
 
 export const SETTIMANA: readonly Raccolta[] = [
@@ -294,12 +305,16 @@ export function statoFinto(conBrano: boolean, inPausa: boolean): StatoRiproduzio
     posizioneMs: 96_000,
     durataMs: conBrano ? IN_ASCOLTO.durationMs : 0,
     shuffle: false,
+    mono: false,
+    smart: false,
     ripeti: "all",
     volume: 0.72,
     muto: false,
     coda: conBrano ? [1, 2, 3, 4, 5, 6, 7] : [],
     versioneCoda: 0,
     posizioneCoda: 0,
+    // Due in coda e il resto dall'album: l'anteprima mostra le parti.
+    parti: { inCoda: 2, consigliati: [], autoplay: [], contesto: { tipo: "album", chiave: "", nome: "Kind of Blue" } },
     // Piatto e spento: l'anteprima mostra come si disegna il lettore, non
     // come suona.
     eqAttivo: false,
@@ -307,6 +322,7 @@ export function statoFinto(conBrano: boolean, inPausa: boolean): StatoRiproduzio
     replaygain: "normale",
     spegnimentoMs: null,
     autoplay: false,
+    continuaDaSolo: false,
     dissolvenzaS: 0,
     latenzaMs: 0,
     anticipoMs: 0,

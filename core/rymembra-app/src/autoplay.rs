@@ -1085,6 +1085,96 @@ fn ascolti_di(
     Ok(fuori)
 }
 
+/// Quanti consigliati si propongono in fondo a una playlist.
+pub const CONSIGLIATI: usize = 10;
+
+/// Quanti brani della playlist fanno da semi ai consigliati.
+const SEMI_DEI_CONSIGLIATI: usize = 5;
+
+/// I brani da proporre in fondo a una playlist fatta a mano: quelli che le
+/// radio dei suoi brani porterebbero, tolti quelli che la playlist ha già.
+///
+/// I semi sono al più cinque brani della playlist, sparsi lungo l'elenco;
+/// `giro` li fa scorrere, così «Aggiorna» parte da altri semi. Niente rete:
+/// solo la libreria e le sue analisi, come la radio.
+///
+/// # Errori
+///
+/// `library.playlistNotFound`; `db.queryFailed` se il database non risponde.
+pub fn consigliati(
+    connection: &Connection,
+    playlist_id: i64,
+    giro: u32,
+    adesso_ms: i64,
+    origine: &Origine,
+) -> Result<Vec<TrackSummary>, AppError> {
+    let brani: Vec<i64> = crate::playlists::tracks(connection, playlist_id)?
+        .into_iter()
+        .map(|brano| brano.id)
+        .filter(|id| *id > 0)
+        .collect();
+    if brani.is_empty() {
+        return Ok(Vec::new());
+    }
+    let semi = semi_dei_consigliati(&brani, giro);
+    let gia: std::collections::HashSet<i64> = brani.iter().copied().collect();
+    let mut scelti: Vec<i64> = Vec::new();
+    for seme in semi {
+        for id in radio(connection, seme, CONSIGLIATI, adesso_ms, origine)? {
+            if !gia.contains(&id) && !scelti.contains(&id) {
+                scelti.push(id);
+            }
+        }
+    }
+    // Uno per seme a turno, invece di tutti quelli del primo: dieci brani
+    // vicini a un brano solo non sono consigli per la playlist.
+    let mut alternati = alterna_per_seme(&scelti, CONSIGLIATI);
+    alternati.truncate(CONSIGLIATI);
+    library::summaries_by_id(connection, &alternati)
+}
+
+/// I semi: al più [`SEMI_DEI_CONSIGLIATI`] brani distinti, presi a passo
+/// regolare lungo l'elenco, a partire da `giro`.
+fn semi_dei_consigliati(brani: &[i64], giro: u32) -> Vec<i64> {
+    let mut distinti: Vec<i64> = Vec::new();
+    for id in brani {
+        if !distinti.contains(id) {
+            distinti.push(*id);
+        }
+    }
+    let quanti = distinti.len().min(SEMI_DEI_CONSIGLIATI);
+    if quanti == 0 {
+        return Vec::new();
+    }
+    let passo = distinti.len().div_euclid(quanti);
+    let partenza = usize::try_from(giro).unwrap_or(0);
+    (0..quanti)
+        .filter_map(|indice| {
+            let posto = (partenza + indice * passo.max(1)) % distinti.len();
+            distinti.get(posto).copied()
+        })
+        .collect()
+}
+
+/// I primi `quanti` di un elenco che arriva a blocchi per seme, presi a turno:
+/// il primo di ogni blocco, poi il secondo, e così via. I blocchi qui non si
+/// distinguono più, quindi si prende a passo l'elenco intero.
+fn alterna_per_seme(scelti: &[i64], quanti: usize) -> Vec<i64> {
+    let blocchi = scelti.chunks(CONSIGLIATI).collect::<Vec<_>>();
+    let mut fuori = Vec::with_capacity(quanti);
+    for riga in 0..CONSIGLIATI {
+        for blocco in &blocchi {
+            if let Some(id) = blocco.get(riga) {
+                fuori.push(*id);
+                if fuori.len() == quanti {
+                    return fuori;
+                }
+            }
+        }
+    }
+    fuori
+}
+
 #[cfg(test)]
 mod prove {
     use super::*;
@@ -1872,5 +1962,20 @@ mod prove {
             coda.iter().all(|id| *id % 100 == 1),
             "un brano del PC spento è finito nella radio: {coda:?}"
         );
+    }
+
+    #[test]
+    fn i_semi_dei_consigliati_sono_sparsi_e_scorrono_col_giro() {
+        let brani: Vec<i64> = (1..=10).collect();
+        assert_eq!(semi_dei_consigliati(&brani, 0), [1, 3, 5, 7, 9]);
+        assert_eq!(semi_dei_consigliati(&brani, 1), [2, 4, 6, 8, 10]);
+        assert_eq!(semi_dei_consigliati(&[4, 4, 2], 0), [4, 2]);
+        assert!(semi_dei_consigliati(&[], 3).is_empty());
+    }
+
+    #[test]
+    fn i_consigliati_si_alternano_fra_i_semi() {
+        let scelti: Vec<i64> = (1..=20).collect();
+        assert_eq!(alterna_per_seme(&scelti, 4), [1, 11, 2, 12]);
     }
 }

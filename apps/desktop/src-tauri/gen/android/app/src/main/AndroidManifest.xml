@@ -131,11 +131,14 @@
              di Rymembra quando la si riapre. Android ritrova lo stesso il
              compito di un'attività `singleTask` dal nome dell'attività, non
              dall'affinità: lanciatore, notifiche, link e Recenti tornano lì. -->
-        <!-- In verticale, per questo rilascio: in orizzontale i fogli, le
-             finestrelle e le notifiche della pagina non tengono conto della
-             barra di sistema che va di lato, né del ritaglio della fotocamera
-             (D-77). Da Android 16 gli schermi grandi (tablet, pieghevoli
-             aperti) ignorano il blocco: lì l'orizzontale resta possibile. -->
+        <!-- In verticale sul telefono (D-77): di lato la barra di sistema va su
+             un fianco, e la pagina è pensata per uno schermo alto. Su tablet e
+             pieghevoli aperti (almeno 600 dp sul lato corto) l'attività si
+             libera da sé quando nasce e a ogni cambio di configurazione
+             (`MainActivity.scegliIlVerso`): lì la barra resta in basso, e i
+             fogli, le notifiche e la terza colonna tengono conto del ritaglio
+             della fotocamera (`telefono.css`). Qui resta «verticale» perché
+             un telefono non parta mai di lato. -->
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:launchMode="singleTask"
@@ -261,6 +264,38 @@
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </receiver>
+
+        <!-- Il widget del lettore (vedi `WidgetLettore`). Esportato perché è il
+             sistema a mandargli gli aggiornamenti, che lo ridisegnano e basta.
+             I tasti del widget vanno a `TastiWidget`, che non è esportato: la
+             musica la comandano solo i `PendingIntent` di Rymembra. -->
+        <receiver
+            android:name=".WidgetLettore"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_lettore" />
+        </receiver>
+        <receiver
+            android:name=".TastiWidget"
+            android:exported="false" />
+
+        <!-- Il riquadro delle Impostazioni rapide: riproduci e pausa (vedi
+             `RiquadroLettore`). Lo lega solo il sistema, col suo permesso. -->
+        <service
+            android:name=".RiquadroLettore"
+            android:exported="true"
+            android:icon="@drawable/widget_play"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <!-- Le copertine per l'auto e la schermata di blocco, che stanno in un
              altro processo e un file privato non lo aprono. Esportato e senza

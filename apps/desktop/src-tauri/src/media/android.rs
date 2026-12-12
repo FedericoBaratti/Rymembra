@@ -240,6 +240,10 @@ fn traduci(app: &Nucleo, gesto: GestoAndroid) -> Option<Gesto> {
             crate::lontano::cambio_di_rete(app);
             return None;
         }
+        GestoAndroid::Apri(voce) => {
+            crate::telefono::scorciatoia_arrivata(app, voce);
+            return None;
+        }
         GestoAndroid::Mescola => Gesto::Auto(GestoAuto::Mescola),
         GestoAndroid::Ripeti => Gesto::Auto(GestoAuto::Ripeti),
         GestoAndroid::Piace => {
@@ -571,10 +575,12 @@ fn copertina_arrivata(app: &Nucleo) {
 
 /// Quel che la notifica deve mostrare per questo stato.
 fn scheda_di(app: &Nucleo, stato: &StatoRiproduzione, copertine: &CoverStore) -> Scheda {
-    let dopo = stato
-        .posizione_coda
-        .is_some_and(|dove| dove.saturating_add(1) < stato.coda.len())
-        || stato.ripeti == "all";
+    let dopo = super::c_e_un_dopo(
+        stato.posizione_coda,
+        stato.coda.len(),
+        stato.ripeti == "all",
+        stato.continua_da_solo,
+    );
     let Some(brano) = stato.brano.as_ref() else {
         return Scheda {
             id: 0,
@@ -591,6 +597,7 @@ fn scheda_di(app: &Nucleo, stato: &StatoRiproduzione, copertine: &CoverStore) ->
             mescola: stato.shuffle,
             ripeti: stato.ripeti.clone(),
             indice_coda: stato.posizione_coda,
+            attesa: false,
         };
     };
     Scheda {
@@ -615,5 +622,6 @@ fn scheda_di(app: &Nucleo, stato: &StatoRiproduzione, copertine: &CoverStore) ->
         mescola: stato.shuffle,
         ripeti: stato.ripeti.clone(),
         indice_coda: stato.posizione_coda,
+        attesa: stato.in_attesa_della_rete,
     }
 }

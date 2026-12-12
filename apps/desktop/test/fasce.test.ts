@@ -19,16 +19,66 @@ import { readFileSync } from "node:fs";
  */
 const sorgente = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
 
-test("le fasce stanno nella pila dei toast, sul computer e sul telefono, non nel flusso della pagina", () => {
+test("le fasce stanno nella riga degli avvisi, sul computer e sul telefono, non nel flusso della pagina", () => {
   const app = sorgente("App.tsx");
   // Nella pagina mai, nemmeno sul telefono (D7).
   assert.doesNotMatch(app, /\{!primoVisibile && MOBILE && notizieDiFascia\}/);
   assert.doesNotMatch(app, /\{!primoVisibile && notizieDiFascia\}/);
-  // Nella pila, e non quando c'è già un'altra copia viva: il primo avvio le
-  // mostra da sé, e così lo schermo intero (`avvisiGrande`).
-  const pila = app.slice(app.indexOf("<PilaToast"), app.indexOf("</PilaToast>"));
-  assert.match(pila, /\{!primoVisibile && !\(grande && conBrano\) && notizieDiFascia\}/);
+  // Una riga sola, montata una volta, fuori da quel che lo schermo intero
+  // rende `inert`: niente più copie per lo schermo intero (`avvisiGrande`) né
+  // il contenitore aderente in cima alla pagina.
+  assert.equal((app.match(/<PilaToast>/g) ?? []).length, 1);
+  assert.doesNotMatch(app, /avvisiGrande|aderenti-pagina/);
+  assert.equal((app.match(/avvisi=\{null\}/g) ?? []).length, 2, "«In riproduzione» non ha più la sua copia");
+  // Dentro, una copia viva sola per chiave: non col primo avvio, che le
+  // mostra da sé, né sotto lo Studio, che le mostra sopra di sé.
+  const pila = app.slice(app.indexOf("<PilaToast>"), app.indexOf("</PilaToast>"));
+  assert.match(pila, /\{!primoVisibile && !studioVisibile && notizieDiFascia\}/);
   assert.doesNotMatch(pila, /\{!MOBILE && !primoVisibile/);
+  // E tutti quelli che avvisano, nella stessa riga.
+  for (const chi of [
+    "<AvvisoCoda ",
+    "{avvisoCancellata}",
+    "{avvisoSostituita}",
+    "<AvvisiInsieme ",
+    "{avvisiDiStato(() => undefined)}",
+    "<StrisciaSpecchio ",
+    "<ToastImportazioni",
+    "<AvvisoAggiornamentoBreve ",
+  ]) {
+    assert.ok(pila.includes(chi), `manca ${chi} nella riga degli avvisi`);
+  }
+  // Gli stessi stati in Attività, fermi: chi ne ha scorso via uno lo ritrova.
+  const attivita = app.slice(app.indexOf("const contenutoAttivita = "));
+  assert.match(attivita.slice(0, attivita.indexOf("\n  );\n")), /\{avvisiDiStato\(chiudi\)\}/);
+  assert.match(sorgente("parti/Attivita.tsx"), /<AvvisiFermi value=\{true\}>\{stati\}<\/AvvisiFermi>/);
+});
+
+test("sul telefono la riga si scorre via col dito, e a schermo intero sale sopra la copertina", () => {
+  const foglio = sorgente("stile/telefono.css");
+  const riga = foglio.slice(foglio.indexOf(':root[data-forma="telefono"] .pila-toast > .riga-avviso {'));
+  const corpo = riga.slice(0, riga.indexOf("}"));
+  assert.match(corpo, /touch-action: pan-y;/);
+  assert.match(corpo, /transform: translateX\(var\(--via-x, 0px\)\);/);
+  // In basso, a schermo intero, ci sono i comandi: la riga non ci sta sopra.
+  const grande = foglio.slice(foglio.indexOf(':root[data-forma="telefono"]:has(.foglio-np) .pila-toast {'));
+  const corpoGrande = grande.slice(0, grande.indexOf("}"));
+  assert.match(corpoGrande, /bottom: auto;/);
+  assert.match(corpoGrande, /top: calc\(/);
+  // Dopo le altre posizioni della riga, che hanno lo stesso peso.
+  assert.ok(
+    foglio.indexOf(':root[data-forma="telefono"]:has(.foglio-np) .pila-toast {') >
+      foglio.indexOf(':root[data-forma="telefono"][data-tastiera] .pila-toast {'),
+  );
+  // Sotto il velo di una finestrella o di un foglio, che rendono inerte il
+  // resto: sopra si vedeva senza rispondere, e copriva le righe del foglio.
+  const base = sorgente("stile/artisti-cartelle.css");
+  const sotto = base.slice(base.indexOf(":root:has(.velo.scuro, .foglio-velo) .pila-toast {"));
+  assert.match(sotto.slice(0, sotto.indexOf("}")), /z-index: calc\(var\(--strato-velo\) - 1\);/);
+  // Niente × sul telefono: si manda via col dito.
+  const componente = sorgente("parti/RigaAvviso.tsx");
+  assert.match(componente, /\{!fermo && !MOBILE && \(/);
+  assert.match(componente, /spento: fermo \|\| !MOBILE,/);
 });
 
 test("sul telefono la fascia nella pila riempie la pila invece di restare larga 360 px", () => {
@@ -61,4 +111,22 @@ test("nel primo avvio le fasce galleggiano sopra la scheda e non spostano i tast
   const scheda = foglio.slice(foglio.indexOf(".primo-scheda {"));
   assert.doesNotMatch(scheda.slice(0, scheda.indexOf("}")), /position:/);
   assert.match(sorgente("Primo.tsx"), /<div className="primo-avvisi">\{avvisi\}<\/div>/);
+});
+
+test("sul telefono il segno della sessione ha la sua colonna nel mini lettore", () => {
+  // Quattro figli in tre colonne: «Avanti» scendeva in una seconda riga, che
+  // l'altezza fissa della scheda tagliava, e la riga degli avvisi ci finiva sopra.
+  const foglio = sorgente("stile/telefono-lettore.css");
+  const regola = foglio.slice(foglio.indexOf(':root[data-forma="telefono"] .mini-lettore:has(> .tasto-insieme-mini) {'));
+  assert.ok(regola.length > 0);
+  assert.match(regola.slice(0, regola.indexOf("}")), /grid-template-columns: minmax\(0, 1fr\) 36px var\(--dito\) var\(--dito\);/);
+  assert.match(sorgente("parti/MiniLettore.tsx"), /className="tasto-mini tasto-insieme-mini"/);
+});
+
+test("sul telefono la riga della sessione mostra anche la seconda frase", () => {
+  const foglio = sorgente("stile/telefono.css");
+  const prima = foglio.slice(foglio.indexOf(".fascia-insieme > .testo-avviso:has(> .sotto-insieme) > strong {"));
+  assert.match(prima.slice(0, prima.indexOf("}")), /white-space: nowrap;/);
+  const seconda = foglio.slice(foglio.indexOf(':root[data-forma="telefono"] .pila-toast .fascia-insieme .sotto-insieme {'));
+  assert.match(seconda.slice(0, seconda.indexOf("}")), /-webkit-line-clamp: 2;/);
 });

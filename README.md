@@ -403,22 +403,27 @@ a longer listening history than the public API offers.
   gives itself and a short fingerprint of its key, to compare with the one
   next to the QR code. Two PCs link with «Copy link» on one and «Paste link» on
   the other; a new QR code or link replaces the previous one. A listen counts on
-  the device that owns the track, which scrobbles it. On mobile data the phone
-  asks first. Off by default; what it sends is in
+  the device that owns the track, which scrobbles it. Off by default; what it sends is in
   [`PRIVACY.md`](PRIVACY.md) § 4-quinquies.
 - **One library across your devices.** The tracks of the devices you linked are
   rows of this device’s library, read once and then by differences, so Albums,
   Artists, Tracks, Favorites, Search and playlists show your phone’s and your
   PCs’ music together, each row with the icon of its device. A track that
   exists on several devices is one row and plays the best copy — lossless first,
-  then sample rate, then bitrate, on a tie the one on this device — while the
-  setting «Other devices’ music on mobile data» (Ask, Yes, Wi-Fi only) is
-  respected: with Wi-Fi only, on mobile data, the copy on this device plays,
-  and «Ask» asks only from a gesture made in the app — a media key, the
-  notification, the car or autoplay count it as «No». A
+  then sample rate, then bitrate, on a tie the one on this device — except on
+  mobile data or through a relay, where a copy on this device wins. Listening
+  never asks on mobile data, as in the streaming apps; downloads wait for
+  Wi-Fi unless «Download over mobile data» is on. A
   pill filter, «All · This device · <name>», limits any view to one
   device. A device that is off stays in the list, greyed out: its tracks come
-  back playable when it is on, and if another copy exists that one plays.
+  back playable when it is on, and if another copy exists that one plays; on
+  the phone, a track already in its cache plays anyway.
+  A track that plays from another device or from a cloud folder keeps a buffer
+  of music in memory ahead of the playhead, wider when the line is slow or
+  stalls, so a hiccup of the network is not a hiccup of the song; *Settings ›
+  Playback › Buffer for network tracks* sets its maximum (one minute by
+  default). Volume, pause and skip answer at once even while the network is
+  silent.
   Playlists, hearts and stars work on them — hearts, stars and listens are sent
   to the device that owns the track — and «Download here», from the menu of a
   row, an album, an artist page or a selection, copies them to this device
@@ -431,6 +436,36 @@ a longer listening history than the public API offers.
   of a song fetched from that device, which sits with the other lyrics. What
   stays is in [`PRIVACY.md`](PRIVACY.md) § 4-ter and § 4-quinquies. Every
   device you link needs this version: a PC that stays on 3.2.0 cannot link.
+- **Connect: the music of one device, from another.** The «Devices» button —
+  in the player bar or at the top of the right-hand column on the computer, at
+  the bottom left of «Now playing» and in the side panel on the phone — lists
+  your linked devices that answer now: see what plays there, pause it, skip,
+  and with «Listen here» or «Play there» move the music from one to the other,
+  from where it was. Both devices need 3.3.1; not during «Listen together».
+- **On the phone, downloads and a cache, as in the streaming apps.**
+  «Download» on a playlist, an album or «Favorites» brings the tracks that
+  are only on another device into the phone's downloads folder, and keeps them
+  in step; turned off, it removes only what it wrote. The tracks of your other
+  devices that the phone plays stay in a cache of up to 2 GB, always leaving
+  1 GB free, and play again without the network. *Settings › Devices ›
+  Streaming quality* sets the level — Automatic, Low 64 kbit/s up to Original —
+  one for Wi-Fi and one for mobile data on the phone, one on the PC: a
+  lighter copy is made by the device that has the track.
+- **Playback like the streaming apps.** The queue has two parts — what you
+  queue plays first, then «Next from» the album, playlist or artist you
+  started — and both come back after a restart. The shuffle button has a third
+  step, Smart Shuffle, which adds a suggestion from your library every three
+  tracks; *Settings › Playback* has mono audio. A track of another device that
+  stops because the network dropped is tried again by itself for ten minutes.
+  On the phone, music paused because headphones or a car disconnected resumes
+  by itself when they come back within ten minutes, and within an hour a
+  notification «Resume on <name>» resumes it with a tap.
+- **Playlists in folders, pinned, with their own cover.** The phone's Library
+  and the computer's sidebar show playlist folders and pinned items first; a
+  playlist can have a cover of its own. Folders, pins and covers travel with
+  sync. In place of the heart the phone has «+», and a saved track opens
+  «Saved in» — your playlists and «Favorites», to tick; on the computer a
+  full heart opens it.
 - **Start with Windows, and the tray.** *Settings › Startup and closing* has a
   switch that starts Rymembra when you sign in, minimized to the taskbar. It
   shows what Windows says — if you turned the entry off in Task Manager, it
@@ -812,9 +847,12 @@ back by hand means quitting Rymembra, also from its icon next to the clock,
 moving `rymembra.db`, `rymembra.db-wal` and `rymembra.db-shm` aside together
 — the last two belong to the newer database, and next to the copy SQLite would
 read them as its own — and copying the `.bak` to `rymembra.db`, not moving it,
-so that the `.bak` stays as a fallback. Without the copy, `CHANGELOG.md` (the
-Database section of 3.3.0) has the SQL that takes the schema back from 43 to
-38, inside a transaction; switch off sync and the Drive backup on every device
+so that the `.bak` stays as a fallback. Without the copy, the SQL at the top of
+`045_scaricati.sql` and then of `044_raccolta.sql`, in
+`core/rymembra-app/src/db/schema/`, takes the schema of 3.3.1 back from 45 to
+43 — `CHANGELOG.md`, in the Database section of 3.3.1, says what each step
+loses — and the Database section of 3.3.0 has the SQL that takes it back from
+43 to 38, inside a transaction; switch off sync and the Drive backup on every device
 before running it. On the phone the copy is deleted after the first successful
 start of the new version, because Android would not install the older one over
 the newer one without uninstalling it, which takes the library along.
@@ -941,7 +979,8 @@ core/
   rymembra-app        the library: SQLite, scanning, imports, queue
   rymembra-catalogo   the free-access catalogs; the only module that
                       downloads audio
-  rymembra-net        blocking HTTP (ureq), rate limiting, circuit breaker
+  rymembra-net        blocking HTTP (ureq), retries, seekable network
+                      streams and their read-ahead
   rymembra-meta       MusicBrainz, Cover Art Archive, Deezer, iTunes
   rymembra-archivio   reading the Spotify GDPR archive
   rymembra-skin       the skin format and its compiler
@@ -1080,7 +1119,15 @@ constraint is stated explicitly in the terms of use.
   download of the bytes being skipped. While it lasts the cursor says so, which
   is the part that was actually broken: before, the window said «playing» with
   the position frozen. FLAC and WAV are unaffected — they carry a seek table, or
-  the offset is a multiplication.
+  the offset is a multiplication. Since 3.3.1 a seek no longer holds back the
+  other commands while it lasts, and in a track of your own (another device, a
+  cloud folder) a seek to a point already in the buffer asks the network
+  nothing. What remains: a FLAC **without** a seek table is positioned by
+  bisection, a few round trips instead of one; and a voice of «Listen
+  together», which is positioned exactly to stay in sync, still scans an MP3
+  that has no seek table. Catalog tracks never keep more than two windows of
+  two megabytes in memory, whatever the buffer setting says: their terms forbid
+  keeping a copy.
 - **Listen together and Bluetooth.** A Bluetooth output plays the sound later
   than Windows says, by an amount no driver reports and Rymembra cannot
   measure. Two people each wearing their own headphones do not notice; speakers
@@ -1131,9 +1178,16 @@ constraint is stated explicitly in the terms of use.
   certificate the system trusts, or add the NAS as a network folder instead.
 - **Your devices over the internet.** It needs no server of Rymembra's, and
   so it leans on public ones: n0's relays and DNS are free, rate-limited and
-  without guarantees, and when both devices sit behind a carrier's NAT — two
-  phones on mobile data, often — every byte goes through a relay, slower than
-  a direct path. n0 offers its public relays for development and hobby use,
+  without guarantees, and when a device sits behind a carrier's NAT — mobile
+  data often, and some home connections too — every byte goes through a
+  relay, slower than a direct path. In two tests a PC could send about one
+  megabit a second through one of n0's, all requests together: enough for an
+  MP3, not for a CD FLAC, which needs about as much and pauses now and then.
+  So through a relay, or over mobile data, a lossless track arrives as a
+  light copy (Opus at 160 kbit/s) that the PC makes for it; «Streaming
+  quality» (Settings › Devices) picks another level, from 64 kbit/s to the
+  original, one for Wi-Fi and one for mobile data. A PC on 3.3.0 sends the
+  file. n0 offers its public relays for development and hobby use,
   and supports on them only the latest stable release of iroh: a copy of
   Rymembra left without updates can one day lose the relay, and with it the
   link away from home. A relay of your own (`iroh-relay`) does not depend on
@@ -1214,9 +1268,12 @@ constraint is stated explicitly in the terms of use.
   only for Windows (the installer is NSIS, the Store package MSIX), the phone
   version only for Android.
 - **Android.** The same application, built from the same code: the core is
-  shared, and the window becomes an interface of its own — four tabs (Home,
-  Library, Search, More), a mini player, menus as sheets from the bottom,
-  «Now playing» full screen, a long press for multiple selection. The
+  shared, and the window becomes an interface of its own, which behaves like
+  the streaming apps — three tabs (Home, Search, Library) and «Create», a side
+  panel from the icon at the top left with Settings, Recents, Activity and the
+  rest, a mini player, menus as sheets from the bottom, «Now playing» full
+  screen, swipe right to queue, a long press for multiple selection — plus a
+  widget, a Quick Settings tile and shortcuts on the app's icon. The
   colors and fonts are the active skin's. What only a computer has is not
   there: the tray icon, the taskbar buttons, the window zoom, the keyboard
   shortcuts, the 3D spectrum and the Skin Studio (skins can still be chosen,
@@ -1255,6 +1312,14 @@ constraint is stated explicitly in the terms of use.
     music player, the app works with the tracks only — no `.lrc`, `.cue` or
     covers next to them, and no deleting files that are not audio. There is no
     In-App Update, and the release workflow does not build this variant.
+  - **The sound analysis waits for the charger.** On a phone the
+    fingerprints and the loudness of the phone's own files are measured only
+    while it charges, on one thread, and the measurement stops when the cable
+    comes out: a library added to a phone fills in over a few nights rather
+    than one afternoon, and more slowly if Android freezes an app that plays
+    nothing and has no background mode. The tracks of your other devices are
+    not measured on the phone at all: their volume arrives with their catalog,
+    from the device that owns them.
   - **Staying active in the background.** The foreground service
     (`connectedDevice`) does not exempt Rymembra from Doze: with the screen off
     and the phone still, Android suspends the network of an app that is not
@@ -1276,8 +1341,9 @@ constraint is stated explicitly in the terms of use.
     plays only after the app has been opened once. Whether Google Play accepts
     this service type for linking to PCs over the internet is not settled, and
     the battery cost is not measured.
-  - **The screen** stays upright: the phone interface is locked to portrait
-    in this version. The guided tour of the computer is not offered on the
+  - **The screen** stays upright on a phone. A tablet or an unfolded
+    foldable turns, and on its side keeps «Now playing» open on the right,
+    with the queue. The guided tour of the computer is not offered on the
     phone.
   - **TalkBack** reads the app, but cannot offer custom actions on a row: a
     page drawn in Android’s WebView has no way to add them. Moving a row of

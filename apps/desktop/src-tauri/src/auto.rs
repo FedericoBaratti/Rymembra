@@ -513,9 +513,8 @@ fn lettere<T>(elenco: &[T], nome: impl Fn(&T) -> &str) -> Vec<(String, usize)> {
 /// Le righe di una playlist che l'auto può suonare adesso.
 ///
 /// Una playlist nomina le righe una per una, e una riga di un dispositivo che
-/// non risponde — il PC spento — o che i dati mobili non consentono (S11-3: in
-/// macchina nessuno può rispondere a «Usare i dati mobili?») non parte: nell'auto
-/// sarebbe un brano che si salta al volante. Lo stesso per una riga che il proprietario non manda
+/// non risponde — il PC spento — non parte: nell'auto sarebbe un brano che si
+/// salta al volante. Lo stesso per una riga che il proprietario non manda
 /// più e che resta in libreria per la grazia, nascosta: la sua voce sta ancora
 /// nella playlist, ma non si suona. Con le altre origini la lista resta com'è.
 fn raggiungibili(
@@ -813,6 +812,20 @@ pub fn da_suonare(
     Ok((ids, da))
 }
 
+/// Il contesto da cui parte la musica scelta in un nodo, per i recenti della
+/// Home: l'album, l'artista, la playlist o i preferiti dentro cui sta. Le
+/// schede, le lettere e le ricerche non sono un contesto.
+pub fn contesto_del_nodo(nodo: &Nodo) -> Option<(&'static str, String)> {
+    match nodo {
+        Nodo::Brano { dentro, .. } | Nodo::Tutto(dentro) => contesto_del_nodo(dentro),
+        Nodo::AlbumDi(chiave) => Some(("album", chiave.clone())),
+        Nodo::ArtistaDi(nome) => Some(("artista", nome.clone())),
+        Nodo::PlaylistDi(id) => Some(("playlist", id.to_string())),
+        Nodo::Preferiti => Some(("preferiti", String::new())),
+        _ => None,
+    }
+}
+
 /// I brani che una richiesta a voce chiede, in ordine. Vuoto se non c'è
 /// niente che le somigli.
 ///
@@ -993,11 +1006,27 @@ pub fn esegui(app: &Nucleo, gesto: GestoAuto) -> Esito<()> {
                 return crate::riproduzione::riprendi_ora(app.clone(), lettore);
             }
             let nodo = Nodo::da_testo(&testo).ok_or_else(|| errore(niente(&testo)))?;
-            let (ids, da) = leggi(app, |connessione, origine, _| {
-                da_suonare(connessione, origine, &nodo)
+            let ((ids, da), contesto) = leggi(app, |connessione, origine, _| {
+                let coda = da_suonare(connessione, origine, &nodo)?;
+                // I recenti della Home e «Prossimi da» sopra la coda: un
+                // ricordo o un nome mancati non fermano la musica.
+                let contesto = contesto_del_nodo(&nodo).and_then(|(tipo, chiave)| {
+                    let _ = rymembra_app::raccolta::ricorda_contesto(connessione, tipo, &chiave);
+                    rymembra_app::raccolta::contesto_della_coda(connessione, tipo, &chiave)
+                        .ok()
+                        .flatten()
+                });
+                Ok((coda, contesto))
             })
             .map_err(errore)?;
-            crate::riproduzione::suona_ora(app.clone(), lettore, ids, da)
+            crate::riproduzione::suona_ora(app.clone(), lettore, ids, da)?;
+            // Il numero di dopo il gesto: il contesto è di questa coda.
+            crate::riproduzione::metti_il_contesto(
+                app,
+                crate::riproduzione::numero_del_contesto(),
+                contesto,
+            );
+            Ok(())
         }
         GestoAuto::Cerca(ricerca) => {
             if ricerca.vuota() {
@@ -1040,6 +1069,32 @@ pub fn esegui(app: &Nucleo, gesto: GestoAuto) -> Esito<()> {
 #[cfg(test)]
 mod prove {
     use super::*;
+
+    #[test]
+    fn un_brano_scelto_nell_auto_ricorda_l_album_la_playlist_o_l_artista() {
+        let brano = |dentro: Nodo| Nodo::Brano {
+            id: 3,
+            dentro: Box::new(dentro),
+        };
+        assert_eq!(
+            contesto_del_nodo(&brano(Nodo::AlbumDi("k|a".to_owned()))),
+            Some(("album", "k|a".to_owned()))
+        );
+        assert_eq!(
+            contesto_del_nodo(&Nodo::Tutto(Box::new(Nodo::PlaylistDi(7)))),
+            Some(("playlist", "7".to_owned()))
+        );
+        assert_eq!(
+            contesto_del_nodo(&brano(Nodo::ArtistaDi("Queen".to_owned()))),
+            Some(("artista", "Queen".to_owned()))
+        );
+        assert_eq!(
+            contesto_del_nodo(&brano(Nodo::Preferiti)),
+            Some(("preferiti", String::new()))
+        );
+        assert_eq!(contesto_del_nodo(&brano(Nodo::Recenti)), None);
+        assert_eq!(contesto_del_nodo(&brano(Nodo::Cerca("x".to_owned()))), None);
+    }
 
     #[test]
     fn gli_identificativi_tornano_indietro_tali_e_quali() {

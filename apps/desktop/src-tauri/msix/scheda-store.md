@@ -36,7 +36,7 @@ La libreria si costruisce sulle tue cartelle e le tiene d'occhio: un album copia
 
 Quel che manca, lo cerca solo dove è consentito. Partendo da una playlist (l'archivio dati che Spotify ti consegna su richiesta, un file M3U o PLS, oppure un link) Rymembra riconosce quali brani hai già e cerca gli altri nei cataloghi liberi, Internet Archive e Audius, e li scarica soltanto quando la licenza di quel brano lo permette. Ogni brano porta con sé la licenza con cui è stato preso. Quello che nessun catalogo libero ha finisce in «Da comprare», con i link ai negozi dove l'artista viene pagato. Rymembra non scarica da YouTube e non accede a Spotify in modo non ufficiale.
 
-Inoltre: Esplora, per ascoltare dai cataloghi liberi senza salvare niente sul disco; testi sincronizzati da LRCLIB; copertine e informazioni da MusicBrainz; cartelle di musica su OneDrive, Google Drive, Dropbox o un server WebDAV, lette senza mai modificarle; «Ascolta insieme», la stessa musica nello stesso istante su più dispositivi della stessa rete; il collegamento via internet con un codice QR, con Rymembra per Android: la musica del telefono e degli altri tuoi PC entra nella stessa libreria, anche fuori casa; l'avvio con Windows, se lo accendi tu; scrobbling su Last.fm e ListenBrainz; backup e sincronizzazione su Google Drive (con un'app Google che registri tu) o su una cartella condivisa; skin che ridisegnano l'interfaccia, con un editor visivo.
+Inoltre: Esplora, per ascoltare dai cataloghi liberi senza salvare niente sul disco; testi sincronizzati da LRCLIB; copertine e informazioni da MusicBrainz; cartelle di musica su OneDrive, Google Drive, Dropbox o un server WebDAV, lette senza mai modificarle; «Ascolta insieme», la stessa musica nello stesso istante su più dispositivi della stessa rete; il collegamento via internet con un codice QR, con Rymembra per Android: la musica del telefono e degli altri tuoi PC entra nella stessa libreria, anche fuori casa; Connect, per vedere e comandare quel che suona sugli altri tuoi dispositivi, o portarlo sul PC; l'avvio con Windows, se lo accendi tu; scrobbling su Last.fm e ListenBrainz; backup e sincronizzazione su Google Drive (con un'app Google che registri tu) o su una cartella condivisa; skin che ridisegnano l'interfaccia, con un editor visivo.
 
 Nessuna telemetria, nessun account da creare, nessun server di Rymembra. Di serie il programma cerca da solo copertine e informazioni sui brani in cataloghi pubblici come MusicBrainz (si spegne nelle Impostazioni); tutto il resto parte solo quando lo usi o lo accendi tu, e l'informativa sulla privacy elenca ogni richiesta che il programma può fare. È gratuito e a codice aperto (licenza MIT), e va avanti grazie alle donazioni.
 ```
@@ -50,9 +50,10 @@ Un lettore musicale per Windows per la musica che possiedi: riproduzione senza p
 ### Novità di questa versione (max 1.500)
 
 ```
-Una libreria sola per i tuoi dispositivi collegati: i brani del telefono e degli altri PC compaiono in Album, Artisti, Brani, Preferiti, Cerca e nelle playlist, ognuno con l'icona del suo dispositivo. Un brano che sta su più dispositivi è una voce sola e suona la copia migliore. Se un dispositivo è spento i suoi brani restano nell'elenco, in grigio. Il filtro «Tutti · Questo dispositivo · nome» prende il posto di «Sfoglia». Mi piace, stelle, playlist e «Scarica qui» funzionano anche su quei brani, il testo si chiede al dispositivo che ha il brano e la pagina dell'artista mostra album, tutti i brani e le partecipazioni.
-Impostazioni › Avvio e chiusura: «Avvia con Windows», spento finché non lo accendi, apre Rymembra ridotta a icona quando accedi. Con «La X chiude la finestra e Rymembra resta nel vassoio» la musica e i tasti multimediali continuano e la finestra si chiude davvero.
-I link rymembra://collega/… aprono Rymembra e chiedono conferma prima di collegare un dispositivo. Per collegare due PC: «Copia il link» su uno, «Incolla il link» sull'altro.
+La musica degli altri tuoi dispositivi, di «Ascolta insieme» via internet e delle cartelle nel cloud non scatta più su una linea lenta, e volume, pausa e salti rispondono subito. Impostazioni › Dispositivi › «Qualità in streaming» va da Bassa (64 kbit/s) a Originale.
+Connect: il tasto «Dispositivi» mostra cosa suona sugli altri tuoi dispositivi collegati, lo mette in pausa o va avanti; «Ascolta qui» porta la musica sul PC, «Fai suonare lì» la manda dall'altra parte.
+La coda ha due parti, come nelle app di streaming: prima i brani che metti in coda, poi «Prossimi da» l'album o la playlist che hai fatto partire. Il tasto Casuale ha un terzo passo, Smart Shuffle, e nelle Impostazioni c'è l'audio mono.
+Le playlist si raccolgono in cartelle, si fissano in cima alla barra laterale e possono avere una copertina loro; con la sincronizzazione arrivano così anche sugli altri dispositivi. Un cuore pieno apre «Salvato in»: aggiungi il brano alle playlist, o toglilo, in un posto solo.
 ```
 
 ### Funzioni (max 20 voci, 200 caratteri ciascuna)
@@ -70,6 +71,8 @@ Scrobbling su Last.fm e ListenBrainz
 Cartelle di musica su OneDrive, Google Drive, Dropbox o WebDAV, lette senza mai modificarle
 «Ascolta insieme»: la stessa musica nello stesso istante su più dispositivi, in casa o via internet
 Una libreria sola con la musica dei tuoi dispositivi collegati (telefono, altri PC), anche fuori casa, con un codice QR
+Connect: guarda e comanda quel che suona sugli altri tuoi dispositivi, o porta la musica sul PC
+Coda a due parti, Smart Shuffle e cartelle di playlist, come nelle app di streaming
 Avvio con Windows e vassoio: parti all'accesso, ridotta a icona; chiudi la finestra e la musica continua (spento finché non lo accendi)
 Backup e sincronizzazione su Google Drive o su una cartella condivisa
 Skin personalizzabili, con un editor visivo
@@ -128,7 +131,7 @@ The library is built from your folders and keeps an eye on them: an album copied
 
 What's missing, it looks for only where that's allowed. Starting from a playlist (the data archive Spotify hands you on request, an M3U or PLS file, or a link) Rymembra recognizes which tracks you already have and looks for the rest in the free catalogs, Internet Archive and Audius, downloading a track only when its own license allows it. Every track keeps the license it was taken under. What no free catalog has goes into “To buy”, with links to the shops where the artist gets paid. Rymembra does not download from YouTube and does not access Spotify in any unofficial way.
 
-Also: Explore, to listen to the free catalogs without saving anything to disk; synced lyrics from LRCLIB; covers and metadata from MusicBrainz; music folders on OneDrive, Google Drive, Dropbox or a WebDAV server, read without ever changing them; “Listen together”, the same music at the same moment on several devices of the same network; the internet link with a QR code, with Rymembra for Android: the music of your phone and your other PCs joins one library, even away from home; start with Windows, if you turn it on; scrobbling to Last.fm and ListenBrainz; backup and sync to Google Drive (through a Google app you register yourself) or to a shared folder; and skins that repaint the interface, with a visual editor.
+Also: Explore, to listen to the free catalogs without saving anything to disk; synced lyrics from LRCLIB; covers and metadata from MusicBrainz; music folders on OneDrive, Google Drive, Dropbox or a WebDAV server, read without ever changing them; “Listen together”, the same music at the same moment on several devices of the same network; the internet link with a QR code, with Rymembra for Android: the music of your phone and your other PCs joins one library, even away from home; Connect, to see and control what plays on your other devices, or bring it to the PC; start with Windows, if you turn it on; scrobbling to Last.fm and ListenBrainz; backup and sync to Google Drive (through a Google app you register yourself) or to a shared folder; and skins that repaint the interface, with a visual editor.
 
 No telemetry, no account to create, no Rymembra server. Out of the box the program looks up covers and track information in public catalogs such as MusicBrainz (it can be switched off in Settings); everything else starts only when you use it or turn it on, and the privacy policy lists every request the program can make. It is free and open source (MIT license), and keeps going thanks to donations.
 ```
@@ -142,9 +145,10 @@ A music player for Windows for the music you own: gapless playback, even loudnes
 ### What's new in this version (max 1,500)
 
 ```
-One library for your linked devices: the tracks of your phone and your other PCs show up in Albums, Artists, Tracks, Favorites, Search and playlists, each with the icon of its device. A track that is on several devices is one entry and plays the best copy. If a device is off, its tracks stay in the list, greyed out. The “All · This device · name” filter takes the place of “Browse”. Hearts, stars, playlists and “Download here” work on those tracks too, the lyrics are asked of the device that has the track, and the artist page shows albums, all tracks and appearances.
-Settings › Startup and closing: “Start with Windows”, off until you turn it on, opens Rymembra minimized when you sign in. With “The X closes the window and Rymembra stays in the tray” on, the music and the media keys go on and the window really closes.
-rymembra://collega/… links open Rymembra and ask for confirmation before linking a device. To link two PCs: “Copy link” on one, “Paste link” on the other.
+Music from your other devices, from “Listen together” over the internet and from cloud folders no longer stutters on a slow line, and volume, pause and seek answer at once. Settings › Devices › “Streaming quality” goes from Low (64 kbit/s) to Original.
+Connect: the “Devices” button shows what plays on your other linked devices, pauses it or skips; “Listen here” brings the music to the PC, “Play there” sends it to the other side.
+The queue has two parts, as in the streaming apps: first the tracks you queue, then “Next from” the album or playlist you started. The shuffle button has a third step, Smart Shuffle, and Settings has mono audio.
+Playlists can be gathered in folders, pinned at the top of the sidebar and given a cover of their own; with sync they arrive like that on your other devices too. A full heart opens “Saved in”: add the track to your playlists, or take it out, in one place.
 ```
 
 ### Features (max 20 items, 200 characters each)
@@ -162,6 +166,8 @@ Scrobbling to Last.fm and ListenBrainz
 Music folders on OneDrive, Google Drive, Dropbox or WebDAV, read without ever changing them
 “Listen together”: the same music at the same moment on several devices, at home or over the internet
 One library with the music of your linked devices (phone, other PCs), even away from home, with a QR code
+Connect: see and control what plays on your other devices, or bring the music to the PC
+A two-part queue, Smart Shuffle and playlist folders, as in the streaming apps
 Start with Windows and the tray: starts when you sign in, minimized; close the window and the music goes on (off until you turn it on)
 Backup and sync to Google Drive or to a shared folder
 Customizable skins, with a visual editor

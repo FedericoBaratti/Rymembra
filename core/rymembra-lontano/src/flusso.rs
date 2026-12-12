@@ -20,8 +20,26 @@
 //! stanno su due fili — e chi taglia non ne prende nessuno: chiude la
 //! connessione intera, e chi è fermo a leggere si sveglia con un errore.
 //!
-//! Una connessione per flusso: chiuderla è chiudere quel flusso e basta, e
-//! le domande della libreria (`rymembra/lontano/1`) non ne risentono.
+//! # Una connessione, più flussi
+//!
+//! Fino alla 3.3.0 ogni flusso aveva una connessione sua, e tagliarlo era
+//! chiuderla. Costava caro proprio dove fa più male: «Ascolta insieme» butta
+//! una connessione di lettura a ogni lettura annullata — un salto, un cambio di
+//! brano — e ne apre un'altra, e via internet aprire una connessione QUIC
+//! vuol dire diversi giri di andata e ritorno, spesso passando di nuovo dal
+//! relay prima di ritrovare la strada diretta.
+//!
+//! Adesso, verso chi lo sa fare
+//! ([`crate::protocollo::CAPACITA_INSIEME_FLUSSI`]), i flussi sono bi-stream
+//! della **stessa** connessione, e tagliarne uno ferma quello: chi è fermo a
+//! leggerlo si sveglia con un errore, l'altro capo se ne accorge, e gli altri
+//! flussi — e la connessione, con la sua strada già trovata — restano. Quando
+//! l'ultimo flusso se ne va, la connessione si chiude poco dopo.
+//!
+//! La stretta Noise resta **per flusso**: ogni flusso è per «Ascolta insieme»
+//! una connessione a sé, con la sua chiave di sessione, come quando sotto
+//! c'era un socket. Le domande della libreria (`rymembra/lontano/1`) non ne
+//! risentono in nessuno dei due casi.
 
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -30,6 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+use tokio::sync::watch;
 
 use crate::errori::chiave;
 
@@ -48,6 +67,34 @@ pub struct Flusso {
     /// Il nodo è ancora acceso: da chiuso (`Nodo::chiudi`) il suo runtime
     /// può non esserci più.
     vivo: Arc<AtomicBool>,
+    /// Il flusso è stato tagliato: chi è fermo a leggere o a scrivere lo
+    /// sente, senza che chi taglia debba aspettare il suo lucchetto.
+    tagliato: Arc<watch::Sender<bool>>,
+    /// La connessione porta anche altri flussi: tagliare questo non la
+    /// chiude. Vedi «Una connessione, più flussi».
+    con_altri: bool,
+    /// Il conto dei flussi che usano la connessione: quando l'ultima copia di
+    /// questo flusso se ne va, scende.
+    _in_uso: Option<Arc<InUso>>,
+}
+
+/// Un flusso che usa una connessione condivisa. Cadendo l'ultima copia, il
+/// conto scende: chi tiene la connessione sa quando non serve più a nessuno.
+#[derive(Debug)]
+pub(crate) struct InUso(pub(crate) Arc<std::sync::atomic::AtomicUsize>);
+
+impl InUso {
+    /// Un flusso in più sulla connessione.
+    pub(crate) fn nuovo(conto: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<Self> {
+        conto.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self(Arc::clone(conto)))
+    }
+}
+
+impl Drop for InUso {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Senza la chiave dell'altro: una stampa di prova finisce in un diario.
@@ -58,6 +105,8 @@ impl std::fmt::Debug for Flusso {
 }
 
 impl Flusso {
+    /// Un flusso sull'unico bi-stream della sua connessione: tagliarlo la
+    /// chiude.
     pub(crate) fn nuovo(
         conn: Connection,
         invio: SendStream,
@@ -73,6 +122,32 @@ impl Flusso {
             leggi_entro: Arc::new(Mutex::new(None)),
             scrivi_entro: Arc::new(Mutex::new(None)),
             vivo,
+            tagliato: Arc::new(watch::Sender::new(false)),
+            con_altri: false,
+            _in_uso: None,
+        }
+    }
+
+    /// Lo stesso flusso, su una connessione che ne porta anche altri:
+    /// tagliarlo ferma lui e non loro. `in_uso` è il suo posto nel conto di
+    /// chi tiene la connessione, se qualcuno la tiene.
+    #[must_use]
+    pub(crate) fn con_altri(mut self, in_uso: Option<Arc<InUso>>) -> Self {
+        self.con_altri = true;
+        self._in_uso = in_uso;
+        self
+    }
+
+    /// Taglia questo flusso e solo lui: chi è fermo a leggere o a scrivere si
+    /// sveglia, le due metà si chiudono — subito se sono libere, per mano di
+    /// chi le tiene se sono occupate — e l'altro capo lo viene a sapere.
+    fn taglia(&self) {
+        let _ = self.tagliato.send(true);
+        if let Ok(mut ricevi) = self.ricevi.try_lock() {
+            let _ = ricevi.stop(VarInt::from_u32(0));
+        }
+        if let Ok(mut invio) = self.invio.try_lock() {
+            let _ = invio.reset(VarInt::from_u32(0));
         }
     }
 
@@ -81,6 +156,14 @@ impl Flusso {
     #[must_use]
     pub fn chiave_remota(&self) -> [u8; 32] {
         *self.conn.remote_id().as_bytes()
+    }
+
+    /// Un numero che distingue la connessione su cui il flusso viaggia, per
+    /// le prove e per il diario: due flussi con lo stesso numero la
+    /// condividono. Non dice niente di chi c'è dall'altra parte.
+    #[must_use]
+    pub fn connessione(&self) -> usize {
+        self.conn.stable_id()
     }
 
     /// La scadenza delle letture; `None` è nessuna.
@@ -104,11 +187,15 @@ impl Flusso {
             leggi_entro: Arc::clone(&self.leggi_entro),
             scrivi_entro: Arc::clone(&self.scrivi_entro),
             vivo: Arc::clone(&self.vivo),
+            tagliato: Arc::clone(&self.tagliato),
+            con_altri: self.con_altri,
+            _in_uso: self._in_uso.clone(),
         }
     }
 
-    /// Chiude la metà in scrittura (l'altro legge la fine), o tutto: la
-    /// connessione intera, che sveglia chi è fermo a leggere.
+    /// Chiude la metà in scrittura (l'altro legge la fine), o tutto: il
+    /// flusso, se la connessione ne porta altri, o la connessione intera. In
+    /// tutti e due i casi chi è fermo a leggere si sveglia.
     ///
     /// # Errori
     ///
@@ -125,9 +212,11 @@ impl Flusso {
                     Ok(mut invio) => {
                         let _ = invio.finish();
                     }
+                    Err(_) if self.con_altri => self.taglia(),
                     Err(_) => self.conn.close(VarInt::from_u32(0), CHIUSO),
                 }
             }
+            Shutdown::Read | Shutdown::Both if self.con_altri => self.taglia(),
             Shutdown::Read | Shutdown::Both => {
                 self.conn.close(VarInt::from_u32(0), CHIUSO);
             }
@@ -159,17 +248,29 @@ impl Read for Flusso {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let entro = *chiave(&self.leggi_entro);
         let ricevi = Arc::clone(&self.ricevi);
+        let mut tagliato = self.tagliato.subscribe();
         let letti = self.aspetta(entro, async move {
             // Il lucchetto resta preso mentre si aspetta: l'altra metà ha il
-            // suo, e chi taglia non ne prende.
+            // suo, e chi taglia non ne prende — alza il segnale, e a fermare
+            // la metà è chi la tiene, cioè qui.
             let mut ricevi = ricevi.lock().await;
-            ricevi.read(buffer).await
+            tokio::select! {
+                letti = ricevi.read(buffer) => Some(letti),
+                _ = tagliato.wait_for(|tagliato| *tagliato) => {
+                    let _ = ricevi.stop(VarInt::from_u32(0));
+                    None
+                }
+            }
         })?;
         match letti {
-            Ok(Some(letti)) => Ok(letti),
+            Some(Ok(Some(letti))) => Ok(letti),
             // La fine del flusso: come un socket chiuso dall'altra parte.
-            Ok(None) => Ok(0),
-            Err(err) => Err(Error::new(ErrorKind::ConnectionReset, err)),
+            Some(Ok(None)) => Ok(0),
+            Some(Err(err)) => Err(Error::new(ErrorKind::ConnectionReset, err)),
+            None => Err(Error::new(
+                ErrorKind::ConnectionAborted,
+                "il flusso è stato tagliato",
+            )),
         }
     }
 }
@@ -178,11 +279,24 @@ impl Write for Flusso {
     fn write(&mut self, byte: &[u8]) -> std::io::Result<usize> {
         let entro = *chiave(&self.scrivi_entro);
         let invio = Arc::clone(&self.invio);
+        let mut tagliato = self.tagliato.subscribe();
         let scritti = self.aspetta(entro, async move {
             let mut invio = invio.lock().await;
-            invio.write(byte).await
+            tokio::select! {
+                scritti = invio.write(byte) => Some(scritti),
+                _ = tagliato.wait_for(|tagliato| *tagliato) => {
+                    let _ = invio.reset(VarInt::from_u32(0));
+                    None
+                }
+            }
         })?;
-        scritti.map_err(|err| Error::new(ErrorKind::ConnectionReset, err))
+        match scritti {
+            Some(scritti) => scritti.map_err(|err| Error::new(ErrorKind::ConnectionReset, err)),
+            None => Err(Error::new(
+                ErrorKind::ConnectionAborted,
+                "il flusso è stato tagliato",
+            )),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

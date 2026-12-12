@@ -510,10 +510,10 @@
 }
 
 /* ── notifiche ───────────────────────────────────────────────────────────── */
-/* La pila porta la posizione, i toast portano l'aspetto.
-   Un toast solo poteva essere `fixed` da sé; due allo stesso angolo si
-   coprivano. La pila cresce verso l'alto — l'ultimo arrivato resta in basso,
-   dove l'occhio era — e non intercetta il puntatore dove non c'è niente. */
+/* La riga degli avvisi porta la posizione, gli avvisi portano l'aspetto. Ne
+   contiene uno alla volta (`avvisi.ts`): resta una colonna perché lo Studio ci
+   disegna la scheda finta della scansione, e non intercetta il puntatore dove
+   non c'è niente. */
 .pila-toast {
   position: fixed;
   right: var(--player-gap);
@@ -528,6 +528,15 @@
 [data-scafale][data-colonna] .pila-toast {
   right: calc(var(--colonna-w) + var(--player-gap));
   bottom: var(--player-gap);
+}
+/* Sotto il velo di una finestrella o di un foglio, che rendono inerte il resto
+   (`finestrella.ts`, `Foglio.tsx`): sopra, la riga si vedeva ma non si
+   toccava — «Annulla» che non risponde — e sul telefono copriva le ultime
+   righe del foglio, o del pannello che in Attività mostra già gli stessi
+   stati. Come gli avvisi di Android sotto un foglio: oscurata finché lui c'è,
+   e torna davanti quando si chiude. */
+:root:has(.velo.scuro, .foglio-velo) .pila-toast {
+  z-index: calc(var(--strato-velo) - 1);
 }
 .toast {
   pointer-events: auto;
@@ -563,18 +572,149 @@
 .pila-toast > .errore {
   background: linear-gradient(var(--danger-soft), var(--danger-soft)) var(--color-surface-1);
 }
-/* La proposta del sottofondo (`parti/PropostaSottofondo.tsx`): l'icona e la frase
-   sulla prima riga, i tre tasti sotto. Accanto a una frase che sul telefono è di
-   quattro righe ne facevano una colonna di parole. */
-.notizia.proposta-sottofondo {
-  flex-wrap: wrap;
+/* Una riga degli avvisi (`parti/RigaAvviso.tsx`): la frase prende quel che
+   resta, i tasti e la × non si stringono. La frase va a capo dove serve: un
+   nome di PC senza spazi, o il dettaglio di un guasto, uscivano dal bordo. */
+.riga-avviso > .testo-avviso {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
-.notizia.proposta-sottofondo > .tasti-proposta {
-  flex: 1 0 100%;
+.riga-avviso > .bottone,
+.riga-avviso > .tasto {
+  flex: none;
+}
+
+/* ── Attività ─────────────────────────────────────────────────────────────
+   I lavori lunghi, l'aggiornamento, gli avvisi scorsi via e gli errori di poco
+   fa (`parti/Attivita.tsx`): nel pannello del telefono e in una finestrella
+   del computer. Le schede sono quelle della riga, ferme, a tutta larghezza. */
+.attivita {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  flex-direction: column;
+  gap: var(--spazio-3);
+}
+.gruppo-attivita h3 {
+  margin: 0 0 var(--spazio-2);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-2);
+}
+/* Una sezione senza schede non c'è: ogni scheda decide da sé se disegnarsi, e
+   qui si guarda il risultato invece di chiederlo prima a ognuna. */
+.gruppo-attivita:has(> .schede-attivita):not(:has(.toast-card)) {
+  display: none;
+}
+.schede-attivita {
+  display: flex;
+  flex-direction: column;
   gap: var(--spazio-2);
+}
+.schede-attivita > .toast-card {
+  width: auto;
+  max-width: none;
+  margin-bottom: 0;
+}
+.testa-errori {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spazio-2);
+}
+.testa-errori h3 {
+  margin-bottom: 0;
+}
+.elenco-errori {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-2);
+  margin: var(--spazio-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+/* Un errore di poco fa: la frase si copia, come nella fascia (`.errore`). */
+.errore-recente {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spazio-2);
+  font-size: 12.5px;
+  user-select: text;
+}
+.errore-recente > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--danger);
+}
+.errore-recente > .testo-avviso {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.errore-recente .dettaglio-errore {
+  display: block;
+  color: var(--color-text-2);
+}
+.errore-recente > time {
+  flex: none;
+  color: var(--color-text-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.vuoto-attivita {
+  display: none;
+  margin: 0;
+  color: var(--color-text-2);
+  font-size: 13px;
+}
+.attivita:not(:has(.toast-card, .errore-recente)) > .vuoto-attivita {
+  display: block;
+}
+/* Nel pannello del telefono, senza niente da dire, non c'è proprio. */
+.attivita:not([data-con-vuoto]):not(:has(.toast-card, .errore-recente)) {
+  display: none;
+}
+/* Nella finestrella scorre lei, e i tasti restano in vista. */
+.finestra-attivita .attivita {
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+}
+
+/* Il segno di Attività sopra un'icona (`SegnoAttivita`): un anellino che gira
+   finché c'è un lavoro lungo, un punto rosso per un avviso da vedere, uno
+   dell'accento per un aggiornamento. Muto: lo dice il tasto a parole. */
+.icona-attivita {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+}
+.anello-attivita {
+  position: absolute;
+  inset: -4px;
+  border: 2px solid transparent;
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+  border-radius: 50%;
+  pointer-events: none;
+  animation: giro-attivita 1100ms linear infinite;
+}
+@keyframes giro-attivita {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.punto-attivita {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--color-surface-1);
+  pointer-events: none;
+}
+.punto-attivita[data-rosso] {
+  background: var(--danger);
 }
 /* Nel toast la causa tecnica sta qui, in carattere a spaziatura fissa: si copia,
    per la stessa ragione di `.errore`. */

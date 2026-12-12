@@ -554,6 +554,11 @@ mod prove {
             "alza una bandiera atomica (`annulla`)",
         ),
         (
+            "telefono.rs",
+            "telefono_in_vista",
+            "scrive una bandiera atomica (`PAGINA_IN_VISTA`)",
+        ),
+        (
             "procura.rs",
             "annulla_scarico",
             "alza una bandiera atomica (`StatoProcura::ferma`)",

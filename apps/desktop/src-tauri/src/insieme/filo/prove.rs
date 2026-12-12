@@ -1,8 +1,10 @@
 //! Le prove del filo della sessione. Alcune leggono il sorgente (`corpo_di`):
 //! per loro il testo è quello del padre e dei suoi sottomoduli.
 
+use super::membro::{pezzi_dell_aggiunta, voce_di_chi_ospita};
 use super::ospita::{
-    Lavoro, ancora_concesso, codice_sul_filo, esito_dell_aggiunta, prossima_da_preparare,
+    DaAccodare, Lavoro, ancora_concesso, codice_sul_filo, con_le_maniglie, esito_dell_aggiunta,
+    prossima_da_preparare, risolvi,
 };
 use super::*;
 use rymembra_insieme::messaggi::{Persona, SorgenteSulFilo};
@@ -723,9 +725,10 @@ fn un_gesto_in_fila_si_rilegge_coi_diritti_di_adesso() {
         "«Comanda» la pausa la fa"
     );
     let accoda = Lavoro::Accoda {
-        voci: vec![(1, -1)],
+        voci: vec![DaAccodare::DelMembro(1, -1)],
         dopo: false,
-        suona: None,
+        suona: false,
+        chiave: ChiavePubblica([7; 32]),
     };
     assert_eq!(
         ancora_concesso(4, &accoda, &vivi).as_deref(),
@@ -734,4 +737,163 @@ fn un_gesto_in_fila_si_rilegge_coi_diritti_di_adesso() {
     );
     // Le voci di chi esce le toglie chi ospita: sempre.
     assert_eq!(ancora_concesso(3, &Lavoro::Togli(vec![1]), &vivi), None);
+}
+
+fn scheda_di_prova(titolo: &str) -> ponte::SchedaVoce {
+    ponte::SchedaVoce {
+        titolo: titolo.to_owned(),
+        artista: "Interprete".to_owned(),
+        album: "Album".to_owned(),
+        durata_ms: 200_000,
+        numero: Some(1),
+        anno: None,
+        copertina: None,
+        replaygain_db: None,
+        picco: None,
+    }
+}
+
+/// Il telefono che segue sceglie una cartella del PC che ospita: un'aggiunta
+/// fatta solo di brani di chi ospita parte lo stesso, nell'ordine, anche
+/// mescolata ai brani suoi; quelli riconosciuti per un altro host no.
+#[test]
+fn un_aggiunta_coi_brani_di_chi_ospita_parte_anche_senza_voci_proprie() {
+    let di_chi_ospita = |riga| ponte::DaAggiungere::DiChiOspita {
+        riga,
+        scheda: scheda_di_prova("di chi ospita"),
+    };
+    let mio = ponte::DaAggiungere::Mio(ponte::BranoDiQuesto {
+        track_id: 5,
+        scheda: scheda_di_prova("mio"),
+        file: None,
+        riferimento: Some("catalogo:1".to_owned()),
+        copertina: None,
+    });
+    let riga_di = |pezzo: &Pezzo| match pezzo {
+        Pezzo::DiChiOspita(voce) => match voce.sorgente {
+            SorgenteSulFilo::DiChiOspita { riga } => Some(riga),
+            _ => None,
+        },
+        Pezzo::Propria(_) => None,
+    };
+    let mut uid = 0;
+    let (pezzi, fuori) = pezzi_dell_aggiunta(
+        vec![di_chi_ospita(77), di_chi_ospita(80)],
+        true,
+        &mut uid,
+        |_, _| unreachable!("nessun brano proprio da servire"),
+    );
+    assert_eq!(fuori, 0);
+    assert_eq!(
+        pezzi.iter().map(riga_di).collect::<Vec<_>>(),
+        vec![Some(77), Some(80)]
+    );
+    let (pezzi, fuori) = pezzi_dell_aggiunta(
+        vec![di_chi_ospita(77), mio.clone(), di_chi_ospita(80)],
+        true,
+        &mut uid,
+        |_, _| true,
+    );
+    assert_eq!(fuori, 0);
+    assert!(
+        matches!(pezzi.get(1), Some(Pezzo::Propria(4))),
+        "il proprio al suo posto"
+    );
+    assert_eq!(
+        pezzi.iter().map(riga_di).collect::<Vec<_>>(),
+        vec![Some(77), None, Some(80)]
+    );
+    // Riconosciuti per un host che non è più quello: i loro id sono dell'altro.
+    let (pezzi, fuori) = pezzi_dell_aggiunta(
+        vec![di_chi_ospita(77), mio, di_chi_ospita(80)],
+        false,
+        &mut uid,
+        |_, _| true,
+    );
+    assert_eq!(fuori, 2);
+    assert!(matches!(pezzi.as_slice(), [Pezzo::Propria(_)]));
+}
+
+/// La voce che il membro manda per un brano di chi ospita sta nei tetti del
+/// filo anche con un titolo lunghissimo, e chi ospita la capisce.
+#[test]
+fn la_voce_di_un_brano_di_chi_ospita_sta_nei_tetti_del_filo() {
+    let voce = voce_di_chi_ospita(1, 77, &scheda_di_prova(&"x".repeat(5_000)));
+    assert_eq!(voce.copertina, None);
+    assert_eq!(voce.copia, None);
+    let comando = Messaggio::Comando {
+        id: 1,
+        azione: Azione::Aggiungi {
+            voci: vec![voce],
+            dove: Dove::Dopo,
+            suona: true,
+        },
+    };
+    assert_eq!(comando.valida(), Ok(()));
+    let Messaggio::Comando { azione, .. } = comando else {
+        unreachable!();
+    };
+    assert!(azione.conosciuta());
+}
+
+/// Chi ospita: le voci del membro prendono la maniglia, quelle che il
+/// registro non ha preso si saltano, i brani di qui restano al loro posto. Un
+/// `Aggiungi` fatto solo di brani di qui non è vuoto.
+#[test]
+fn i_brani_di_qui_di_un_membro_restano_al_loro_posto() {
+    let voci = con_le_maniglie(
+        vec![
+            DaAccodare::DiQui(5),
+            DaAccodare::DelMembro(101, 0),
+            DaAccodare::DelMembro(102, 0),
+            DaAccodare::DiQui(6),
+        ],
+        |uid| (uid == 101).then_some(-1),
+    );
+    assert_eq!(
+        voci,
+        vec![
+            DaAccodare::DiQui(5),
+            DaAccodare::DelMembro(101, -1),
+            DaAccodare::DiQui(6),
+        ]
+    );
+    assert_eq!(
+        con_le_maniglie(vec![DaAccodare::DiQui(5)], |_| None),
+        vec![DaAccodare::DiQui(5)]
+    );
+}
+
+/// L'esecutore: i brani di qui diventano voci tutti in una volta e tornano al
+/// loro posto, quelli che non entrano si saltano; senza brani di qui il
+/// database non si tocca; il «no» per un membro che non può passa così com'è.
+#[test]
+fn l_esecutore_apre_i_brani_di_qui_e_li_rimette_in_fila() {
+    let voci = [
+        DaAccodare::DiQui(5),
+        DaAccodare::DelMembro(101, -1),
+        DaAccodare::DiQui(6),
+        DaAccodare::DiQui(7),
+    ];
+    let risolte = risolvi(&voci, |righe| {
+        assert_eq!(righe, [5, 6, 7]);
+        Ok(vec![Some((1, -10)), None, Some((2, -11))])
+    })
+    .expect("aperte");
+    assert_eq!(
+        risolte,
+        vec![(1, -10, false), (101, -1, true), (2, -11, false)]
+    );
+    assert_eq!(
+        risolvi(&[DaAccodare::DelMembro(101, -1)], |_| unreachable!()).expect("del membro"),
+        vec![(101, -1, true)]
+    );
+    let errore = risolvi(&voci, |_| Err(AppError::new(ErrorCode::InsiemeBraniAltrui)))
+        .expect_err("un membro che non può");
+    assert_eq!(errore.code().kind(), ErrorCodeKind::InsiemeBraniAltrui);
+    // E il codice arriva al membro: è della sessione.
+    assert_eq!(
+        codice_sul_filo("insieme.braniAltrui"),
+        "insieme.braniAltrui"
+    );
 }

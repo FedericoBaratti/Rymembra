@@ -29,6 +29,11 @@ export interface OpzioniApri {
   multiple?: false;
   defaultPath?: string;
   filters?: Filtro[];
+  /**
+   * I tipi MIME per il selettore di Android, che filtra per tipo e non per
+   * estensione: le immagini un tipo ce l'hanno. Senza, tutti i documenti.
+   */
+  mime?: string[];
 }
 
 /**
@@ -42,9 +47,12 @@ export interface OpzioniApri {
  */
 export async function open(opzioni: OpzioniApri = {}): Promise<string | null> {
   if (ANDROID) {
-    return opzioni.directory ? ipc.telefonoScegliCartella() : ipc.telefonoApriDocumento([]);
+    return opzioni.directory
+      ? ipc.telefonoScegliCartella()
+      : ipc.telefonoApriDocumento(opzioni.mime ?? []);
   }
-  const scelta = await apriSulComputer({ ...opzioni, multiple: false });
+  const { mime: _mime, ...perIlComputer } = opzioni;
+  const scelta = await apriSulComputer({ ...perIlComputer, multiple: false });
   return typeof scelta === "string" ? scelta : null;
 }
 

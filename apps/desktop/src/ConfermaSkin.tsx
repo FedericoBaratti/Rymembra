@@ -26,11 +26,12 @@
  */
 import { useEffect, useState } from "react";
 
+import { durataDi } from "./avvisi";
 import { Dialogo } from "./Dialogo";
 import type { EsameSkin, MisuraSkin, SostituzioneSkin, VersioneSkin } from "./ipc";
 import { t } from "./lingue";
 import { unaVolta } from "./modale";
-import { Icona } from "./parti/Icone";
+import { RigaAvviso } from "./parti/RigaAvviso";
 import type { DaTenere, Sostituita } from "./skinAttiva";
 import { SECONDI_PER_TENERE, secondiRimasti } from "./tieniSkin";
 
@@ -229,10 +230,11 @@ export function ConfermaSostituzione({
 /**
  * «“Notte” ha preso il posto di “La mia notte”, che resta da parte — Rimettila».
  *
- * La stessa forma dell'«Annulla» di una playlist eliminata in `App.tsx`, classi
- * comprese: è lo stesso gesto, rimettere quel che un clic ha appena tolto. Non
- * ha scadenza, perché la copia resta da parte finché un'altra sostituzione
- * della stessa skin non ne prende il posto.
+ * La stessa forma dell'«Annulla» di una playlist eliminata in `App.tsx`: è lo
+ * stesso gesto, rimettere quel che un clic ha appena tolto. Una riga degli
+ * avvisi con un tasto, e quindi il tempo di una conferma con un tasto
+ * (`durataDi`): la copia resta da parte comunque, e la riga non deve coprire
+ * la finestra finché qualcuno non la chiude.
  */
 export function AvvisoSostituita({
   sostituita,
@@ -249,28 +251,27 @@ export function AvvisoSostituita({
   // sé, con l'impronta; qui non parte nemmeno la seconda chiamata.
   const [prima] = useState(unaVolta);
   return (
-    <div className="notizia toast-card">
-      <Icona nome="i-check" dim={16} />
-      <span>{t("skin.replace.done", nomi)}</span>
-      <button
-        type="button"
-        className="bottone minuto btn-ghost"
-        aria-label={t("skin.replace.undo.aria", nomi)}
-        onClick={() => {
-          if (prima()) onRimetti();
-        }}
-      >
-        {t("skin.replace.undo")}
-      </button>
-      <button
-        type="button"
-        className="tasto icon-btn"
-        aria-label={t("common.close")}
-        onClick={onChiudi}
-      >
-        <Icona nome="i-x" dim={14} />
-      </button>
-    </div>
+    <RigaAvviso
+      chiave="skin-sostituita"
+      identita={`${sostituita.nuova.nome}|${sostituita.vecchia.nome}`}
+      tono="fatto"
+      icona="i-check"
+      testo={t("skin.replace.done", nomi)}
+      durata={durataDi({ tono: "fatto", conGesto: true })}
+      onVia={onChiudi}
+      azioni={
+        <button
+          type="button"
+          className="bottone minuto btn-ghost"
+          aria-label={t("skin.replace.undo.aria", nomi)}
+          onClick={() => {
+            if (prima()) onRimetti();
+          }}
+        >
+          {t("skin.replace.undo")}
+        </button>
+      }
+    />
   );
 }
 
@@ -360,27 +361,26 @@ export function AvvisoMaiusc({
   const [prima] = useState(unaVolta);
   const nomi = { nome: isolato(nome) };
   return (
-    <div className="notizia toast-card">
-      <Icona nome="i-check" dim={16} />
-      <span>{t("skin.shift.done", nomi)}</span>
-      <button
-        type="button"
-        className="bottone minuto btn-ghost"
-        aria-label={t("skin.shift.undo.aria", nomi)}
-        onClick={() => {
-          if (prima()) onRimetti();
-        }}
-      >
-        {t("skin.shift.undo")}
-      </button>
-      <button
-        type="button"
-        className="tasto icon-btn"
-        aria-label={t("common.close")}
-        onClick={onChiudi}
-      >
-        <Icona nome="i-x" dim={14} />
-      </button>
-    </div>
+    <RigaAvviso
+      chiave="skin-maiusc"
+      identita={nome}
+      tono="fatto"
+      icona="i-check"
+      testo={t("skin.shift.done", nomi)}
+      durata={durataDi({ tono: "fatto", conGesto: true })}
+      onVia={onChiudi}
+      azioni={
+        <button
+          type="button"
+          className="bottone minuto btn-ghost"
+          aria-label={t("skin.shift.undo.aria", nomi)}
+          onClick={() => {
+            if (prima()) onRimetti();
+          }}
+        >
+          {t("skin.shift.undo")}
+        </button>
+      }
+    />
   );
 }

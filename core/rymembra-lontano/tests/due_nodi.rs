@@ -93,6 +93,7 @@ impl Ospite for Finta {
                 byte: vec![7; quanti],
                 totale: u64::try_from(quanti).unwrap(),
                 versione: "v1".to_owned(),
+                leggera: false,
             });
         }
         match domanda {
@@ -126,6 +127,37 @@ impl Ospite for Finta {
             )),
             Domanda::Valuta { .. } => Ok(Risposta::Fatto),
             Domanda::Leggi { brano: 404, .. } => Err(AppError::new(ErrorCode::LontanoFileCambiato)),
+            // Un brano che si fa aspettare: il disco di chi serve è lento, o
+            // la libreria occupata. Risponde dopo due secondi, con un blocco
+            // intero.
+            Domanda::Leggi {
+                brano: 777, quanti, ..
+            } => {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(Risposta::Byte {
+                    byte: vec![7; usize::try_from(quanti).unwrap()],
+                    totale: 10_000_000,
+                    versione: "v1".to_owned(),
+                    leggera: false,
+                })
+            }
+            // La versione leggera, quando la si chiede: la stessa musica in
+            // meno byte, con la sua versione.
+            Domanda::Leggi {
+                da: inizio,
+                quanti,
+                leggera: true,
+                kbps: None,
+                ..
+            } => {
+                let fine = (inizio + quanti).min(400);
+                Ok(Risposta::Byte {
+                    byte: vec![9; usize::try_from(fine.saturating_sub(inizio)).unwrap()],
+                    totale: 400,
+                    versione: "leggera-v1".to_owned(),
+                    leggera: true,
+                })
+            }
             Domanda::Leggi {
                 da: inizio, quanti, ..
             } => {
@@ -136,6 +168,7 @@ impl Ospite for Finta {
                         .collect(),
                     totale: 1000,
                     versione: "v1".to_owned(),
+                    leggera: false,
                 })
             }
             Domanda::Album { da: inizio, quanti } => Ok(Risposta::Dati(serde_json::json!({
@@ -255,6 +288,7 @@ fn col_gettone_giusto_ci_si_associa_e_ci_si_parla() {
         byte,
         totale,
         versione,
+        leggera,
     } = telefono
         .chiedi(
             &pc.chiave(),
@@ -262,6 +296,8 @@ fn col_gettone_giusto_ci_si_associa_e_ci_si_parla() {
                 brano: 1,
                 da: 990,
                 quanti: 100,
+                leggera: false,
+                kbps: None,
             },
             Duration::from_secs(10),
         )
@@ -271,7 +307,7 @@ fn col_gettone_giusto_ci_si_associa_e_ci_si_parla() {
     };
     assert_eq!(byte.len(), 10);
     assert_eq!(byte[0], u8::try_from(990 % 251).unwrap());
-    assert_eq!((totale, versione.as_str()), (1000, "v1"));
+    assert_eq!((totale, versione.as_str(), leggera), (1000, "v1", false));
 
     // Un rifiuto arriva col suo codice; un guasto di un altro dominio no.
     assert_eq!(
@@ -280,7 +316,9 @@ fn col_gettone_giusto_ci_si_associa_e_ci_si_parla() {
             Domanda::Leggi {
                 brano: 404,
                 da: 0,
-                quanti: 1
+                quanti: 1,
+                leggera: false,
+                kbps: None,
             },
             Duration::from_secs(10)
         )),
@@ -746,6 +784,124 @@ fn un_flusso_di_insieme_porta_i_byte_nei_due_versi_e_finisce() {
     assert!(di_qua.read(&mut risposta).is_err() || di_qua.read(&mut risposta).unwrap() == 0);
 }
 
+/// La sigla di chi accoglie più flussi di «Ascolta insieme» su una connessione.
+const FLUSSI: &str = rymembra_lontano::protocollo::CAPACITA_INSIEME_FLUSSI;
+
+/// Apre un flusso dal `telefono` al `pc`, ci scrive `nome`, e restituisce le
+/// due estremità: quella di qua e quella che il PC ha ricevuto.
+fn flusso_fra(telefono: &Nodo, pc: &Nodo, del_pc: &Finta, nome: &[u8; 1]) -> (Flusso, Flusso) {
+    use std::io::{Read as _, Write as _};
+    let quanti = del_pc.flussi.lock().unwrap().len();
+    let mut di_qua = telefono
+        .apri_insieme(&pc.chiave(), Duration::from_secs(10))
+        .expect("il flusso si apre");
+    di_qua.set_write_timeout(Some(Duration::from_secs(5)));
+    di_qua.write_all(nome).unwrap();
+    assert!(
+        aspetta(|| del_pc.flussi.lock().unwrap().len() > quanti),
+        "il PC riceve il flusso"
+    );
+    let (_, mut di_la) = del_pc.flussi.lock().unwrap().pop().unwrap();
+    di_la.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut letto = [0_u8; 1];
+    di_la.read_exact(&mut letto).unwrap();
+    assert_eq!(&letto, nome, "ogni flusso porta i suoi byte");
+    (di_qua, di_la)
+}
+
+/// Un giro di byte nei due versi su un flusso già aperto.
+fn va_e_viene(di_qua: &mut Flusso, di_la: &mut Flusso) -> bool {
+    use std::io::{Read as _, Write as _};
+    di_qua.set_write_timeout(Some(Duration::from_secs(5)));
+    di_la.set_write_timeout(Some(Duration::from_secs(5)));
+    di_qua.set_read_timeout(Some(Duration::from_secs(5)));
+    di_la.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut letto = [0_u8; 2];
+    di_qua.write_all(b"qu").is_ok()
+        && di_la.read_exact(&mut letto).is_ok()
+        && &letto == b"qu"
+        && di_la.write_all(b"la").is_ok()
+        && di_qua.read_exact(&mut letto).is_ok()
+        && &letto == b"la"
+}
+
+/// Il difetto: ogni flusso di «Ascolta insieme» apriva una connessione QUIC
+/// sua, e una lettura annullata — un salto, un cambio di brano — la buttava.
+/// Via internet ogni riapertura pagava diversi giri di andata e ritorno. Verso
+/// chi lo sa fare i flussi stanno sulla stessa connessione, e tagliarne uno non
+/// tocca gli altri.
+#[test]
+fn piu_flussi_di_insieme_stanno_su_una_connessione_e_si_tagliano_uno_alla_volta() {
+    use std::io::Read as _;
+
+    let (pc, del_pc) = nodo_con("PC", &[FLUSSI]);
+    let (telefono, del_telefono) = nodo_con("Telefono", &[FLUSSI]);
+    collegati(&telefono, &pc, &del_pc, &del_telefono);
+
+    let (mut primo, mut primo_la) = flusso_fra(&telefono, &pc, &del_pc, b"1");
+    let (secondo, mut secondo_la) = flusso_fra(&telefono, &pc, &del_pc, b"2");
+    let (mut terzo, mut terzo_la) = flusso_fra(&telefono, &pc, &del_pc, b"3");
+    assert_eq!(
+        primo.connessione(),
+        secondo.connessione(),
+        "il secondo flusso non ha aperto una connessione sua"
+    );
+    assert_eq!(primo.connessione(), terzo.connessione());
+    assert_eq!(
+        primo_la.connessione(),
+        terzo_la.connessione(),
+        "e chi accoglie li ha presi dalla stessa"
+    );
+
+    // Tagliato il secondo — è quel che fa una lettura annullata — chi lo
+    // leggeva dall'altra parte se ne accorge…
+    secondo.shutdown(std::net::Shutdown::Both).unwrap();
+    secondo_la.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut letto = [0_u8; 1];
+    assert!(
+        matches!(secondo_la.read(&mut letto), Ok(0) | Err(_)),
+        "il flusso tagliato è finito anche per l'altro capo"
+    );
+    // …e gli altri due continuano come se niente fosse.
+    assert!(va_e_viene(&mut primo, &mut primo_la), "il primo va ancora");
+    assert!(va_e_viene(&mut terzo, &mut terzo_la), "il terzo va ancora");
+
+    // Quello che lo rimpiazza si apre sulla stessa connessione: nessuna
+    // stretta di QUIC, nessuna strada da ritrovare.
+    let (mut quarto, mut quarto_la) = flusso_fra(&telefono, &pc, &del_pc, b"4");
+    assert_eq!(quarto.connessione(), primo.connessione());
+    assert!(va_e_viene(&mut quarto, &mut quarto_la));
+
+    // Tagliato da chi accoglie, il flusso finisce per chi lo aveva aperto, e
+    // solo quello.
+    primo_la.shutdown(std::net::Shutdown::Both).unwrap();
+    primo.set_read_timeout(Some(Duration::from_secs(5)));
+    assert!(matches!(primo.read(&mut letto), Ok(0) | Err(_)));
+    assert!(va_e_viene(&mut terzo, &mut terzo_la));
+}
+
+/// Un dispositivo di prima accoglie un flusso per connessione: verso di lui
+/// si resta lì, e tagliare un flusso chiude la sua connessione come sempre.
+#[test]
+fn verso_un_dispositivo_di_prima_ogni_flusso_ha_la_sua_connessione() {
+    let (pc, del_pc) = nodo("PC");
+    let (telefono, del_telefono) = nodo_con("Telefono", &[FLUSSI]);
+    collegati(&telefono, &pc, &del_pc, &del_telefono);
+
+    let (primo, _primo_la) = flusso_fra(&telefono, &pc, &del_pc, b"1");
+    let (mut secondo, mut secondo_la) = flusso_fra(&telefono, &pc, &del_pc, b"2");
+    assert_ne!(
+        primo.connessione(),
+        secondo.connessione(),
+        "il PC non dichiara la capacità: una connessione per flusso"
+    );
+    primo.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(
+        va_e_viene(&mut secondo, &mut secondo_la),
+        "l'altro flusso, sulla sua connessione, non se ne accorge"
+    );
+}
+
 /// La chiave del telefono in byte, come la vede chi riceve il flusso.
 fn di_qua_chiave(nodo: &Nodo) -> [u8; 32] {
     let testo = nodo.chiave();
@@ -907,6 +1063,186 @@ fn si_sa_se_si_passa_diritti_o_dal_relay() {
         .unwrap();
 }
 
+// ── una domanda che non serve più ───────────────────────────────────────────
+
+/// Chi ascolta un brano dell'altro e salta altrove non aspetta il blocco che
+/// stava arrivando: la domanda si lascia subito, la connessione resta buona
+/// per quella dopo, e chi serviva non ha niente da scrivere nel diario.
+#[test]
+fn una_domanda_lasciata_torna_subito_e_non_rompe_niente() {
+    let (pc, del_pc) = nodo("PC");
+    let (telefono, _del_telefono) = nodo("Telefono");
+    *del_pc.consente.lock().unwrap() = true;
+    telefono
+        .collega(&pc.invita().unwrap().link())
+        .expect("associati");
+
+    let leggi = |brano| Domanda::Leggi {
+        brano,
+        da: 0,
+        quanti: 256 * 1024,
+        leggera: false,
+        kbps: None,
+    };
+    let inizio = Instant::now();
+    let esito = telefono.chiedi_finche(&pc.chiave(), leggi(777), Duration::from_secs(20), &|| {
+        inizio.elapsed() < Duration::from_millis(150)
+    });
+    let passato = inizio.elapsed();
+    let err = esito.expect_err("lasciata");
+    assert_eq!(err.code().kind().code(), "internal.aborted");
+    assert!(
+        passato < Duration::from_millis(600),
+        "chi serve ci mette due secondi: lasciata dopo {passato:?}"
+    );
+
+    // La connessione è quella di prima, e risponde.
+    let risposta = telefono
+        .chiedi(&pc.chiave(), leggi(1), Duration::from_secs(10))
+        .expect("la domanda dopo passa");
+    assert!(matches!(risposta, Risposta::Byte { byte, .. } if byte.len() == 1000));
+
+    // Quando chi serve arriva in fondo trova il flusso lasciato: non è un
+    // guasto, e nel diario non va.
+    std::thread::sleep(Duration::from_millis(2_500));
+    let righe: Vec<String> = del_pc
+        .eventi
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            Evento::Diario(testo) => Some(testo.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !righe.iter().any(|r| r.contains("non ha avuto risposta")),
+        "una risposta lasciata non si racconta: {righe:?}"
+    );
+}
+
+/// La stessa lettura di sempre, coi byte consegnati mentre arrivano: gli
+/// stessi byte, la testa prima di tutto, e gli stessi tetti.
+#[test]
+fn una_lettura_a_tratti_da_gli_stessi_byte_e_tiene_gli_stessi_tetti() {
+    let (pc, del_pc) = nodo("PC");
+    let (telefono, _del_telefono) = nodo("Telefono");
+    *del_pc.consente.lock().unwrap() = true;
+    telefono
+        .collega(&pc.invita().unwrap().link())
+        .expect("associati");
+    let chiave = pc.chiave();
+    let leggi = |brano: i64,
+                 da: u64,
+                 quanti: u64,
+                 avanti: &dyn Fn() -> bool,
+                 testa: &mut dyn FnMut(u64, &str, bool) -> Result<(), AppError>| {
+        let mut byte = Vec::new();
+        telefono
+            .leggi_a_tratti(
+                &chiave,
+                brano,
+                da,
+                quanti,
+                false,
+                None,
+                Duration::from_secs(10),
+                avanti,
+                testa,
+                &mut |tratto| byte.extend_from_slice(tratto),
+            )
+            .map(|arrivati| (arrivati, byte))
+    };
+
+    // Gli stessi byte di una domanda intera, con la testa detta una volta.
+    let mut teste = Vec::new();
+    let (arrivati, byte) = leggi(1, 100, 600, &|| true, &mut |totale, versione, _| {
+        teste.push((totale, versione.to_owned()));
+        Ok(())
+    })
+    .expect("la lettura passa");
+    assert_eq!(arrivati, 600);
+    assert_eq!(
+        byte,
+        (100..700_u64)
+            .map(|n| u8::try_from(n % 251).unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(teste, vec![(1000, "v1".to_owned())]);
+
+    // In fondo al file ne arrivano meno: è la fine, non un guasto.
+    let (arrivati, _) = leggi(1, 990, 100, &|| true, &mut |_, _, _| Ok(())).unwrap();
+    assert_eq!(arrivati, 10);
+
+    // La versione leggera: la domanda la porta all'altro, e la testa dice che
+    // è lei, con la sua lunghezza e la sua versione.
+    let mut leggere = Vec::new();
+    let mut di_leggera = Vec::new();
+    let arrivati = telefono
+        .leggi_a_tratti(
+            &chiave,
+            1,
+            0,
+            100,
+            true,
+            None,
+            Duration::from_secs(10),
+            &|| true,
+            &mut |totale, versione, leggera| {
+                leggere.push((totale, versione.to_owned(), leggera));
+                Ok(())
+            },
+            &mut |tratto| di_leggera.extend_from_slice(tratto),
+        )
+        .expect("la lettura leggera passa");
+    assert_eq!(arrivati, 100);
+    assert_eq!(di_leggera, vec![9; 100]);
+    assert_eq!(leggere, vec![(400, "leggera-v1".to_owned(), true)]);
+
+    // Se la testa dice di no — il file è cambiato — non arriva un byte.
+    let rifiutata = leggi(1, 0, 100, &|| true, &mut |_, _, _| {
+        Err(AppError::new(ErrorCode::LontanoFileCambiato))
+    });
+    assert_eq!(codice(rifiutata), ErrorCodeKind::LontanoFileCambiato);
+
+    // Il rifiuto di chi serve arriva col suo codice.
+    assert_eq!(
+        codice(leggi(404, 0, 100, &|| true, &mut |_, _, _| Ok(()))),
+        ErrorCodeKind::LontanoFileCambiato
+    );
+
+    // Lasciata mentre chi serve se la prende comoda: torna subito.
+    let inizio = Instant::now();
+    let lasciata = leggi(
+        777,
+        0,
+        1000,
+        &|| inizio.elapsed() < Duration::from_millis(150),
+        &mut |_, _, _| Ok(()),
+    );
+    assert_eq!(codice(lasciata).code(), "internal.aborted");
+    assert!(inizio.elapsed() < Duration::from_millis(600));
+
+    // E un pari che manda più byte di quanti se ne chiedono non li fa
+    // scaricare: nessun tratto arriva (reperto S8-8).
+    *del_pc.byte_a_forza.lock().unwrap() = Some(5_000);
+    let mut arrivati_troppi = 0_usize;
+    let troppi = telefono.leggi_a_tratti(
+        &chiave,
+        1,
+        0,
+        100,
+        false,
+        None,
+        Duration::from_secs(10),
+        &|| true,
+        &mut |_, _, _| Ok(()),
+        &mut |tratto| arrivati_troppi += tratto.len(),
+    );
+    assert_eq!(codice(troppi), ErrorCodeKind::LontanoProtocollo);
+    assert_eq!(arrivati_troppi, 0);
+}
+
 // ── la libreria unica: capacità, versioni miste, scritture ─────────────────
 
 /// Associa `a` e `b` (chi mostra il QR è `b`) e fa che si seguano e si
@@ -1010,7 +1346,9 @@ fn a_un_pari_di_prima_le_domande_nuove_non_si_fanno_e_quelle_di_sempre_si() {
                 Domanda::Leggi {
                     brano: 1,
                     da: 0,
-                    quanti: 10
+                    quanti: 10,
+                    leggera: false,
+                    kbps: None,
                 },
                 Duration::from_secs(10)
             )
@@ -1296,6 +1634,8 @@ fn una_risposta_di_byte_oltre_quanto_si_e_chiesto_non_si_legge() {
         brano: 1,
         da: 0,
         quanti,
+        leggera: false,
+        kbps: None,
     };
 
     // Quel che si chiede, arriva: una copertina nel suo tetto, un pezzo intero.

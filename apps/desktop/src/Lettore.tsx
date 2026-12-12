@@ -14,6 +14,7 @@ import { branoDaMostrare } from "./insieme";
 import { ipc, type Brano, type StatoRiproduzione } from "./ipc";
 import { PannelloEq } from "./parti/Equalizzatore";
 import { Icona } from "./parti/Icone";
+import { BottoneConnect } from "./parti/Connect";
 import { BottoneInsieme, SegnoInsieme, chiudiPannelloDellaBarra } from "./parti/Insieme";
 import { Ora } from "./parti/Ora";
 import { statoSuono } from "./segnali";
@@ -179,6 +180,15 @@ export const Lettore = memo(function Lettore({
             l'altro: il velo di «Ascolta insieme» sta dentro il suo guscio, e
             il tasto dell'equalizzatore — nel guscio dopo — gli restava sopra,
             premibile, e apriva il suo pannello sopra l'altro. */}
+        {/* Connect: gli altri dispositivi, prima di «Ascolta insieme» — tutti e
+            due dicono dove suona la musica. Durante una sessione non c'è. */}
+        <BottoneConnect
+          insieme={stato.insieme}
+          suonaQui={stato.brano !== null}
+          classe="tasto icon-btn"
+          dim={17}
+          onErrore={onErrore}
+        />
         <BottoneInsieme onErrore={onErrore} onApri={chiudiEq} />
         {/* L'equalizzatore accanto al volume: sono la stessa famiglia di
             comandi — quanto forte, e com'è fatto — e chi cerca il secondo lo

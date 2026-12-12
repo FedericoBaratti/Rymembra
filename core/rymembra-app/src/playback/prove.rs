@@ -261,9 +261,96 @@ fn la_coda_torna_com_era() {
         order_pos: Some(1),
         shuffle: true,
         repeat: RepeatMode::All,
+        ..Default::default()
     };
     save_queue(&c, &coda).expect("salvata");
     assert_eq!(load_queue(&c).expect("riletta"), coda);
+}
+
+#[test]
+fn la_coda_torna_con_le_sue_due_parti_e_smart_shuffle() {
+    use rymembra_domain::queue::Origine;
+    let c = db();
+    let coda = QueueSnapshot {
+        tracks: vec![3, 1, 2, 9],
+        order: vec![0, 3, 1, 2],
+        order_pos: Some(0),
+        shuffle: true,
+        repeat: RepeatMode::Off,
+        origini: vec![
+            Origine::Contesto,
+            Origine::Consigliata,
+            Origine::Autoplay,
+            Origine::Utente,
+        ],
+        smart: true,
+    };
+    save_queue(&c, &coda).expect("salvata");
+    assert_eq!(load_queue(&c).expect("riletta"), coda);
+    // Tutta contesto non scrive niente in più: la coda di prima, uguale.
+    let piatta = QueueSnapshot {
+        origini: vec![Origine::Contesto; 4],
+        smart: false,
+        ..coda
+    };
+    save_queue(&c, &piatta).expect("salvata");
+    let json = crate::settings::read(&c, CHIAVE_CODA)
+        .expect("letta")
+        .expect("c'è");
+    assert!(!json.contains("origini"), "{json}");
+    assert!(load_queue(&c).expect("riletta").origini.is_empty());
+}
+
+#[test]
+fn una_coda_scritta_prima_della_3_3_1_si_legge_piatta() {
+    let c = db();
+    crate::settings::write(
+        &c,
+        CHIAVE_CODA,
+        r#"{"tracks":[1,2],"order":[0,1],"order_pos":0,"shuffle":false,"repeat":"off"}"#,
+    )
+    .expect("scritta");
+    let letta = load_queue(&c).expect("riletta");
+    assert_eq!(letta.tracks, vec![1, 2]);
+    assert!(letta.origini.is_empty() && !letta.smart);
+    // Una lettera sconosciuta: la coda resta, piatta.
+    crate::settings::write(
+        &c,
+        CHIAVE_CODA,
+        r#"{"tracks":[1,2],"order":[0,1],"order_pos":0,"shuffle":false,"repeat":"off","origini":"cz"}"#,
+    )
+    .expect("scritta");
+    let letta = load_queue(&c).expect("riletta");
+    assert_eq!(letta.tracks, vec![1, 2]);
+    assert!(letta.origini.is_empty());
+}
+
+#[test]
+fn il_contesto_della_coda_torna_e_uno_storto_vale_nessuno() {
+    let c = db();
+    assert_eq!(load_queue_context(&c).expect("letto"), None);
+    let disco = ContestoCoda {
+        tipo: "album".to_owned(),
+        chiave: "k".to_owned(),
+        nome: "Kind of Blue".to_owned(),
+    };
+    save_queue_context(&c, Some(&disco)).expect("scritto");
+    assert_eq!(load_queue_context(&c).expect("letto"), Some(disco));
+    save_queue_context(&c, None).expect("scritto");
+    assert_eq!(load_queue_context(&c).expect("letto"), None);
+    crate::settings::write(
+        &c,
+        CHIAVE_CONTESTO_CODA,
+        r#"{"tipo":"podcast","chiave":"x","nome":"y"}"#,
+    )
+    .expect("scritto");
+    assert_eq!(load_queue_context(&c).expect("letto"), None);
+    let lungo = ContestoCoda {
+        tipo: "playlist".to_owned(),
+        chiave: "3".to_owned(),
+        nome: "a".repeat(2_000),
+    };
+    assert_eq!(lungo.ripulito().map(|c| c.nome.len()), Some(512));
 }
 
 #[test]
@@ -529,6 +616,75 @@ fn un_formato_illeggibile_resta_visibile() {
     let c = db();
     crate::settings::write(&c, CHIAVE_FORMATO_VISIBILE, "{non è json").expect("scritta");
     assert!(load_formato_visibile(&c).expect("riletta"));
+}
+
+#[test]
+fn il_buffer_di_rete_parte_automatico_con_un_minuto() {
+    // Il valore di serie è quel che ha quasi chiunque: automatico, perché la
+    // risposta giusta dipende dalla linea e la linea la vede il programma; un
+    // minuto al più, che copre uno stallo senza scaricare mezzo brano.
+    let c = db();
+    assert_eq!(
+        load_tampone_rete(&c).expect("riletto"),
+        TamponeRete {
+            automatico: true,
+            massimo_s: TAMPONE_DI_SERIE_S,
+        }
+    );
+}
+
+#[test]
+fn il_buffer_di_rete_scelto_si_rilegge_dentro_i_limiti() {
+    let c = db();
+    let scelto = TamponeRete {
+        automatico: false,
+        massimo_s: 120,
+    };
+    save_tampone_rete(&c, scelto).expect("scritto");
+    assert_eq!(load_tampone_rete(&c).expect("riletto"), scelto);
+
+    // Un numero fuori dai limiti non diventa un buffer di zero secondi né di
+    // un'ora: si stringe scrivendolo, e chi lo rilegge vede quel che vale.
+    for (chiesto, rimasto) in [(0, TAMPONE_MINIMO_S), (86_400, TAMPONE_MASSIMO_S)] {
+        save_tampone_rete(
+            &c,
+            TamponeRete {
+                automatico: true,
+                massimo_s: chiesto,
+            },
+        )
+        .expect("scritto");
+        assert_eq!(
+            load_tampone_rete(&c).expect("riletto").massimo_s,
+            rimasto,
+            "chiesti {chiesto} secondi"
+        );
+    }
+}
+
+#[test]
+fn un_buffer_di_rete_scritto_a_mano_si_stringe_leggendolo() {
+    // La stretta in scrittura non basta: nel database il numero può esserci
+    // arrivato da un'altra strada. E un valore illeggibile vale come assente.
+    let c = db();
+    crate::settings::write(
+        &c,
+        CHIAVE_TAMPONE_RETE,
+        r#"{"automatico":false,"massimoS":5}"#,
+    )
+    .expect("scritta");
+    assert_eq!(
+        load_tampone_rete(&c).expect("riletto"),
+        TamponeRete {
+            automatico: false,
+            massimo_s: TAMPONE_MINIMO_S,
+        }
+    );
+    crate::settings::write(&c, CHIAVE_TAMPONE_RETE, "{non è json").expect("scritta");
+    assert_eq!(
+        load_tampone_rete(&c).expect("riletto"),
+        TamponeRete::default()
+    );
 }
 
 #[test]
@@ -942,6 +1098,7 @@ fn una_coda_con_una_voce_di_sessione_non_si_scrive_affatto() {
         order_pos: Some(1),
         shuffle: false,
         repeat: RepeatMode::Off,
+        ..Default::default()
     };
     save_queue(&c, &mia).expect("salvata");
 
@@ -1594,6 +1751,7 @@ fn una_coda_remota_rimasta_indietro_si_butta_e_la_coda_di_righe_resta() {
         order_pos: Some(1),
         shuffle: true,
         repeat: RepeatMode::One,
+        ..Default::default()
     };
     save_queue(&c, &altra).expect("altra");
     let coda = migra_coda_lontana(&c, load_queue(&c).expect("righe")).expect("migrazione");
@@ -1618,6 +1776,7 @@ fn senza_coda_remota_o_con_una_illeggibile_la_coda_di_righe_non_cambia() {
         order_pos: Some(0),
         shuffle: false,
         repeat: RepeatMode::Off,
+        ..Default::default()
     };
     save_queue(&c, &righe).expect("righe");
     assert_eq!(
@@ -1699,4 +1858,80 @@ fn un_ascolto_di_una_riga_lontana_va_in_cronologia_e_in_fila_insieme() {
         Ok(false)
     );
     assert_eq!(conteggio(&c, 7), (0, None, 1));
+}
+
+// ── Connect ─────────────────────────────────────────────────────────────────
+
+/// Connect nomina i brani con la coppia (proprietario, id da lui), e chi li
+/// riceve trova la sua riga: la propria se è sua, la specchio se è di un altro.
+/// Il PC e il telefono usano la stessa funzione nei due versi.
+#[test]
+fn connect_nomina_i_brani_col_proprietario_e_li_ritrova_nei_due_versi() {
+    use crate::specchio::comuni::{ADESSO, chiave, giro, riga};
+    let c = db();
+    crate::settings::write(&c, "library.roots", r#"["C:/m"]"#).expect("radici");
+    brano(&c, 1, 1000);
+    // Un brano di qui fuori dalle cartelle condivise.
+    c.execute(
+        "INSERT INTO tracks (id, path, track_key, title, artist, album, duration_ms,
+                             file_size, date_added, date_modified)
+             VALUES (2, 'D:/altro/2.mp3', 'k2', 'T', 'A', 'Al', 1000, 1000, 0, 0)",
+        [],
+    )
+    .expect("brano fuori");
+    let (io, pc, terzo) = (chiave('a'), chiave('b'), chiave('c'));
+    giro(&c, &pc, &[riga(10), riga(11)], ADESSO);
+    let specchio = |remoto: i64| -> i64 {
+        c.query_row(
+            "SELECT track_id FROM lontano_brani WHERE dispositivo = ?1 AND id_remoto = ?2",
+            rusqlite::params![pc, remoto],
+            |r| r.get(0),
+        )
+        .expect("riga specchio")
+    };
+    let (dieci, undici) = (specchio(10), specchio(11));
+
+    // Da riga a nome.
+    assert_eq!(
+        brano_per_connect(&c, &io, 1).unwrap(),
+        Some((io.clone(), 1))
+    );
+    assert_eq!(
+        brano_per_connect(&c, &io, dieci).unwrap(),
+        Some((pc.clone(), 10))
+    );
+    assert_eq!(
+        brano_per_connect(&c, &io, 2).unwrap(),
+        None,
+        "non condiviso"
+    );
+    assert_eq!(brano_per_connect(&c, &io, 999).unwrap(), None, "non c'è");
+
+    // Da nome a riga.
+    assert_eq!(riga_da_connect(&c, &io, &io, 1).unwrap(), Some(1));
+    assert_eq!(
+        riga_da_connect(&c, &io, &io, 2).unwrap(),
+        None,
+        "non condiviso"
+    );
+    assert_eq!(riga_da_connect(&c, &io, &pc, 10).unwrap(), Some(dieci));
+    assert_eq!(
+        riga_da_connect(&c, &io, &pc, 12).unwrap(),
+        None,
+        "il PC non ce l'ha"
+    );
+    assert_eq!(
+        riga_da_connect(&c, &io, &terzo, 10).unwrap(),
+        None,
+        "di nessuno"
+    );
+
+    // Un brano che il proprietario ha tolto non si nomina e non si ritrova.
+    c.execute(
+        "UPDATE lontano_brani SET sparito_ms = 1 WHERE track_id = ?1",
+        [undici],
+    )
+    .expect("sparito");
+    assert_eq!(brano_per_connect(&c, &io, undici).unwrap(), None);
+    assert_eq!(riga_da_connect(&c, &io, &pc, 11).unwrap(), None);
 }

@@ -10,7 +10,8 @@
  *
  * - la copertina grande, o per un artista e una playlist un mosaico di quattro;
  * - che cos'è, il nome, e una riga di numeri;
- * - due tasti larghi: «Riproduci» dal primo, «Casuale» in un ordine qualunque.
+ * - due tasti larghi: «Riproduci» dal primo, «Casuale» in un ordine qualunque;
+ *   e accanto, per una playlist o un disco, il tasto tondo «Scarica».
  *
  * Dietro, la copertina sfocata che sfuma nel fondo della pagina: la stessa
  * ricetta di «In riproduzione», in piccolo.
@@ -40,6 +41,7 @@ export function TestataDettaglio({
   onRiproduci,
   onCasuale,
   sotto,
+  accanto,
   conTitolo = false,
 }: {
   occhiello: string;
@@ -58,6 +60,8 @@ export function TestataDettaglio({
   onCasuale: () => void;
   /** Quel che sta sotto i tasti: la nota di una playlist intelligente. */
   sotto?: ReactNode;
+  /** Un tasto tondo accanto ai due: «Scarica» (`TastoScarica`). */
+  accanto?: ReactNode;
   /**
    * Il nome è il titolo di questa parte della pagina, non lo stesso della
    * barra: la barra dice dove si è, e il disco aperto dentro
@@ -108,7 +112,7 @@ export function TestataDettaglio({
       <p className="sotto-dettaglio" dir="auto">
         {sottotitolo}
       </p>
-      <div className="tasti-dettaglio">
+      <div className="tasti-dettaglio" data-accanto={accanto !== undefined || undefined}>
         <button type="button" className="riproduci-dettaglio" disabled={spento} onClick={onRiproduci}>
           <Icona nome="i-play" dim={20} />
           {t("action.play")}
@@ -117,6 +121,7 @@ export function TestataDettaglio({
           <Icona nome="i-shuffle" dim={20} />
           {t("action.shuffle")}
         </button>
+        {accanto}
       </div>
       {sotto}
     </section>

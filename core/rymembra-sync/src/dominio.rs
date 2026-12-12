@@ -131,6 +131,10 @@ pub fn nel_dominio(mut contenuto: Contenuto, adesso_ms: i64, futuro: Futuro) -> 
         .posizioni
         .retain(|_, momento| istante(&mut momento.at));
     contenuto.cartelle.retain(|_, stato| istante(&mut stato.at));
+    contenuto
+        .cartelle_playlist
+        .retain(|_, cartella| istante(&mut cartella.at));
+    contenuto.fissati.retain(|_, stato| istante(&mut stato.at));
     contenuto.lapidi.brani.retain(|_, at| istante(at));
     contenuto.lapidi.playlist.retain(|_, at| istante(at));
     // Di una playlist si rinvia la **testata** — nome, descrizione, regole,

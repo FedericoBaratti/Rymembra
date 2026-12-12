@@ -2,6 +2,7 @@ package io.github.federicobaratti.rymembra
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -24,8 +25,10 @@ import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaController
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONArray
@@ -49,6 +52,8 @@ data class Scheda(
   val mescola: Boolean,
   val ripeti: String,
   val indiceCoda: Int?,
+  /** La rete ha fermato il brano e Rust lo riprova: «in caricamento», non «fermo». */
+  val attesa: Boolean = false,
 ) {
   companion object {
     val VUOTA = Scheda(0, "", "", "", null, 0, 0, false, false, false, false, false, "off", null)
@@ -68,6 +73,7 @@ data class Scheda(
       mescola = a.optBoolean("mescola"),
       ripeti = a.optString("ripeti", "off"),
       indiceCoda = if (a.isNull("indiceCoda") || !a.has("indiceCoda")) null else a.optInt("indiceCoda"),
+      attesa = a.optBoolean("attesa"),
     )
   }
 }
@@ -188,7 +194,9 @@ class Giocatore(looper: Looper) : SimpleBasePlayer(looper) {
       .build()
     val stato = State.Builder()
       .setAvailableCommands(comandi)
-      .setPlayWhenReady(s.brano && s.suona, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
+      // In attesa della rete si vuole suonare: è quel che tiene il servizio in
+      // primo piano mentre Rust riprova (`Scheda.attesa`).
+      .setPlayWhenReady(s.brano && (s.suona || s.attesa), Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
       .setShuffleModeEnabled(s.mescola)
       .setRepeatMode(
         when (s.ripeti) {
@@ -232,8 +240,14 @@ class Giocatore(looper: Looper) : SimpleBasePlayer(looper) {
       .setCurrentMediaItemIndex(indice)
       // Con un avviso aperto il giocatore è fermo per chi guarda: Media3 vuole
       // `STATE_IDLE` accanto a un errore.
-      .setPlaybackState(if (errore != null) Player.STATE_IDLE else Player.STATE_READY)
-      .setPlayerError(errore)
+      .setPlaybackState(
+        when {
+          s.attesa -> Player.STATE_BUFFERING
+          errore != null -> Player.STATE_IDLE
+          else -> Player.STATE_READY
+        }
+      )
+      .setPlayerError(if (s.attesa) null else errore)
       .setContentPositionMs(posizione)
       .build()
   }
@@ -407,6 +421,42 @@ object Sessione {
     mandaGesto(JSONObject().put("gesto", nome).put("ms", ms))
   }
 
+  /**
+   * Il controllore che tiene in piedi la sessione della musica quando la si fa
+   * ripartire da fuori — il widget, il riquadro, la ripresa dopo lo stacco — e
+   * l'attività, che di solito la tiene (`MainActivity`), non c'è: dopo un
+   * riavvio, o con la finestra chiusa da Android. Senza, [ServizioMusica] non
+   * nasce, e Rust suona senza notifica né comandi sulla schermata di blocco. È
+   * quel che fa già [Presenza] per l'auto.
+   *
+   * Si apre una volta e resta finché resta il sottofondo, l'unica condizione in
+   * cui si riparte da fuori ([RicevitoreTasti.puoPartireDaFuori]): lo lascia
+   * [Presenza] quando se ne va. Sul filo principale.
+   */
+  private var sessioneDaFuori: ListenableFuture<MediaController>? = null
+
+  /**
+   * Riprende da fuori dell'app: prima la sessione, poi il gesto. Chi chiama ha
+   * già guardato la regola ([RicevitoreTasti.puoPartireDaFuori]). Sul filo
+   * principale.
+   */
+  fun riprendiDaFuori(contesto: Context) {
+    if (sessioneDaFuori == null) {
+      val app = contesto.applicationContext
+      sessioneDaFuori = MediaController.Builder(
+        app,
+        SessionToken(app, ComponentName(app, ServizioMusica::class.java)),
+      ).buildAsync()
+    }
+    gesto("riprendi")
+  }
+
+  /** Il sottofondo se ne va: la sessione aperta da fuori non serve più. Sul filo principale. */
+  fun lasciaLaSessioneDaFuori() {
+    sessioneDaFuori?.let { MediaController.releaseFuture(it) }
+    sessioneDaFuori = null
+  }
+
   /** Suona una voce dell'albero dell'auto. */
   /**
    * Un link `rymembra://collega/…` aperto da fuori — il QR letto con la
@@ -422,6 +472,15 @@ object Sessione {
    * internet cerca strade nuove. Senza svegliare il nucleo: se non c'è, non
    * c'è niente da ricollegare.
    */
+  /**
+   * Una scorciatoia dell'icona (vedi [Scorciatoie]): la finestra ci va. Dalla
+   * strada dei gesti, come i link: è l'unica che va da Kotlin a Rust senza che
+   * Rust chieda.
+   */
+  fun apri(voce: String) {
+    mandaGesto(JSONObject().put("gesto", "apri").put("voce", voce))
+  }
+
   fun cambioDiRete() {
     gesti.offer(JSONObject().put("gesto", "rete"))
   }
@@ -461,6 +520,9 @@ object Sessione {
 
   /** Il prossimo tasto, aspettandolo al più `entroMs`. Da un filo Rust. */
   fun prossimoGesto(entroMs: Long): JSONObject? = gesti.poll(entroMs, TimeUnit.MILLISECONDS)
+
+  /** L'ultima scheda arrivata da Rust, se il giocatore c'è. Dal filo principale. */
+  fun schedaOra(): Scheda? = giocatore?.attuale
 
   fun aggiorna(contesto: Context, scheda: Scheda) {
     principale.post { applica(contesto.applicationContext, scheda) }
@@ -515,14 +577,27 @@ object Sessione {
     giocatore?.imposta(scheda)
     aggiornaPulsanti(scheda)
     Ricordo.scrivi(contesto, scheda)
-    val suona = scheda.brano && scheda.suona
+    WidgetLettore.aggiorna(contesto, scheda)
+    RiquadroLettore.aggiorna()
+    // In attesa della rete conta come suonare: il fuoco audio e il
+    // collegamento restano, come su Spotify mentre carica.
+    val suona = scheda.brano && (scheda.suona || scheda.attesa)
+    val prima = suonaOra
     suonaOra = suona
+    // La musica è ripartita, per qualunque ragione: lo stacco è passato. Solo
+    // al passaggio da ferma a suona: una scheda di un istante prima della
+    // pausa, che dice ancora «suona», non cancella lo stacco appena segnato.
+    if (suona && !prima) {
+      Ripartenza.dimentica(contesto)
+      Ripartenza.partita(contesto)
+    }
     fuoco(contesto, suona)
     cuffie(contesto, suona)
   }
 
   /**
-   * I pulsanti oltre a play, avanti e indietro: mi piace, shuffle, ripetizione.
+   * I pulsanti oltre a play, avanti e indietro: il «+» dei preferiti, shuffle,
+   * ripetizione.
    *
    * Sono quel che l'auto mostra accanto ai comandi del lettore, e quel che la
    * notifica mostra quando la si apre. Si rifanno solo quando cambia quel che
@@ -531,13 +606,20 @@ object Sessione {
   private fun aggiornaPulsanti(scheda: Scheda) {
     val sessione = libreria ?: return
     val c = contesto ?: return
-    val firma = listOf(scheda.brano, scheda.piace, scheda.mescola, scheda.ripeti)
+    // Solo un brano della libreria si salva: una voce di «Ascolta insieme» ha un
+    // numero sotto zero, e la finestra le toglie il «+» (`idDiLibreria` in
+    // `insieme.ts`). Qui lo stesso, o il tocco non farebbe niente.
+    val salvabile = scheda.brano && scheda.id > 0
+    val firma = listOf(salvabile, scheda.piace, scheda.mescola, scheda.ripeti)
     if (pulsanti == firma) return
     pulsanti = firma
     val elenco = mutableListOf<CommandButton>()
-    if (scheda.brano) {
+    if (salvabile) {
+      // Il «+» dell'app, come in Spotify: vuoto salva nei preferiti, pieno (la
+      // spunta) li toglie. Qui resta un interruttore: una notifica e un'auto non
+      // possono aprire «Salvato in».
       elenco += CommandButton.Builder(
-        if (scheda.piace) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED
+        if (scheda.piace) CommandButton.ICON_CHECK_CIRCLE_FILLED else CommandButton.ICON_PLUS_CIRCLE_UNFILLED
       )
         .setDisplayName(c.getString(if (scheda.piace) R.string.auto_non_piace else R.string.auto_piace))
         .setSessionCommand(SessionCommand(COMANDO_PIACE, Bundle.EMPTY))
@@ -677,6 +759,8 @@ object Sessione {
       if (intento.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
         Log.i(PAUSA, "pausa: le cuffie si sono staccate")
         gesto("pausa")
+        // Se tornano — loro, l'auto, un'altra cuffia — si riparte: vedi `Ripartenza`.
+        Ripartenza.staccato(contesto)
       }
     }
   }

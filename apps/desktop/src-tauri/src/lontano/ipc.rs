@@ -28,6 +28,9 @@ pub struct StatoLontanoIpc {
     pub relay: Option<String>,
     /// «Solo Wi-Fi».
     pub dati_mobili: DatiMobili,
+    /// «Qualità in streaming» (dalla 3.3.1): il livello sul Wi-Fi e quello sui
+    /// dati mobili. Lo decide chi ascolta, su ogni piattaforma.
+    pub qualita: rymembra_app::dispositivi::Qualita,
     /// «Resta attiva in sottofondo» (solo il telefono): il servizio in primo
     /// piano che tiene il nodo acceso. Indipendente da `attivo`.
     pub sottofondo: bool,
@@ -75,6 +78,8 @@ pub struct DispositivoIpc {
     pub insieme_acceso: bool,
     /// E sta ospitando.
     pub insieme_ospita: bool,
+    /// Dichiara Connect: il suo lettore si può guardare e comandare da qui.
+    pub connect: bool,
     /// La riga di `insieme_pari` con la sua chiave di «Ascolta insieme», se
     /// c'è: per unire le due voci nella pagina «Dispositivi».
     pub insieme: Option<i64>,

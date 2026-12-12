@@ -73,9 +73,11 @@ import { Coda } from "./Coda";
 import { Copertina } from "./Copertina";
 import type {
   Brano,
+  CartellaDiPlaylist,
   NodoScafale,
   OrigineLibreria,
   Playlist,
+  RaccoltaLibreria,
   StatoRiproduzione,
   ValoreOpzione,
 } from "./ipc";
@@ -145,6 +147,11 @@ export interface ContestoScafale {
   onVista: (vista: Vista) => void;
   onPlaylist: (p: Playlist) => void;
   onMenuPlaylist: (e: React.MouseEvent, p: Playlist) => void;
+  /** Cartelle di playlist e voci fissate, per la barra laterale: vedi `Navigazione`. */
+  raccoltaBarra?: Pick<RaccoltaLibreria, "cartelle" | "fissati"> | undefined;
+  onMenuCartella?:
+    | ((e: React.MouseEvent, cartella: CartellaDiPlaylist, fissata: boolean) => void)
+    | undefined;
   onNuovaPlaylist: () => void;
   /** Apre l'editor delle regole per una playlist che si aggiorna da sé. */
   onNuovaSmart: () => void;
@@ -152,6 +159,8 @@ export interface ContestoScafale {
   onImportaFile: () => void;
   /** Apre la pagina delle donazioni nel browser di sistema. */
   onDona: () => void;
+  /** La voce «Attività» della barra laterale: vedi `Navigazione`. */
+  attivita?: ((stretta: boolean) => ReactNode) | undefined;
   /**
    * Il filtro per dispositivo della libreria, e il gesto che ne sceglie uno: per
    * il gruppo «Dispositivi» della barra laterale. Facoltativi: lo Studio non
@@ -185,6 +194,8 @@ export interface ContestoScafale {
    */
   scheda?: SchedaTelefono | undefined;
   onScheda?: ((scheda: SchedaTelefono) => void) | undefined;
+  /** Il tasto «Crea» della barra delle schede: apre il suo foglio. */
+  onCrea?: (() => void) | undefined;
 }
 
 /**
@@ -309,8 +320,11 @@ const WIDGET: Record<string, ComponenteWidget> = {
         onNuovaSmart={ctx.onNuovaSmart}
         onImportaFile={ctx.onImportaFile}
         onDona={ctx.onDona}
+        attivita={ctx.attivita}
         origine={ctx.origine}
         onDispositivo={ctx.onDispositivo}
+        raccolta={ctx.raccoltaBarra}
+        onMenuCartella={ctx.onMenuCartella}
       />
     ),
   },
@@ -331,6 +345,9 @@ const WIDGET: Record<string, ComponenteWidget> = {
         onNuovaSmart={ctx.onNuovaSmart}
         onImportaFile={ctx.onImportaFile}
         onDona={ctx.onDona}
+        // Attività anche in fondo: una skin senza barra laterale non avrebbe
+        // altro modo di aprirla (vedi `Navigazione`).
+        attivita={ctx.attivita}
       />
     ),
   },
@@ -339,7 +356,11 @@ const WIDGET: Record<string, ComponenteWidget> = {
   // conosce, e una skin non lo può scrivere. Le quattro schede in basso.
   "phone-nav": {
     rende: ({ ctx }) => (
-      <BarraSchede scheda={ctx.scheda ?? "home"} onScheda={ctx.onScheda ?? niente} />
+      <BarraSchede
+        scheda={ctx.scheda ?? "home"}
+        onScheda={ctx.onScheda ?? niente}
+        onCrea={ctx.onCrea ?? niente}
+      />
     ),
   },
   "page-header": {

@@ -8,6 +8,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.HapticFeedbackConstants
+import androidx.lifecycle.Lifecycle
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 
@@ -237,6 +238,13 @@ object Ponte {
   private fun attivita(): MainActivity = attivita.get() ?: error("nessuna attività aperta")
 
   /**
+   * L'attività, se chi usa il telefono la sta guardando: per chiedere un
+   * permesso nel momento in cui si vede perché. Sul filo principale.
+   */
+  fun attivitaInVista(): MainActivity? =
+    attivita.get()?.takeIf { it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) }
+
+  /**
    * L'attività, per un lavoro che aspetta una persona. Mai dal filo principale:
    * il selettore si apre lì, e chi lo aspettasse da lì aspetterebbe se stesso.
    */
@@ -340,6 +348,9 @@ object Ponte {
       "sistema.cartellaCache" -> contesto().cacheDir.absolutePath
       "sistema.condividi" ->
         Condividi.file(attivita(), a.getString("percorso"), a.getString("tipo"), a.getString("titolo")).let { null }
+      "sistema.scorciatoie" -> Scorciatoie.imposta(contesto(), a.getJSONArray("voci")).let { null }
+      "sistema.condividiTesto" ->
+        Condividi.testo(attivita(), a.getString("testo"), a.getString("titolo")).let { null }
       "sistema.distribuzione" -> BuildConfig.DISTRIBUZIONE
       // Il contesto e non l'attività: «Verifico» finisce quando il download finisce,
       // e chi ha toccato «Aggiorna» può già essere in un'altra app, col servizio che
@@ -420,6 +431,15 @@ object Ponte {
       "sistema.inUso" -> inVista || Sessione.suonaOra
       "sistema.scansionaQr" -> ScansioneQr.scansiona(attivitaPerAspettare())
       "sistema.reteAConsumo" -> Rete.aConsumo(contesto())
+      // Lo spazio libero dove stanno i dati dell'app, per la cache dei brani
+      // degli altri dispositivi: vedi `lontano/cache.rs`.
+      "sistema.spazioLibero" -> android.os.StatFs(contesto().dataDir.path).availableBytes
+      // In carica: il cavo o il caricatore senza fili, e la batteria che si
+      // carica davvero, non solo «collegato». Le passate dell'analisi sul
+      // telefono girano solo così: vedi `Corrente.kt`.
+      "sistema.inCarica" -> Corrente.inCarica(contesto())
+      // Il battito di salute delle build di prova: vedi `Salute.kt`.
+      "sistema.salute" -> Salute.adesso(contesto())
       "sistema.vibra" -> {
         // La vibrazione del sistema, non un motore acceso a mano: segue
         // l'impostazione «Feedback al tocco» del telefono, non chiede nessun

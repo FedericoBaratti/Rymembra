@@ -207,11 +207,15 @@ test("gli avvisi che nascono pieni parlano da una regione d'annuncio", () => {
   // che parla — la fascia; la terza colonna la mostra soltanto.
   const audio = sorgente("parti/AvvisoAudio.tsx");
   assert.doesNotMatch(audio, /role="status"/);
-  assert.match(audio, /dove === "fascia" && <Annuncio testo=\{daDire\} \/>/);
+  assert.match(audio, /dove === "fascia" && !fermo && <Annuncio testo=\{daDire\} \/>/);
   // Montata in ogni forma del riquadro, e anche quando non ce n'è nessuno.
   assert.match(audio, /if \(spostato === null\) return <>\{annuncio\}<\/>;/);
-  // E l'allarme «non c'è audio» lo dice una copia sola anche lui.
-  assert.equal([...audio.matchAll(/role="alert"/g)].length, 1);
+  // E l'allarme «non c'è audio» lo dice una copia sola anche lui: la riga
+  // degli avvisi, che dà `alert` a un errore (`RigaAvviso`); la colonna no.
+  assert.equal([...audio.matchAll(/role="alert"/g)].length, 0);
+  assert.equal([...audio.matchAll(/tono="errore"/g)].length, 1);
+  const riga = sorgente("parti/RigaAvviso.tsx");
+  assert.match(riga, /role=\{ruolo \?\? \(tono === "errore" && !fermo \? "alert" : undefined\)\}/);
 });
 
 // ── R18-16: un'eliminazione che non si può fare non si chiede ──────────────

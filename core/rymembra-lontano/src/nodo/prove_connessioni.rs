@@ -54,6 +54,7 @@ impl Ospite for Finta {
                 byte: vec![0; 12 * 1024 * 1024],
                 totale: 12 * 1024 * 1024,
                 versione: "v1".to_owned(),
+                leggera: false,
             });
         }
         Ok(Risposta::Fatto)
@@ -441,6 +442,42 @@ fn le_domande_servite_insieme_si_contano_per_dispositivo_non_per_connessione() {
 }
 
 #[test]
+fn i_tasti_di_connect_hanno_il_loro_tetto_e_le_altre_domande_passano() {
+    // Ogni tasto comanda il lettore di chi risponde: un dispositivo associato
+    // che ne manda a raffica si sente dire di aspettare, e intanto sfoglia.
+    let (pc, del_pc) = nodo("PC");
+    let (telefono, _) = nodo("Telefono");
+    del_pc.ammetti(&telefono.chiave(), true);
+    let conn = connessione_grezza(&telefono, &pc, ALPN_LONTANO);
+    let tasto = || Domanda::ConnectComando {
+        comando: crate::protocollo::ComandoConnect::Pausa,
+        visto: None,
+    };
+    let mut serviti = 0;
+    let mut rifiutati = 0;
+    for _ in 0..(COMANDI_CONNECT_AL_MINUTO + 20) {
+        match chiedi_sulla(&telefono, &conn, tasto()) {
+            Ok(_) => serviti += 1,
+            Err(err) => {
+                assert_eq!(err.code().kind(), ErrorCodeKind::LontanoIrraggiungibile);
+                rifiutati += 1;
+            }
+        }
+    }
+    assert_eq!(serviti, COMANDI_CONNECT_AL_MINUTO);
+    assert_eq!(rifiutati, 20);
+    // Lo stato non è un comando, e le domande di sempre non ne risentono.
+    assert_eq!(
+        chiedi_sulla(&telefono, &conn, Domanda::ConnectStato).expect("lo stato passa"),
+        Risposta::Fatto
+    );
+    assert_eq!(
+        chiedi_sulla(&telefono, &conn, una_domanda()).expect("risponde ancora"),
+        Risposta::Fatto
+    );
+}
+
+#[test]
 fn un_pari_non_sveglia_il_filo_a_raffica() {
     // Reperto S1-5: ogni annuncio era un evento per il filo del collegamento, che
     // ricompone il pannello e lo manda alla finestra. Un dispositivo associato
@@ -620,6 +657,8 @@ fn una_risposta_che_l_altro_non_legge_libera_il_posto() {
                         brano: 1,
                         da: 0,
                         quanti: 1,
+                        leggera: false,
+                        kbps: None,
                     },
                     MASSIMA_DOMANDA,
                 )

@@ -24,7 +24,7 @@ use crate::errore::{Esito, errore};
 use crate::nota;
 use crate::stato::{Stato, adesso_ms, con_libreria_entro};
 
-use super::coda::{salva_coda, scegli_da_solo, scrivi_coda};
+use super::coda::{accoda_l_autoplay_se_serve, salva_coda, scrivi_coda};
 use super::{
     AVANZAMENTO_MINIMO_MS, BATTITI_PER_SEGNO, BandeIpc, FINE_DEL_BRANO, Lettore, PASSO_SPETTRO,
     PASSO_SPETTRO_FERMO, PASSO_TEMPO, StatoLettore, Strada, Tempo, annota_ripresa, aspetta_le_file,
@@ -188,9 +188,26 @@ pub fn avvia_preparatore(app: Nucleo, orecchio: std::sync::mpsc::Receiver<()>) {
     let avviato = std::thread::Builder::new()
         .name(FILO_PREPARATORE.to_owned())
         .spawn(move || {
+            // Il brano dopo che non si è aperto, e quando ritentarlo: vedi
+            // [`Ritiro`]. Del filo e di nessun altro, come le sue spinte.
+            let mut ritiro: Option<Ritiro> = None;
             loop {
-                // Canale chiuso: l'applicazione sta uscendo.
-                if orecchio.recv().is_err() {
+                // Una spinta, o la fine del ritiro in corso: allora si ritenta
+                // senza che nessuno spinga. Canale chiuso: l'applicazione sta
+                // uscendo.
+                let attesa = ritiro.as_ref().and_then(|ritiro| {
+                    ritiro
+                        .fino
+                        .checked_duration_since(std::time::Instant::now())
+                });
+                let svegliato = match attesa {
+                    Some(attesa) => !matches!(
+                        orecchio.recv_timeout(attesa),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    ),
+                    None => orecchio.recv().is_ok(),
+                };
+                if !svegliato {
                     return;
                 }
                 // Si lascia finire la raffica: `recv_timeout` fa da
@@ -198,7 +215,7 @@ pub fn avvia_preparatore(app: Nucleo, orecchio: std::sync::mpsc::Receiver<()>) {
                 // arriva più niente — o subito, se il canale si è chiuso.
                 while orecchio.recv_timeout(RAFFICA_PREPARA).is_ok() {}
                 let _ = crate::stato::sorvegliato(FILO_PREPARATORE, || {
-                    prepara_prossimo_adesso(&app);
+                    prepara_prossimo_adesso(&app, &orecchio, &mut ritiro);
                 });
             }
         });
@@ -210,26 +227,145 @@ pub fn avvia_preparatore(app: Nucleo, orecchio: std::sync::mpsc::Receiver<()>) {
     }
 }
 
-/// Accoda la scelta dell'autoplay, se la coda è ancora quella fotografata
-/// prima di scegliere: lo stesso corrente, nessun dopo, gli stessi brani. Dice
-/// se l'ha accodata.
+/// Quanto il preparatore aspetta, al più, che il brano che suona abbia la sua
+/// scorta, **quando del brano non si sa quanto dura**: senza durata non c'è un
+/// «vicino alla fine» che chiuda l'attesa da sé. Venti secondi.
 ///
-/// Altrimenti chi l'ha cambiata nel frattempo ha già deciso lui cosa viene
-/// dopo, e la scelta si butta.
-fn accoda_la_scelta(
-    coda: &mut rymembra_domain::queue::Queue,
-    corrente: i64,
-    esclusi: &[i64],
-    scelta: i64,
-) -> bool {
-    if coda.current() != Some(corrente)
-        || coda.peek_next().is_some()
-        || coda.in_play_order() != esclusi
-    {
-        return false;
+/// Prima valeva per ogni brano, e su una linea lenta era la regola: il buffer
+/// non si riempiva mai in venti secondi, e al ventesimo il brano dopo partiva lo
+/// stesso, in gara con quello che suonava — sulla stessa connessione, senza
+/// precedenza. Il diario di un telefono che ascoltava dal PC attraverso un
+/// relay, a 450 kbit/s, mostrava proprio questo: le due richieste da un
+/// megabyte del brano in corso a sedici secondi l'una, e il brano dopo che non
+/// si apriva entro i suoi quindici. Adesso con una durata nota si aspetta fino a
+/// [`VICINO_ALLA_FINE_MS`]: è quel che fa chi suona dalla rete, il brano dopo si
+/// carica quando il corrente sta finendo — e a quel punto il corrente ha in
+/// memoria tutto quel che gli manca.
+const ATTESA_DEL_COMODO: Duration = Duration::from_secs(20);
+
+/// Ogni quanto l'attesa del comodo riguarda come sta il brano che suona. Un
+/// secondo: l'attesa può durare minuti, e ogni giro prende il lucchetto del
+/// lettore.
+const PASSO_DEL_COMODO: Duration = Duration::from_secs(1);
+
+/// Sotto quanto dalla fine del brano non si aspetta più: il successivo serve
+/// adesso, e un silenzio fra due brani è peggio di un buffer più corto.
+const VICINO_ALLA_FINE_MS: u64 = 30_000;
+
+/// Come è finita l'attesa del comodo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comodo {
+    /// Non serviva aspettare: si apre come sempre.
+    Subito,
+    /// Si è aspettato: la decisione di prima può essere vecchia, e si
+    /// ricontrolla.
+    Aspettato,
+    /// Mentre si aspettava è arrivata una spinta — la coda, o il brano, sono
+    /// cambiati —, o il canale si è chiuso: questa passata finisce, e la
+    /// prossima decide da capo.
+    DaRifare,
+}
+
+/// Aspetta che il brano in rete che suona abbia davanti la scorta che vuole,
+/// prima di aprire il successivo: vedi [`prepara_prossimo_adesso`].
+///
+/// Non aspetta se quel che suona non arriva dalla rete, se è in pausa — in
+/// pausa il buffer si riempie da sé e nessuno resta a secco —, se manca poco
+/// alla fine, e oltre [`ATTESA_DEL_COMODO`] solo per un brano senza durata.
+///
+/// Aspetta **sul canale delle spinte**, non dormendo: l'attesa ora può durare
+/// minuti, e un salto o una coda riordinata in quei minuti devono arrivare a
+/// chi decide cosa viene dopo, non restare in fila dietro una decisione
+/// vecchia.
+fn aspetta_che_il_corrente_sia_comodo(
+    stato: &StatoLettore,
+    orecchio: &std::sync::mpsc::Receiver<()>,
+) -> Comodo {
+    let inizio = std::time::Instant::now();
+    let mut aspettato = false;
+    loop {
+        if super::misure::il_corrente_e_comodo() != Some(false) {
+            break;
+        }
+        let posizione = con_lettore(stato, |lettore| Ok(lettore.motore.posizione()));
+        let Ok(posizione) = posizione else {
+            break;
+        };
+        let manca = posizione.durata_ms.saturating_sub(posizione.ms);
+        if posizione.in_pausa || (posizione.durata_ms > 0 && manca < VICINO_ALLA_FINE_MS) {
+            break;
+        }
+        if posizione.durata_ms == 0 && inizio.elapsed() >= ATTESA_DEL_COMODO {
+            break;
+        }
+        if !matches!(
+            orecchio.recv_timeout(PASSO_DEL_COMODO),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return Comodo::DaRifare;
+        }
+        aspettato = true;
     }
-    coda.enqueue(&[scelta]);
-    true
+    if aspettato {
+        Comodo::Aspettato
+    } else {
+        Comodo::Subito
+    }
+}
+
+/// Il primo ritiro del preparatore dopo un brano dopo che non si è aperto:
+/// trenta secondi. Poi il doppio a ogni nuovo fallimento dello stesso brano,
+/// fino a [`RITIRO_MASSIMO`].
+const RITIRO_PRIMO: Duration = Duration::from_secs(30);
+
+/// Il ritiro più lungo: due minuti.
+const RITIRO_MASSIMO: Duration = Duration::from_secs(120);
+
+/// Un brano dopo che non si è aperto, e quando ritentarlo.
+///
+/// # Il difetto che chiude
+///
+/// Il preparatore ritentava subito: le spinte arrivate durante un'apertura di
+/// quindici secondi — l'annuncio del brano partito, una riapertura dell'uscita —
+/// aspettavano nel canale, e appena l'apertura scadeva ne partiva un'altra. Il
+/// diario di un telefono su una linea lenta mostrava «il brano dopo non si
+/// apre» a coppie, a quindici secondi l'una dall'altra, ogni volta che un
+/// brano cominciava: due aperture che toglievano banda al brano che suonava,
+/// cioè proprio quel che le faceva scadere.
+///
+/// Adesso lo stesso brano non si ritenta prima di [`Ritiro::fino`], e la
+/// volta dopo si aspetta il doppio. Una spinta per un brano **diverso** — la
+/// coda è cambiata — passa subito, e il ritiro si dimentica. Alla fine del
+/// brano corrente quello che non si era aperto si riprova comunque, una volta,
+/// come sempre: vedi `riprova_o_salta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ritiro {
+    /// Il brano che non si è aperto.
+    track_id: i64,
+    /// Prima di quando non si ritenta.
+    fino: std::time::Instant,
+    /// Quanto si aspetterà se non si apre neanche la prossima volta.
+    prossimo: Duration,
+}
+
+impl Ritiro {
+    /// Il ritiro dopo che `track_id` non si è aperto, `adesso`: il primo, o il
+    /// doppio di quello di prima se era dello stesso brano.
+    fn dopo(prima: Option<&Self>, track_id: i64, adesso: std::time::Instant) -> Self {
+        let attesa = prima
+            .filter(|prima| prima.track_id == track_id)
+            .map_or(RITIRO_PRIMO, |prima| prima.prossimo);
+        Self {
+            track_id,
+            fino: adesso + attesa,
+            prossimo: attesa.saturating_mul(2).min(RITIRO_MASSIMO),
+        }
+    }
+
+    /// `track_id`, adesso, si lascia stare?
+    fn trattiene(&self, track_id: i64, adesso: std::time::Instant) -> bool {
+        self.track_id == track_id && adesso < self.fino
+    }
 }
 
 /// Sceglie, apre e consegna il brano successivo. Gira sul filo del preparatore.
@@ -254,7 +390,20 @@ fn accoda_la_scelta(
 /// serve più — un successivo sbagliato attaccato in gapless si sente — ma la
 /// richiesta, a quel punto, è già partita: è la raffica a doverla evitare, non
 /// il controllo finale.
-fn prepara_prossimo_adesso(app: &Nucleo) {
+///
+/// # Non mentre il brano che suona riempie il suo buffer
+///
+/// Il preparatore parte quando un brano comincia a sentirsi — cioè nel
+/// momento in cui, se arriva dalla rete, davanti al cursore non ha ancora
+/// niente. Aprire lì il successivo, se è in rete anche lui, è una richiesta in
+/// più sulla stessa linea: su una linea scarsa basta a far restare a secco il
+/// brano appena partito. Si aspetta che il corrente abbia la sua scorta
+/// ([`aspetta_che_il_corrente_sia_comodo`]): al successivo restano minuti.
+fn prepara_prossimo_adesso(
+    app: &Nucleo,
+    orecchio: &std::sync::mpsc::Receiver<()>,
+    ritiro: &mut Option<Ritiro>,
+) {
     // `try_state` e non `state`: `state` panica se lo stato non c'è, e questo
     // filo gira anche mentre gli stati vengono lasciati cadere.
     let Some(stato) = app.try_state::<StatoLettore>() else {
@@ -263,43 +412,8 @@ fn prepara_prossimo_adesso(app: &Nucleo) {
 
     // ── 0. l'autoplay, se la coda non ha un dopo ──
     //
-    // Scegliere legge la libreria, e si fa **fuori** dal lucchetto del
-    // lettore: prima si faceva dentro, e per tutta la scelta la pausa premuta
-    // dalla finestra aspettava. Tre passi: sotto lucchetto si guarda se serve
-    // e si fotografa la coda; fuori si sceglie; sotto lucchetto si accoda —
-    // solo se nel frattempo la coda è rimasta quella fotografata, altrimenti
-    // chi l'ha cambiata ha già deciso lui cosa viene dopo.
-    let da_scegliere = con_lettore(&stato, |lettore| {
-        let fine = stato.spegnimento.load(std::sync::atomic::Ordering::Relaxed) == FINE_DEL_BRANO;
-        // In sessione l'autoplay tace: sceglierebbe dalla cronologia di uno
-        // solo un brano per tutti, e la coda di sessione è fatta di voci, non
-        // di righe. La preferenza resta scritta com'era, e torna all'uscita.
-        // Vedi `insieme::autoplay`.
-        if fine || !insieme::autoplay(lettore) || lettore.coda.peek_next().is_some() {
-            return Ok(None);
-        }
-        Ok(lettore
-            .coda
-            .current()
-            .map(|corrente| (corrente, lettore.coda.in_play_order())))
-    });
-    if let Ok(Some((corrente, esclusi))) = da_scegliere
-        && let Some(scelta) = scegli_da_solo(app, corrente, &esclusi)
-    {
-        let _ = con_lettore(&stato, |lettore| {
-            if accoda_la_scelta(&mut lettore.coda, corrente, &esclusi, scelta.id) {
-                lettore.motivo_prossimo = Some((scelta.id, scelta.motivo.codice()));
-                // La coda è cambiata, e lo dice come ogni altro gesto: la
-                // finestra vede coda e «perché» solo dallo stato, e senza il
-                // salvataggio la scelta non arrivava sul disco uscendo
-                // durante l'ultimo brano. In sessione l'autoplay tace, quindi
-                // agli altri PC non parte niente di nuovo.
-                salva_coda(app, lettore);
-                manda_stato(app, lettore);
-            }
-            Ok(())
-        });
-    }
+    // La stessa regola del tasto «Avanti»: vedi `accoda_l_autoplay_se_serve`.
+    accoda_l_autoplay_se_serve(app, &stato);
 
     // ── 1. la decisione, sotto lucchetto ──
     let scelta = con_lettore(&stato, |lettore| {
@@ -362,6 +476,15 @@ fn prepara_prossimo_adesso(app: &Nucleo) {
             // ed è quel che il suo doc-comment su [`crate::riproduzione::Lettore`]
             // dichiara di servire a sapere.
             Some(id) if lettore.in_canna == Some(id) => Ok(None),
+            // Non si è aperto poco fa, e non è ancora ora di ritentarlo: vedi
+            // [`Ritiro`].
+            Some(id)
+                if ritiro
+                    .as_ref()
+                    .is_some_and(|ritiro| ritiro.trattiene(id, std::time::Instant::now())) =>
+            {
+                Ok(None)
+            }
             Some(id) => {
                 lettore.in_apertura = Some(id);
                 Ok(Some((id, formato)))
@@ -371,6 +494,46 @@ fn prepara_prossimo_adesso(app: &Nucleo) {
     let Ok(Some((id, formato))) = scelta else {
         return;
     };
+    // Il brano dopo è un altro: il ritiro di quello di prima non vale più.
+    if ritiro.as_ref().is_some_and(|ritiro| ritiro.track_id != id) {
+        *ritiro = None;
+    }
+
+    // ── 1 bis. non adesso, se il brano che suona sta ancora riempiendo ──
+    //
+    // Se si è aspettato, la decisione di prima può essere vecchia di secondi:
+    // chi nel frattempo ha cambiato la coda ha già svegliato di nuovo questo
+    // filo, e aprire il brano di prima sarebbe proprio la richiesta in più che
+    // l'attesa voleva risparmiare. Senza attesa non si ricontrolla niente: la
+    // strada è quella di sempre.
+    //
+    // Una spinta arrivata durante l'attesa l'ha presa l'attesa: la si rimette
+    // nel canale, e la passata che segue decide da capo con la coda di adesso.
+    match aspetta_che_il_corrente_sia_comodo(&stato, orecchio) {
+        Comodo::Subito => {}
+        Comodo::Aspettato => {
+            let ancora_lui = con_lettore(&stato, |lettore| {
+                let ancora_lui = lettore.coda.peek_next() == Some(id);
+                if !ancora_lui && lettore.in_apertura == Some(id) {
+                    lettore.in_apertura = None;
+                }
+                Ok(ancora_lui)
+            });
+            if !matches!(ancora_lui, Ok(true)) {
+                return;
+            }
+        }
+        Comodo::DaRifare => {
+            let _ = con_lettore(&stato, |lettore| {
+                if lettore.in_apertura == Some(id) {
+                    lettore.in_apertura = None;
+                }
+                Ok(())
+            });
+            sveglia_preparatore(&stato);
+            return;
+        }
+    }
 
     // ── 2. l'apertura, senza lucchetti in mano ──
     let brano = match brano_di(app, id, formato) {
@@ -387,11 +550,15 @@ fn prepara_prossimo_adesso(app: &Nucleo) {
             // niente — quel che si sente continua — e segnarsi un punto a cui
             // tornare vorrebbe dire offrire un «Riprova» che riavvolge una
             // canzone che sta suonando bene.
+            let adesso = std::time::Instant::now();
+            let rinvio = Ritiro::dopo(ritiro.as_ref(), id, adesso);
             nota!(
-                "[riproduzione] il brano dopo non si apre: {} causa={}",
+                "[riproduzione] il brano dopo non si apre: {} causa={} si_riprova_fra_s={}",
                 err.code().kind().code(),
-                err.cause().unwrap_or("—")
+                err.cause().unwrap_or("—"),
+                rinvio.fino.saturating_duration_since(adesso).as_secs()
             );
+            *ritiro = Some(rinvio);
             // Quel che era in canna prima non è il brano dopo: se la coda dice
             // ancora questo, in canna non deve restare niente — altrimenti alla
             // fine del corrente suonerebbe il successivo di prima, e la barra
@@ -420,6 +587,11 @@ fn prepara_prossimo_adesso(app: &Nucleo) {
             return;
         }
     };
+
+    // Aperto: il ritiro di questo brano, se c'era, è finito.
+    if ritiro.as_ref().is_some_and(|ritiro| ritiro.track_id == id) {
+        *ritiro = None;
+    }
 
     // ── 3. la consegna, di nuovo sotto lucchetto ──
     let _ = con_lettore(&stato, |lettore| {
@@ -905,6 +1077,10 @@ struct Orologio {
     /// Quando è cominciato il giro di prima, a orologio da parete: vedi
     /// [`e_un_risveglio`].
     ultimo_giro_ms: Option<i64>,
+    /// Al giro prima la pagina si vedeva: quando torna in vista le si manda un
+    /// colpo anche a musica ferma, perché i colpi persi mentre era nascosta
+    /// comprendono quello della pausa. Vedi `telefono::pagina_in_vista`.
+    era_in_vista: bool,
 }
 
 impl Default for Orologio {
@@ -916,6 +1092,7 @@ impl Default for Orologio {
             prima: (None, 0, 0),
             giri_a_secco: 0,
             ultimo_giro_ms: None,
+            era_in_vista: true,
         }
     }
 }
@@ -1112,6 +1289,10 @@ fn giro_d_orologio(app: &Nucleo, memoria: &mut Orologio) -> std::ops::ControlFlo
     };
     tempo.in_attesa = memoria.giri_a_secco >= 2;
     memoria.prima = (di_chi, tempo.posizione_ms, vuoti);
+    // Il diario delle anomalie di un brano in rete: la musica che aspetta i
+    // dati, la strada che cambia. Fuori dal lucchetto del lettore, che qui è
+    // già stato lasciato.
+    super::misure::giro(di_chi, tempo.in_attesa);
     // Dopo il conto «a secco», che parla del motore e non di quel che si
     // mostra: un punto promesso che non si muove per un quarto di secondo non
     // è una rete che non risponde.
@@ -1136,11 +1317,15 @@ fn giro_d_orologio(app: &Nucleo, memoria: &mut Orologio) -> std::ops::ControlFlo
         return ControlFlow::Continue(());
     }
     // Un colpo anche quando si è appena fermato, per non lasciare il cursore a
-    // interpolare nel vuoto.
-    if !tempo.in_pausa || !memoria.ultimo_fermo {
+    // interpolare nel vuoto. Sul telefono solo alla pagina che si vede: a
+    // schermo spento ogni colpo è uno script valutato sul filo principale, per
+    // una barra che nessuno guarda. Tornata in vista ne riceve uno subito.
+    let in_vista = crate::telefono::pagina_in_vista();
+    if in_vista && (!tempo.in_pausa || !memoria.ultimo_fermo || !memoria.era_in_vista) {
         app.emetti("riproduzione:tempo", tempo);
     }
     memoria.ultimo_fermo = tempo.in_pausa;
+    memoria.era_in_vista = in_vista;
     // Il conto dei giri del segno: vedi `segna`, più su.
     memoria.battiti = memoria.battiti.wrapping_add(1);
     ControlFlow::Continue(())
@@ -1298,43 +1483,27 @@ mod prove {
 
     const PASSO: Duration = Duration::from_millis(33);
 
-    /// La scelta dell'autoplay entra solo nella coda che si era fotografata,
-    /// e chi accoda lo sa: è la risposta che decide se lo stato parte.
     #[test]
-    fn la_scelta_dell_autoplay_si_accoda_solo_sulla_coda_fotografata() {
-        let mut coda = rymembra_domain::queue::Queue::new();
-        coda.play_tracks(vec![1, 2], 1, 0);
-        let esclusi = coda.in_play_order();
-        assert!(accoda_la_scelta(&mut coda, 2, &esclusi, 9));
-        assert_eq!(coda.peek_next(), Some(9));
-        // Adesso un dopo c'è: una seconda scelta non entra, e non si dice.
-        assert!(!accoda_la_scelta(&mut coda, 2, &esclusi, 8));
-        // Il corrente è cambiato nel frattempo: chi l'ha cambiato ha deciso.
-        let mut altra = rymembra_domain::queue::Queue::new();
-        altra.play_tracks(vec![1, 3], 1, 0);
-        assert!(!accoda_la_scelta(&mut altra, 2, &esclusi, 9));
-        assert_eq!(altra.peek_next(), None);
-    }
+    fn il_brano_dopo_che_non_si_apre_si_ritenta_sempre_piu_piano() {
+        let adesso = Instant::now();
+        let primo = Ritiro::dopo(None, 7, adesso);
+        assert_eq!(primo.fino, adesso + RITIRO_PRIMO);
+        assert!(primo.trattiene(7, adesso + Duration::from_secs(29)));
+        assert!(!primo.trattiene(7, adesso + RITIRO_PRIMO));
+        // Un brano diverso non è trattenuto: la coda è cambiata, si apre.
+        assert!(!primo.trattiene(8, adesso));
 
-    /// Una scelta accodata senza mandare lo stato non si vede: la finestra
-    /// aggiorna coda e «perché» solo da `riproduzione:stato`, e il pannello
-    /// restava senza il brano dopo per tutto l'ultimo brano. E la coda non si
-    /// salvava: uscendo in quel momento la scelta non arrivava sul disco.
-    #[test]
-    fn l_autoplay_che_accoda_manda_lo_stato_e_salva_la_coda() {
-        let codice = include_str!("fili.rs");
-        let codice = codice.split("\n#[cfg(test)]").next().unwrap_or(codice);
-        let inizio = codice
-            .find("fn prepara_prossimo_adesso(")
-            .expect("il preparatore c'è");
-        let passo_zero = &codice[inizio..];
-        let accoda = passo_zero
-            .find("accoda_la_scelta(&mut lettore.coda")
-            .expect("il passo zero accoda passando dalla regola");
-        let dopo = &passo_zero[accoda..];
-        let ramo = &dopo[..dopo.find("Ok(())").expect("la chiusura finisce")];
-        assert!(ramo.contains("salva_coda("), "la coda non si salva: {ramo}");
-        assert!(ramo.contains("manda_stato("), "lo stato non parte: {ramo}");
+        // Lo stesso brano che non si apre di nuovo: il doppio, fino al tetto.
+        let secondo = Ritiro::dopo(Some(&primo), 7, adesso);
+        assert_eq!(secondo.fino, adesso + RITIRO_PRIMO * 2);
+        let terzo = Ritiro::dopo(Some(&secondo), 7, adesso);
+        assert_eq!(terzo.fino, adesso + RITIRO_MASSIMO);
+        let quarto = Ritiro::dopo(Some(&terzo), 7, adesso);
+        assert_eq!(quarto.fino, adesso + RITIRO_MASSIMO);
+
+        // Un altro brano che non si apre ricomincia dal primo ritiro.
+        let altro = Ritiro::dopo(Some(&quarto), 9, adesso);
+        assert_eq!(altro.fino, adesso + RITIRO_PRIMO);
     }
 
     #[test]

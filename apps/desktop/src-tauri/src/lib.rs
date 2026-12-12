@@ -80,6 +80,7 @@ mod perso;
 mod playlist;
 mod procura;
 mod profilo;
+mod raccolta;
 mod riproduzione;
 // Le release di GitHub per gli aggiornamenti del telefono: come `auto`, le
 // regole si provano anche sul computer.
@@ -92,6 +93,10 @@ mod rilasci;
 mod scrobble;
 mod sincronia;
 mod skin;
+// Quel che le build di prova scrivono in più nel diario: il battito di salute
+// e gli eventi del collegamento. In rilascio non c'è.
+#[cfg(debug_assertions)]
+mod sonda;
 mod sorveglia;
 mod spegnimento;
 mod stato;
@@ -152,6 +157,7 @@ const ATTESA_PRIMO_COLORE: std::time::Duration = std::time::Duration::from_secs(
 #[tauri::command]
 fn pronto(finestra: tauri::WebviewWindow) {
     tempi_avvio::fase("la pagina dice pronto: la finestra si mostra");
+    telefono::pagina_nuova();
     #[cfg(desktop)]
     comparsa::mostra(&finestra);
     #[cfg(mobile)]
@@ -611,6 +617,13 @@ fn avvia_il_nucleo(nucleo: &Nucleo) {
     // chiederlo.
     #[cfg(mobile)]
     riproduzione::primo_stato_fuori(nucleo);
+
+    // Nelle build di prova, una riga di salute al minuto: chi scalda, la
+    // batteria, il collegamento. Col nucleo e non con la finestra: sul
+    // telefono il nucleo parte anche da un servizio, a schermo spento, ed è
+    // proprio lì che serve. Vedi `sonda`.
+    #[cfg(debug_assertions)]
+    sonda::avvia_il_battito(nucleo);
 }
 
 /// Fa partire il filo della sessione «Ascolta insieme», **una volta**: l'orecchio
@@ -1528,6 +1541,27 @@ pub fn run() {
             playlist::playlist_file_piano,
             playlist::playlist_file_importa,
             playlist::playlist_esporta,
+            playlist::playlist_togli_il_brano,
+            playlist::playlist_con_il_brano,
+            playlist::playlist_descrivi,
+            playlist::playlist_copertina,
+            playlist::playlist_consigliati,
+            raccolta::raccolta_voci,
+            raccolta::raccolta_fissati,
+            raccolta::raccolta_fissa,
+            raccolta::raccolta_sfissa,
+            raccolta::contesto_ascoltato,
+            raccolta::playlist_cartella_crea,
+            raccolta::playlist_cartella_rinomina,
+            raccolta::playlist_cartella_cancella,
+            raccolta::playlist_in_cartella,
+            raccolta::raccolta_ui,
+            raccolta::raccolta_ui_scrivi,
+            raccolta::ricerche_recenti,
+            raccolta::ricerche_recenti_scrivi,
+            raccolta::ricerca_raggruppata,
+            raccolta::generi_della_libreria,
+            raccolta::brani_del_genere,
             skin::skin,
             skin::skin_elenco,
             skin::skin_installa,
@@ -1577,6 +1611,7 @@ pub fn run() {
             riproduzione::volume,
             riproduzione::equalizzatore,
             riproduzione::normalizzazione,
+            riproduzione::mono,
             riproduzione::normalizzazione_modo,
             riproduzione::normalizzazione_modo_scegli,
             riproduzione::normalizzazione_avanzamento,
@@ -1610,6 +1645,9 @@ pub fn run() {
             lontano::lontano_attiva,
             lontano::lontano_relay,
             lontano::lontano_dati_mobili,
+            lontano::lontano_qualita,
+            lontano::lontano_cache,
+            lontano::lontano_cache_svuota,
             lontano::lontano_sottofondo,
             lontano::lontano_parti_con_auto,
             lontano::lontano_qr_crea,
@@ -1628,11 +1666,17 @@ pub fn run() {
             lontano::scarico::lontano_scarica_righe,
             lontano::scarico::lontano_scarico_annulla,
             lontano::scarico::lontano_scarico_stato,
+            lontano::scaricati::raccolte_scaricate,
+            lontano::scaricati::raccolta_scarica,
             lontano::lontano_link_in_attesa,
             lontano::lontano_link_dialogo,
             lontano::lontano_link_esamina,
             lontano::lontano_collega_annulla,
             lontano::lontano_cerca_ora,
+            lontano::connect::connect_stato,
+            lontano::connect::connect_comando,
+            lontano::connect::connect_sposta,
+            lontano::connect::connect_ascolta_qui,
             riproduzione::dispositivi_audio,
             riproduzione::scegli_dispositivo_audio,
             riproduzione::riprova_corrente,
@@ -1645,6 +1689,8 @@ pub fn run() {
             riproduzione::spettro_qualita_scegli,
             riproduzione::formato_visibile,
             riproduzione::formato_visibile_scegli,
+            riproduzione::tampone_rete,
+            riproduzione::tampone_rete_scegli,
             riproduzione::eq_preset_elenco,
             riproduzione::eq_preset_salva,
             riproduzione::eq_preset_cancella,
@@ -1756,12 +1802,16 @@ pub fn run() {
             telefono::telefono_cartella_musica,
             telefono::telefono_scegli_cartella,
             telefono::telefono_apri_documento,
+            telefono::condividi_testo,
+            telefono::condividi_brano,
             telefono::telefono_salva_documento,
             telefono::telefono_file_temporaneo,
             telefono::telefono_secondo_piano,
+            telefono::telefono_in_vista,
             telefono::telefono_senza_risparmio_batteria,
             telefono::telefono_apri_risparmio_batteria,
             telefono::telefono_riquadri,
+            telefono::telefono_scorciatoia_in_attesa,
             telefono::telefono_vibra,
             telefono::telefono_barre,
             telefono::telefono_scansiona_qr,
@@ -2319,6 +2369,10 @@ fn prepara_i_dati(scelta: &trasloco::Scelta) -> Result<(), trasloco::Errore> {
     }
     let rapporto = trasloco::trasloca(&percorsi)?;
     diario::apri(&scelta.cartella);
+    // Nelle build di prova gli eventi del collegamento vanno nel diario: subito
+    // dopo averlo aperto, prima che parta il nodo. Vedi `sonda`.
+    #[cfg(debug_assertions)]
+    sonda::ascolta_il_collegamento();
     if scelta.da_variabile_precedente {
         nota!(
             "[avvio] cartella dati dettata da {}, la variabile della versione precedente: {}",

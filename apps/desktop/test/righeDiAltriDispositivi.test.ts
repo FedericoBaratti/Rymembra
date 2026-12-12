@@ -60,8 +60,11 @@ test("un tocco su una riga grigia dice chi non risponde, e non è un errore", ()
   // L'avviso ha la sua forma nella fascia, senza spunta e con l'icona di chi avvisa.
   const fascia = sorgente("parti/Fascia.tsx");
   const neutro = fascia.slice(fascia.indexOf("{avviso != null && ("), fascia.indexOf("{messaggio && ("));
-  assert.match(neutro, /data-tono="neutro"/);
-  assert.match(neutro, /<Icona nome=\{avviso\.icona\}/);
+  assert.match(neutro, /tono="neutro"/);
+  assert.match(neutro, /icona=\{avviso\.icona\}/);
+  // La riga lo veste da neutro: senza l'accento verde della notizia.
+  const riga = sorgente("parti/RigaAvviso.tsx");
+  assert.match(riga, /data-tono=\{tono === "neutro" \? "neutro" : undefined\}/);
   assert.doesNotMatch(neutro, /i-check/);
   // E lo dice anche a chi ascolta lo schermo.
   assert.match(app, /<Annuncio testo=\{avviso\?\.testo \?\? null\} \/>/);

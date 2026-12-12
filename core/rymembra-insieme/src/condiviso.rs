@@ -109,6 +109,9 @@ pub(crate) struct Condiviso {
     pub(crate) in_apertura: Mutex<HashMap<IdConnessione, Option<Option<ErrorCodeKind>>>>,
     /// I gettoni che questo PC serve.
     pub(crate) servente: Mutex<Servente>,
+    /// Chi fa le copie leggere, se il desktop l'ha dato: vedi
+    /// `Rete::fornisci_copie`.
+    pub(crate) copiatore: Mutex<Option<crate::servente::Copiatore>>,
     /// L'ascolto, se si ospita.
     pub(crate) ospitata: Mutex<Option<Ospitata>>,
     /// Cresce a ogni `ospita` e a ogni `smetti_di_ospitare`: i fili
@@ -173,6 +176,7 @@ impl Condiviso {
             connessioni: Mutex::new(HashMap::new()),
             in_apertura: Mutex::new(HashMap::new()),
             servente: Mutex::new(Servente::default()),
+            copiatore: Mutex::new(None),
             ospitata: Mutex::new(None),
             generazione: AtomicU64::new(0),
             cercatore: Mutex::new(None),

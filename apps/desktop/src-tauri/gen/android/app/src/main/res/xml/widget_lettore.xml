@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Il widget del lettore: quattro celle per una, allargabile in orizzontale.
+     Non si aggiorna a tempo (`updatePeriodMillis` zero): lo ridisegna la
+     sessione quando cambia quel che mostra (vedi `WidgetLettore`).
+     L'anteprima: `previewLayout` da Android 12, `previewImage` prima. -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/widget_descrizione"
+    android:initialLayout="@layout/widget_lettore"
+    android:minWidth="250dp"
+    android:minHeight="40dp"
+    android:minResizeWidth="180dp"
+    android:previewImage="@drawable/widget_anteprima"
+    android:previewLayout="@layout/widget_lettore"
+    android:resizeMode="horizontal"
+    android:targetCellWidth="4"
+    android:targetCellHeight="1"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen" />

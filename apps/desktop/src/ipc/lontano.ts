@@ -8,8 +8,52 @@
  * errore di `tsc`, non un `undefined` in silenzio.
  */
 
-/** «Solo Wi-Fi»: che fare dei brani degli altri sui dati mobili. */
-export type DatiMobili = "chiedi" | "si" | "no";
+/**
+ * «Download con rete mobile»: gli scaricamenti dagli altri dispositivi usano
+ * anche i dati mobili, o aspettano il Wi-Fi. Il «chiedi» delle versioni di prima
+ * il nucleo lo legge come «no», e non lo manda mai.
+ */
+export type DatiMobili = "si" | "no";
+
+/**
+ * Un livello di «Qualità in streaming» (`dispositivi::Livello`): «automatica»
+ * fa quel che faceva la 3.3.0, i quattro fissi chiedono una copia Opus a 64,
+ * 96, 160 e 256 kbit/s, «originale» il file com'è.
+ */
+export type LivelloQualita =
+  | "automatica"
+  | "bassa"
+  | "normale"
+  | "alta"
+  | "altissima"
+  | "originale";
+
+/**
+ * La cache dei brani degli altri dispositivi, sul telefono (`lontano/cache.rs`):
+ * i byte usati e il tetto di adesso, che lo spazio libero può abbassare.
+ */
+export interface CacheDeiBrani {
+  usati: number;
+  tetto: number;
+}
+
+/** «Qualità in streaming»: il livello sul Wi-Fi e quello sui dati mobili. */
+export interface QualitaInStreaming {
+  wifi: LivelloQualita;
+  mobile: LivelloQualita;
+}
+
+/** Quel che si può tenere scaricato, come su Spotify (`rymembra_app::scaricati`). */
+export type TipoScaricabile = "playlist" | "album" | "preferiti";
+
+/**
+ * Una raccolta con «Scarica» acceso: la `playlist_key`, la `album_key`, o la
+ * stringa vuota per i preferiti.
+ */
+export interface RaccoltaScaricata {
+  tipo: TipoScaricabile;
+  chiave: string;
+}
 
 /** Un dispositivo collegato (`lontano/ipc.rs`, `DispositivoIpc`). */
 export interface DispositivoLontano {
@@ -32,6 +76,8 @@ export interface DispositivoLontano {
   versione: string | null;
   insiemeAcceso: boolean;
   insiemeOspita: boolean;
+  /** Dichiara Connect: il suo lettore si può guardare e comandare da qui. */
+  connect: boolean;
   /** La riga fra i PC fidati di «Ascolta insieme» con la sua chiave, se c'è. */
   insieme: number | null;
   /** Da dove passa adesso la connessione; `null` senza una connessione viva. */
@@ -89,6 +135,12 @@ export interface StatoLontano {
   /** Il relay proprio, se c'è. */
   relay: string | null;
   datiMobili: DatiMobili;
+  /**
+   * «Qualità in streaming» (dalla 3.3.1, al posto di «Qualità originale anche
+   * sulle linee lente»): «automatica» di serie. Lo decide chi ascolta, su ogni
+   * piattaforma.
+   */
+  qualita: QualitaInStreaming;
   /** «Resta attiva in sottofondo» (solo il telefono): il servizio che tiene il nodo acceso. */
   sottofondo: boolean;
   /**
@@ -189,4 +241,40 @@ export interface Scansione {
   link: string | null;
   /** La fotocamera non è stata concessa. */
   negato: boolean;
+}
+
+/**
+ * Un brano per Connect: di quale dispositivo è, e il suo id nella libreria di
+ * quel dispositivo. Vedi `lontano/connect.rs`.
+ */
+export interface BranoConnect {
+  dispositivo: string;
+  id: number;
+}
+
+/** Un tasto del lettore di un altro dispositivo. */
+export type ComandoConnect =
+  | { tipo: "riprendi" }
+  | { tipo: "pausa" }
+  | { tipo: "prossimo" }
+  | { tipo: "precedente" }
+  | { tipo: "vaiA"; ms: number };
+
+/** Il brano che suona su un altro dispositivo. */
+export interface SchedaConnect {
+  titolo: string;
+  artista: string;
+  album: string;
+  durataMs: number;
+  /** Il suo nome per Connect; `null` per un brano che di qui non si saprebbe suonare. */
+  nome: BranoConnect | null;
+}
+
+/** Cosa suona su un altro dispositivo, per il telecomando. */
+export interface StatoConnect {
+  brano: SchedaConnect | null;
+  suona: boolean;
+  posizioneMs: number;
+  /** La coda da lì in avanti, il corrente per primo. */
+  coda: BranoConnect[];
 }

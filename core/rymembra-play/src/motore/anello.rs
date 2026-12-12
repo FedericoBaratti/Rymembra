@@ -12,6 +12,28 @@ use super::{
 };
 use crate::{correzione, dissolvi, punto_curva, risali};
 
+/// Il mono: ogni fotogramma diventa la media dei suoi canali, uguale su tutti.
+///
+/// Per chi sente da un orecchio solo, o ascolta con un auricolare: un disco
+/// che mette la chitarra tutta a sinistra la toglie a chi ha solo la destra.
+/// La media e non la somma, perché due canali pieni sommati passano l'unità.
+///
+/// Nel filo della decodifica e non nella callback: qui un blocco è fatto di
+/// fotogrammi interi, mentre la callback vede un campione alla volta. Prima
+/// del volume e dell'equalizzatore, che lavorano canale per canale e trovano
+/// canali già uguali. Un pezzo di fotogramma in fondo — non succede, un
+/// blocco è fatto di fotogrammi — si lascia com'è.
+pub(crate) fn in_mono(campioni: &mut [f32], canali: u16) {
+    if canali < 2 {
+        return;
+    }
+    let quanti = f32::from(canali);
+    for fotogramma in campioni.chunks_exact_mut(usize::from(canali)) {
+        let media = fotogramma.iter().sum::<f32>() / quanti;
+        fotogramma.fill(media);
+    }
+}
+
 impl Contesto {
     /// Riempie l'anello finché c'è posto e c'è roba. `true` se ha fatto qualcosa.
     ///
@@ -117,6 +139,11 @@ impl Contesto {
     /// sposta avanti dei fotogrammi di coda che usciranno insieme ai suoi
     /// primi.
     fn decodifica_un_blocco(&mut self) -> bool {
+        // Un blocco già decodificato che aspettava il brano entrante: prima
+        // lui, senza leggerne un altro.
+        if let Some((arrivati, altrui)) = self.blocco_sospeso {
+            return self.accoda_se_l_entrante_c_e(arrivati, altrui);
+        }
         let Some(decodificatore) = self.corrente.as_mut() else {
             return false;
         };
@@ -136,16 +163,35 @@ impl Contesto {
             decodificatore.prossimo(&mut self.blocco)
         };
         self.condiviso.ritira_lettura();
+        let affamato = decodificatore.affamato();
+        // Il salto con cui il brano è stato avviato è arrivato — bene o male:
+        // la svolta si conta adesso, **prima** di annunciare l'eventuale
+        // guasto, che è la risposta a quella richiesta e non deve risultare
+        // superato. Vedi `Contesto::svolta_sospesa`.
+        //
+        // Né atterrato né partito finché è affamato senza un blocco: il primo
+        // pacchetto non è ancora arrivato dalla rete, e la svolta aspetta lui.
+        // Un guasto e una fine la chiudono come un blocco.
+        let aspetta_il_primo_blocco = affamato && matches!(esito, Ok(false));
+        if !decodificatore.in_atterraggio() && !aspetta_il_primo_blocco {
+            self.chiudi_la_svolta_sospesa();
+        }
+        let Some(decodificatore) = self.corrente.as_mut() else {
+            return false;
+        };
         match esito {
             // Annullata da un comando arrivato mentre si aspettava la rete: non
             // è un guasto, e non c'è niente da fare in questo giro. Il comando
             // lo raccoglie il giro dopo — di solito un salto, che riporta il
             // decodificatore in un punto pulito.
             Err(err) if err.code().kind() == ErrorCodeKind::InternalAborted => false,
+            // I pacchetti non sono ancora arrivati dalla rete: il brano non è
+            // finito, e non si passa a quello dopo. Il filo fa il suo giro —
+            // i comandi, la posizione — e torna a chiedere.
+            Ok(false) if affamato => false,
             Ok(true) => {
                 let arrivati = decodificatore.consegnati();
-                self.accoda_il_blocco(arrivati, altrui);
-                true
+                self.accoda_se_l_entrante_c_e(arrivati, altrui)
             }
             Ok(false) if decodificatore.coda_sospesa() => {
                 let passati = self
@@ -203,6 +249,76 @@ impl Contesto {
         }
     }
 
+    /// Mette in fila il blocco appena decodificato, se il brano che entra in
+    /// dissolvenza ha i campioni da mescolarci; altrimenti lo tiene da parte e
+    /// risponde `false`, e il giro dopo riprova da qui.
+    fn accoda_se_l_entrante_c_e(&mut self, arrivati: u64, altrui: u64) -> bool {
+        if !self.entrante_pronto() {
+            self.blocco_sospeso = Some((arrivati, altrui));
+            return false;
+        }
+        self.blocco_sospeso = None;
+        self.accoda_il_blocco(arrivati, altrui);
+        true
+    }
+
+    /// Il brano che entra in dissolvenza ha i campioni per questo blocco?
+    ///
+    /// # Il difetto che evita
+    ///
+    /// La dissolvenza mescola campione per campione: tanti dell'uscente,
+    /// tanti dell'entrante. Se l'entrante arriva dalla rete e i suoi pacchetti
+    /// non ci sono ancora, [`Contesto::riempi_entrante`] torna a mani vuote e
+    /// il blocco si mescolerebbe col silenzio — e i campioni arrivati un
+    /// istante dopo entrerebbero in ritardo di un blocco, cioè il brano nuovo
+    /// resterebbe **spostato** rispetto al suo segno per tutta la sua durata.
+    /// Aspettando qui, col blocco dell'uscente già in mano, non si perde e non
+    /// si sposta niente: l'anello si svuota un po', come per ogni attesa di
+    /// rete.
+    ///
+    /// # Perché solo per chi legge su un filo suo
+    ///
+    /// Perché solo lui può essere affamato. Per un file questa funzione
+    /// risponde subito di sì senza toccare niente, e la dissolvenza gira com'è
+    /// sempre girata.
+    fn entrante_pronto(&mut self) -> bool {
+        let in_rete = |brano: &BranoAperto| brano.decodificatore.legge_altrove();
+        let candidato = self.entrante.as_ref().or(self.prossimo.as_ref());
+        if !candidato.is_some_and(in_rete) {
+            return true;
+        }
+        // Le stesse domande di [`Contesto::forse_dissolvi`], nello stesso
+        // ordine: questo blocco entra in una sovrapposizione?
+        let durata = self.fotogrammi_dissolvenza();
+        if durata == 0 {
+            return true;
+        }
+        let Some(corrente) = self.corrente.as_ref() else {
+            return true;
+        };
+        let totali = fotogrammi_da_ms(self.durata_corrente_ms, self.formato.frequenza);
+        let mancano = totali.saturating_sub(corrente.consegnati());
+        if mancano > durata && self.dissolvenza_fatti == 0 {
+            return true;
+        }
+        // La sovrapposizione comincia qui, come comincerebbe fra un istante in
+        // `forse_dissolvi`, che troverà il passaggio già fatto.
+        if self.entrante.is_none() {
+            let Some(preparato) = self.prossimo.take() else {
+                return true;
+            };
+            self.entrante = Some(preparato);
+            self.coda_entrante.clear();
+            self.dissolvenza_durata = durata;
+        }
+        self.riempi_entrante(self.blocco.len());
+        self.coda_entrante.len() >= self.blocco.len()
+            || !self
+                .entrante
+                .as_ref()
+                .is_some_and(|entrante| entrante.decodificatore.affamato())
+    }
+
     /// Il blocco appena decodificato, dalla correzione del brano fino a `resto`.
     ///
     /// `altrui` sono i fotogrammi in testa al blocco che appartengono ancora al
@@ -257,6 +373,9 @@ impl Contesto {
         self.forse_risali();
         self.forse_dissolvi();
         alzato |= self.entrante.is_some();
+        if self.mono {
+            in_mono(&mut self.blocco, self.formato.canali);
+        }
         self.resto.extend(self.blocco.iter().copied());
         self.spinti = self
             .spinti
@@ -699,6 +818,9 @@ impl Contesto {
                     self.blocco.clear();
                     self.blocco.append(&mut self.coda_entrante);
                     self.forse_risali();
+                    if self.mono {
+                        in_mono(&mut self.blocco, self.formato.canali);
+                    }
                     self.resto.extend(self.blocco.iter().copied());
                     self.spinti = self
                         .spinti
@@ -719,5 +841,26 @@ impl Contesto {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod prove_mono {
+    use super::in_mono;
+
+    #[test]
+    fn il_mono_e_la_media_dei_canali_su_ogni_fotogramma() {
+        // Una chitarra tutta a sinistra, poi una voce al centro.
+        let mut stereo = [0.8, 0.0, 0.5, 0.5];
+        in_mono(&mut stereo, 2);
+        assert_eq!(stereo, [0.4, 0.4, 0.5, 0.5]);
+        // Sei canali: la media di tutti e sei.
+        let mut sei = [0.6, 0.0, 0.0, 0.0, 0.0, 0.0];
+        in_mono(&mut sei, 6);
+        assert!(sei.iter().all(|c| (c - 0.1).abs() < 1e-6));
+        // Un canale solo è già mono.
+        let mut uno = [0.3, -0.2];
+        in_mono(&mut uno, 1);
+        assert_eq!(uno, [0.3, -0.2]);
     }
 }

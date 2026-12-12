@@ -668,10 +668,117 @@ fn un_flusso_dalla_cache_suona_due_volte_e_la_seconda_senza_rete() {
         let fine = std::io::Seek::seek(&mut flusso, SeekFrom::End(-10)).unwrap();
         assert_eq!(fine, 699_990);
         if volta == 1 {
-            assert!(richieste.lock().unwrap().is_empty(), "la seconda dal disco");
+            assert!(
+                richieste.lock().unwrap().is_empty(),
+                "la seconda dal disco: {:?}",
+                richieste.lock().unwrap()
+            );
+        }
+        // Le letture a tratti danno i byte a chi legge mentre arrivano, e li
+        // scrivono in cache in fondo alla richiesta, dal filo che la faceva:
+        // `read_to_end` può tornare un attimo prima che l'ultima scrittura sia
+        // registrata. Un riascolto vero arriva secondi dopo; qui si aspetta che
+        // la copia sia completa, se no la seconda volta partiva prima e andava
+        // alla rete (una volta su tre).
+        let mut attesa = 0;
+        while cache.copia_completa(&chiave("A", "v1")).is_none() && attesa < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            attesa += 1;
         }
     }
     assert_eq!(completati.load(Ordering::SeqCst), 1, "un avviso per copia");
+}
+
+/// Una sorgente che consegna a tratti da mille byte, e che finché `cade` è
+/// alzata si rompe dopo i primi tremila.
+#[derive(Debug)]
+struct ATratti {
+    byte: Vec<u8>,
+    cade: Arc<std::sync::atomic::AtomicBool>,
+    richieste: Richieste,
+}
+
+impl Sorgente for ATratti {
+    fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
+        let mut byte = Vec::new();
+        let totale = self.pezzo_a_tratti(da, quanti, &|| true, &mut |tratto, _| {
+            byte.extend_from_slice(tratto);
+        })?;
+        Ok(Pezzo {
+            byte,
+            totale,
+            url_finale: None,
+        })
+    }
+
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        _avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        self.richieste.lock().unwrap().push((da, quanti));
+        let totale = u64::try_from(self.byte.len()).unwrap();
+        let inizio = usize::try_from(da).unwrap().min(self.byte.len());
+        let fine = inizio
+            .saturating_add(usize::try_from(quanti).unwrap())
+            .min(self.byte.len());
+        for (n, tratto) in self.byte[inizio..fine].chunks(1_000).enumerate() {
+            if n == 3 && self.cade.load(Ordering::SeqCst) {
+                return Err(AppError::new(
+                    rymembra_domain::errors::ErrorCode::DownloadNetwork,
+                ));
+            }
+            arriva(tratto, Some(totale));
+        }
+        Ok(Some(totale))
+    }
+}
+
+/// I byte del servizio passano a chi legge mentre arrivano, e in cache va il
+/// pezzo quando è arrivato tutto: una richiesta caduta a metà ha già dato i
+/// suoi primi byte a chi li aspettava, e non lascia in cache un pezzo monco.
+#[test]
+fn a_tratti_i_byte_passano_subito_e_in_cache_va_il_pezzo_intero() {
+    let cartella = tempfile::tempdir().unwrap();
+    let cache = Cache::apri(cartella.path(), TETTO_DI_SERIE, true).unwrap();
+    let brano = contenuto(10_000, 9);
+    let cade = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let richieste: Richieste = Arc::new(Mutex::new(Vec::new()));
+    let con = cache.con(
+        Some(chiave("T", "v1")),
+        Box::new(ATratti {
+            byte: brano.clone(),
+            cade: Arc::clone(&cade),
+            richieste: Arc::clone(&richieste),
+        }),
+    );
+    let leggi = |visti: &mut Vec<u8>| {
+        con.pezzo_a_tratti(0, 10_000, &|| true, &mut |tratto, totale| {
+            assert_eq!(totale, Some(10_000));
+            visti.extend_from_slice(tratto);
+        })
+    };
+
+    // La richiesta cade dopo tremila byte: quelli sono arrivati lo stesso.
+    let mut visti = Vec::new();
+    assert!(leggi(&mut visti).is_err());
+    assert_eq!(visti, brano[..3_000], "i primi tratti sono passati");
+
+    // Richiesta di nuovo, arriva tutta — dalla rete: di quella caduta in
+    // cache non c'era niente.
+    cade.store(false, Ordering::SeqCst);
+    let mut visti = Vec::new();
+    assert_eq!(leggi(&mut visti).unwrap(), Some(10_000));
+    assert_eq!(visti, brano);
+    assert_eq!(richieste.lock().unwrap().len(), 2, "tutte e due in rete");
+
+    // E la terza volta viene dal disco: la rete non la vede.
+    let mut visti = Vec::new();
+    assert_eq!(leggi(&mut visti).unwrap(), Some(10_000));
+    assert_eq!(visti, brano);
+    assert_eq!(richieste.lock().unwrap().len(), 2, "la terza dalla cache");
 }
 
 #[test]
@@ -1013,4 +1120,57 @@ fn una_seconda_apertura_della_stessa_cartella_si_rifiuta() {
     let terza = Cache::apri(cartella.path(), TETTO_DI_SERIE, true).unwrap();
     assert!(!terza.condivisa());
     assert!(terza.stato().2);
+}
+
+#[test]
+fn una_copia_scartata_non_si_legge_piu_e_le_altre_restano() {
+    let cartella = tempfile::tempdir().unwrap();
+    let cache = Cache::apri(cartella.path(), TETTO_DI_SERIE, true).unwrap();
+    let (a, b) = (chiave("A", "v1"), chiave("B", "v1"));
+    for chiave in [&a, &b] {
+        let (sorgente, _) = finta(&contenuto(1000, 3), true);
+        cache
+            .con(Some(chiave.clone()), sorgente)
+            .pezzo(0, 4000)
+            .unwrap();
+    }
+    assert!(cache.copia_completa(&a).is_some());
+    assert!(cache.contiene(&a));
+    cache.scarta(&a);
+    assert!(!cache.contiene(&a));
+    assert!(cache.copia_completa(&a).is_none(), "scartata: non si legge");
+    assert!(cache.copia_completa(&b).is_some(), "l'altra resta");
+    assert_eq!(cache.stato().0, 1000);
+    // La volta dopo i byte si richiedono alla rete. Prima il filo finisce di
+    // salvare la copia scartata, che fino ad allora tiene il suo nome.
+    aspetta(&cache);
+    let (sorgente, richieste) = finta(&contenuto(1000, 9), true);
+    let pezzo = cache.con(Some(a.clone()), sorgente).pezzo(0, 10).unwrap();
+    assert_eq!(pezzo.byte, contenuto(1000, 9)[..10].to_vec());
+    assert_eq!(richieste.lock().unwrap().len(), 1);
+    assert!(cache.contiene(&a), "un pezzo basta");
+    // Scartare quel che non c'è non fa niente.
+    cache.scarta(&chiave("C", "v1"));
+    assert!(!cache.contiene(&chiave("C", "v1")));
+}
+
+#[test]
+fn senza_misure_una_copia_completa_se_ne_va_come_le_altre() {
+    let cartella = tempfile::tempdir().unwrap();
+    let cache = Cache::apri(cartella.path(), 3000, true).unwrap();
+    cache.senza_misure();
+    let a = chiave("A", "v1");
+    let (sorgente, _) = finta(&contenuto(2000, 7), true);
+    cache.con(Some(a.clone()), sorgente).pezzo(0, 4000).unwrap();
+    assert!(cache.copia_completa(&a).is_some());
+    assert!(cache.da_misurare().is_empty(), "nessuno la misura");
+    for (id, quanti) in [("B", 1000), ("C", 1500)] {
+        let (sorgente, _) = finta(&contenuto(2000, 1), true);
+        cache
+            .con(Some(chiave(id, "v1")), sorgente)
+            .pezzo(0, quanti)
+            .unwrap();
+    }
+    assert!(cache.copia_completa(&a).is_none(), "la meno usata se ne va");
+    assert!(cache.stato().0 <= 3000, "mai sopra il tetto");
 }

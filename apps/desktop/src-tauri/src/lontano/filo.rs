@@ -51,7 +51,22 @@ use std::time::{Duration, Instant};
 use crate::nucleo::Nucleo;
 use rymembra_app::dispositivi::{self, Dispositivo, Nuovo};
 use rymembra_domain::errors::{AppError, ErrorCode};
-use rymembra_lontano::protocollo::{CAPACITA_CATALOGO, CAPACITA_TESTI};
+use rymembra_lontano::protocollo::{
+    CAPACITA_CATALOGO, CAPACITA_CONNECT, CAPACITA_INSIEME_FLUSSI, CAPACITA_INSIEME_OFFERTE,
+    CAPACITA_TESTI,
+};
+
+/// Le capacità che questa build dichiara nella sua presenza: le domande nuove
+/// non si fanno a chi non le dichiara. Chi le riceve ne ricorda al più
+/// `MASSIME_CAPACITA` (otto), e oltre le taglia: una sigla in più, qui, deve
+/// starci.
+pub(super) const CAPACITA_DI_QUESTA_BUILD: [&str; 5] = [
+    CAPACITA_CATALOGO,
+    CAPACITA_TESTI,
+    CAPACITA_INSIEME_FLUSSI,
+    CAPACITA_CONNECT,
+    CAPACITA_INSIEME_OFFERTE,
+];
 use rymembra_lontano::{
     Evento, Impostazioni, Nodo, PariNoto, Presentazione, Presenza, Relay, Rete, Via,
 };
@@ -1431,10 +1446,13 @@ impl Filo {
                 crate::insieme::ruolo(&self.app),
                 crate::insieme::Ruolo::Host
             ),
-            // Sa servire e usare il catalogo (libreria unica) e il testo della
-            // canzone di un brano dell'altro: le domande nuove non si fanno a
-            // chi non lo dichiara.
-            capacita: vec![CAPACITA_CATALOGO.to_owned(), CAPACITA_TESTI.to_owned()],
+            // Sa servire e usare il catalogo (libreria unica), il testo della
+            // canzone di un brano dell'altro, più flussi di «Ascolta insieme»
+            // e Connect: le domande nuove non si fanno a chi non lo dichiara.
+            capacita: CAPACITA_DI_QUESTA_BUILD
+                .iter()
+                .map(|sigla| (*sigla).to_owned())
+                .collect(),
         }
     }
 
@@ -1522,6 +1540,11 @@ impl Filo {
                 .as_ref()
                 .map(|l| l.impostazioni.dati_mobili)
                 .unwrap_or_default(),
+            qualita: self
+                .letto
+                .as_ref()
+                .map(|l| l.impostazioni.qualita)
+                .unwrap_or_default(),
             sottofondo: self.sottofondo_acceso(),
             parti_con_auto: self.parti_con_auto_accesa(),
             partenza_con_auto: partenza_con_auto_offerta(),
@@ -1546,6 +1569,7 @@ impl Filo {
                                 versione: presenza.map(|p| p.versione.clone()),
                                 insieme_acceso: presenza.is_some_and(|p| p.insieme_acceso),
                                 insieme_ospita: presenza.is_some_and(|p| p.insieme_ospita),
+                                connect: presenza.is_some_and(|p| p.dichiara(CAPACITA_CONNECT)),
                                 insieme: d.chiave_insieme.as_ref().and_then(|k| {
                                     l.pari_insieme.get(&k.to_ascii_lowercase()).copied()
                                 }),
@@ -1645,6 +1669,32 @@ impl Filo {
 mod prove {
     use super::*;
 
+    #[test]
+    fn le_capacita_di_questa_build_stanno_nel_tetto_di_chi_le_riceve() {
+        use rymembra_lontano::protocollo::{MASSIMA_CAPACITA, MASSIME_CAPACITA};
+        // Chi riceve la presenza ne tiene al più otto, e taglia le altre: una
+        // sigla tagliata vuol dire una famiglia di domande sparita in silenzio.
+        assert!(CAPACITA_DI_QUESTA_BUILD.len() <= MASSIME_CAPACITA);
+        for sigla in CAPACITA_DI_QUESTA_BUILD {
+            assert!(
+                !sigla.is_empty() && sigla.len() <= MASSIMA_CAPACITA,
+                "{sigla}"
+            );
+        }
+        let presenza = rymembra_lontano::Presenza {
+            capacita: CAPACITA_DI_QUESTA_BUILD
+                .iter()
+                .map(|sigla| (*sigla).to_owned())
+                .collect(),
+            ..rymembra_lontano::Presenza::default()
+        }
+        .nei_tetti();
+        assert!(presenza.dichiara(CAPACITA_CONNECT));
+        assert!(presenza.dichiara(CAPACITA_TESTI));
+        // L'ultima della fila: è quella che un tetto troppo stretto taglierebbe.
+        assert!(presenza.dichiara(CAPACITA_INSIEME_OFFERTE));
+    }
+
     /// Una chiave di dispositivo finta: 64 cifre esadecimali.
     fn chiave_finta(cifra: char) -> String {
         std::iter::repeat_n(cifra, 64).collect()
@@ -1697,6 +1747,25 @@ mod prove {
         let pannello = serde_json::to_value(StatoLontanoIpc::default()).unwrap();
         assert_eq!(pannello["partiConAuto"], serde_json::json!(false));
         assert_eq!(pannello["partenzaConAuto"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn la_qualita_nel_pannello_parla_come_la_finestra_la_legge() {
+        // «Automatica» di serie, coi nomi che la finestra legge.
+        let pannello = serde_json::to_value(StatoLontanoIpc::default()).unwrap();
+        assert_eq!(
+            pannello["qualita"],
+            serde_json::json!({ "wifi": "automatica", "mobile": "automatica" })
+        );
+        let originale = StatoLontanoIpc {
+            qualita: rymembra_app::dispositivi::Qualita::SEMPRE_ORIGINALE,
+            ..StatoLontanoIpc::default()
+        };
+        let pannello = serde_json::to_value(originale).unwrap();
+        assert_eq!(
+            pannello["qualita"],
+            serde_json::json!({ "wifi": "originale", "mobile": "originale" })
+        );
     }
 
     /// Ogni chiamata che dice al servizio com'è il sottofondo porta anche
@@ -1756,6 +1825,7 @@ mod prove {
             versione: None,
             insieme_acceso: false,
             insieme_ospita: false,
+            connect: false,
             insieme: None,
             via: None,
         }

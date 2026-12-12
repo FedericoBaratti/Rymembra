@@ -78,10 +78,18 @@
 //! in coda sulla stessa testina e più fastidio al preparatore. Tre è il numero
 //! che copre la latenza di rete senza saturare niente. Per l'intensità i fili
 //! sono due, e il perché sta in [`FILI_INTENSITA`].
+//!
+//! # Sul telefono, solo in carica
+//!
+//! Il filo parte anche sul telefono, ma una passata lì comincia — e continua,
+//! lotto dopo lotto — solo col telefono in carica, e su un filo solo: vedi
+//! [`SOLO_IN_CARICA`]. Vale anche per le copie del cloud qui sotto, che pure si
+//! misurano mentre la musica suona.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rymembra_app::intensita as volume;
 use rymembra_app::playback::SchedaSorgente;
@@ -169,19 +177,127 @@ struct Andatura {
 /// processore, disco e memoria: cede a qualunque programma in primo piano, e a
 /// computer libero va veloce come prima — e a batteria su un filo solo: la
 /// libreria si finisce lo stesso, più piano, senza tenere sveglio più di un
-/// processore. Il telefono non ha passate; fuori da Windows la batteria non si
-/// sa, e vale quel che valeva prima.
+/// processore.
+///
+/// Il telefono va su un filo solo **sempre**: a batteria la passata non parte
+/// affatto (vedi [`si_lavora_adesso`]), e in carica un telefono che decodifica
+/// su tre nuclei scalda proprio mentre si ricarica — e Android, caldo, rallenta
+/// la carica. Fuori da Windows e da Android la batteria non si sa, e vale quel
+/// che valeva prima.
 const fn andatura(di_serie: usize, a_batteria: bool) -> Andatura {
     Andatura {
-        fili: if a_batteria { 1 } else { di_serie },
+        fili: if a_batteria || SOLO_IN_CARICA {
+            1
+        } else {
+            di_serie
+        },
         sottofondo: true,
     }
 }
 
-/// Si va a batteria adesso? Quando non si sa — fuori da Windows, o Windows
-/// non lo dice — si fa come a corrente, cioè come sempre.
+/// Si va a batteria adesso?
+///
+/// Sul computer lo dice Windows, e quando non si sa — fuori da Windows, o
+/// Windows non lo dice — si fa come a corrente, cioè come sempre. Sul telefono
+/// lo dice la batteria (`Corrente.kt`: caricatore attaccato, batteria che si
+/// carica o è piena), e quando il ponte non
+/// risponde si fa **come a batteria**: lì una passata di troppo è un telefono
+/// che scalda in tasca, una passata rimandata è una misura che arriva stasera.
 fn a_batteria() -> bool {
-    rymembra_barra::a_batteria().unwrap_or(false)
+    #[cfg(target_os = "android")]
+    {
+        !rymembra_android::sistema::in_carica().unwrap_or(false)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        rymembra_barra::a_batteria().unwrap_or(false)
+    }
+}
+
+/// Le passate girano solo col telefono in carica.
+///
+/// # Il difetto che chiude
+///
+/// Il commento qui sopra diceva «il telefono non ha passate», e il filo
+/// partiva lo stesso con la finestra. Il diario di un APK 3.3.1 di prova l'ha
+/// mostrato: quarantacinque minuti di impronte e poi sei ore di misure del
+/// volume su due fili, a batteria, una ogni trenta secondi — e tutte scadute,
+/// perché in quella build la decodifica non era ottimizzata. Ogni brano scaduto
+/// si segna [`volume::LENTO`] e si ritenta fra un giorno: lo stesso telefono
+/// caldo, ogni giorno, senza una misura scritta.
+///
+/// Adesso sul telefono una passata a batteria non parte, e una che è partita
+/// in carica si ferma al lotto dopo che il cavo si stacca. È la regola dei
+/// lavori di sottofondo di Android («solo in carica»), e di chi fa musica sul
+/// telefono: il volume dei brani del PC lo misura il PC, e arriva con lo
+/// specchio.
+const SOLO_IN_CARICA: bool = cfg!(target_os = "android");
+
+/// Vero mentre la passata deve cedere alla batteria: sul telefono, staccato.
+///
+/// Lo scrive [`si_lavora_adesso`], e lo legge [`si_puo_continuare`], che gira
+/// fra un brano e l'altro **e** fra un blocco e l'altro della decodifica: lì
+/// una chiamata al ponte per blocco sarebbe essa stessa un consumo. Fuori dal
+/// telefono resta falso.
+static FERMA_PER_LA_BATTERIA: AtomicBool = AtomicBool::new(false);
+
+/// Ogni quanto, al massimo, una passata in corso richiede la corrente.
+///
+/// # Il difetto che chiude
+///
+/// La risposta si rinnovava solo a ogni lotto, e un lotto dura minuti: nel
+/// diario del 1° dicembre, staccato il cavo, l'analisi è andata avanti con un
+/// core pieno per uno, due e una volta quattro minuti. Cinque secondi sono una
+/// chiamata al ponte ogni cinque secondi di lavoro — niente — e il telefono
+/// smette di scaldare al brano, o al blocco, dopo che il cavo si stacca.
+const RICHIEDI_LA_CORRENTE_OGNI: Duration = Duration::from_secs(5);
+
+/// L'ultima volta che si è chiesta la corrente, in millisecondi da
+/// [`origine_della_corrente`].
+static CORRENTE_CHIESTA_MS: AtomicU64 = AtomicU64::new(0);
+
+/// L'istante da cui conta [`CORRENTE_CHIESTA_MS`].
+fn origine_della_corrente() -> &'static Instant {
+    static ORIGINE: OnceLock<Instant> = OnceLock::new();
+    ORIGINE.get_or_init(Instant::now)
+}
+
+/// I millisecondi da [`origine_della_corrente`].
+fn ms_della_corrente() -> u64 {
+    u64::try_from(origine_della_corrente().elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Si può lavorare adesso, quanto alla corrente? Chiede, e lascia la risposta
+/// in [`FERMA_PER_LA_BATTERIA`] per chi la legge fra un blocco e l'altro.
+///
+/// Fuori dal telefono sempre sì, senza chiedere niente: la batteria del
+/// computer decide su quanti fili, non se ([`andatura`]).
+fn si_lavora_adesso() -> bool {
+    let ferma = SOLO_IN_CARICA && a_batteria();
+    FERMA_PER_LA_BATTERIA.store(ferma, Ordering::Relaxed);
+    CORRENTE_CHIESTA_MS.store(ms_della_corrente(), Ordering::Relaxed);
+    !ferma
+}
+
+/// La corrente c'è ancora? Legge [`FERMA_PER_LA_BATTERIA`], e la rinnova se
+/// la risposta ha più di [`RICHIEDI_LA_CORRENTE_OGNI`].
+///
+/// Dei fili che chiedono insieme ne chiede uno solo: gli altri leggono la
+/// risposta di prima, vecchia di un attimo. Fuori dal telefono non chiede mai.
+fn corrente_ancora() -> bool {
+    if SOLO_IN_CARICA {
+        let adesso = ms_della_corrente();
+        let prima = CORRENTE_CHIESTA_MS.load(Ordering::Relaxed);
+        let ogni = u64::try_from(RICHIEDI_LA_CORRENTE_OGNI.as_millis()).unwrap_or(u64::MAX);
+        if adesso.saturating_sub(prima) >= ogni
+            && CORRENTE_CHIESTA_MS
+                .compare_exchange(prima, adesso, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return si_lavora_adesso();
+        }
+    }
+    !FERMA_PER_LA_BATTERIA.load(Ordering::Relaxed)
 }
 
 /// Il filo che chiama passa a priorità di sottofondo finché la guardia vive:
@@ -201,11 +317,18 @@ const SCADENZA_INTENSITA: Duration = Duration::from_secs(25);
 /// Quante volte più in fretta del tempo reale deve andare, almeno, la
 /// decodifica di un brano da misurare.
 ///
-/// Venti. Un FLAC su un disco locale si decodifica a qualche centinaio di
-/// volte il tempo reale, uno su una share in Wi-Fi a qualche decina; sotto le
-/// venti volte la share non sta rispondendo. Alla base si aggiunge quindi la
-/// durata divisa per venti: tre minuti di brano, nove secondi in più.
-const VELOCITA_MINIMA: u32 = 20;
+/// Venti sul computer. Un FLAC su un disco locale si decodifica a qualche
+/// centinaio di volte il tempo reale, uno su una share in Wi-Fi a qualche
+/// decina; sotto le venti volte la share non sta rispondendo. Alla base si
+/// aggiunge quindi la durata divisa per venti: tre minuti di brano, nove
+/// secondi in più.
+///
+/// Due sul telefono. Lì non c'è nessuna share da smascherare — le cartelle
+/// stanno sul telefono — e il processore è più lento di quello per cui il
+/// venti è stato misurato: con il venti un brano che si sarebbe misurato in
+/// quaranta secondi si buttava al trentesimo, si segnava lento, e si rifaceva
+/// il giorno dopo. La scadenza resta, contro un file che non torna.
+const VELOCITA_MINIMA: u32 = if cfg!(target_os = "android") { 2 } else { 20 };
 
 /// Il nome dei fili della misura, per il debugger.
 const INTENSITA_NOME: &str = "intensita";
@@ -226,6 +349,20 @@ static SUONA: AtomicBool = AtomicBool::new(false);
 /// cosa che si dicono.
 pub fn segna_riproduzione(suona: bool) {
     SUONA.store(suona, Ordering::Relaxed);
+}
+
+/// La musica suona adesso, come la sa questo filo: per il battito di salute
+/// delle build di prova (`sonda`).
+#[cfg(debug_assertions)]
+pub fn suona() -> bool {
+    SUONA.load(Ordering::Relaxed)
+}
+
+/// Le passate cedono adesso alla batteria del telefono: per il battito di
+/// salute delle build di prova. Vedi [`FERMA_PER_LA_BATTERIA`].
+#[cfg(debug_assertions)]
+pub fn ferma_per_la_batteria() -> bool {
+    FERMA_PER_LA_BATTERIA.load(Ordering::Relaxed)
 }
 
 /// Perché il filo si è svegliato.
@@ -324,7 +461,13 @@ pub fn avvia_filo(app: AppHandle, orecchio: Receiver<Sveglia>) {
                             // sarebbero una passata persa per una scansione da
                             // dieci secondi.
                             Fine::Musica | Fine::Scansione => RESPIRO,
-                            Fine::Finito | Fine::Irraggiungibile | Fine::Guasto => INTERVALLO,
+                            // Il telefono staccato: si riguarda col battito
+                            // lungo, che una carica — ore, di solito — non la
+                            // perde.
+                            Fine::Finito
+                            | Fine::Irraggiungibile
+                            | Fine::Guasto
+                            | Fine::Batteria => INTERVALLO,
                             // Non si aspetta niente: non c'è nessun dopo.
                             Fine::Uscita => return,
                         }
@@ -365,6 +508,8 @@ enum Fine {
     Guasto,
     /// L'applicazione si sta chiudendo: si smette e non si riprende.
     Uscita,
+    /// Il telefono non è in carica: vedi [`SOLO_IN_CARICA`].
+    Batteria,
 }
 
 /// Una passata. Non fallisce mai rumorosamente.
@@ -382,6 +527,9 @@ enum Fine {
 /// finire: vedi [`si_misura_il_volume_dopo`]. La musica, una scansione o la
 /// chiusura fermano tutte e due.
 fn passata(app: &AppHandle) -> Fine {
+    if !si_lavora_adesso() {
+        return Fine::Batteria;
+    }
     let fine = impronte(app);
     if !si_misura_il_volume_dopo(fine) {
         return fine;
@@ -546,6 +694,11 @@ fn impronte(app: &AppHandle) -> Fine {
         // E una scansione, prima di ogni lotto: vedi [`scansione_in_corso`].
         if scansione_in_corso(app) {
             break Fine::Scansione;
+        }
+        // E il cavo, sul telefono: staccato, ci si ferma qui. Vedi
+        // [`SOLO_IN_CARICA`].
+        if !si_lavora_adesso() {
+            break Fine::Batteria;
         }
 
         // ── finestra 1: quali brani. ────────────────────────────────────────
@@ -774,6 +927,13 @@ fn misura_la_copia(app: &AppHandle, operaio: &mut Operaio, chiave: &DaMisurare) 
     let Some(stato) = app.try_state::<Stato>() else {
         return;
     };
+    // Sul telefono staccato non si misura nemmeno questa: è una decodifica
+    // intera, e si farebbe proprio mentre si ascolta. La copia resta «da
+    // misurare» nella cache, e la ripropone il prossimo avvio
+    // ([`riproponi_dal_cloud`]). Vedi [`SOLO_IN_CARICA`].
+    if !si_lavora_adesso() {
+        return;
+    }
     let percorso = crate::nuvola_musica::percorso_della_copia(app, chiave);
     let cloud_registrato = app
         .try_state::<crate::nuvola_musica::StatoMusicaNuvola>()
@@ -924,8 +1084,11 @@ fn misura_lotto(schede: &[SchedaSorgente], morte: &RadiciMorte) -> Vec<(i64, Mis
 /// Una funzione e non le due letture dentro i fili del lotto perché le prove
 /// passano la loro: [`SUONA`] è di tutto il processo, e la prova del battito la
 /// alza mentre le altre girano.
+///
+/// E il telefono non si è staccato dalla corrente: vedi
+/// [`RICHIEDI_LA_CORRENTE_OGNI`].
 fn si_puo_continuare() -> bool {
-    !SUONA.load(Ordering::Relaxed) && non_in_uscita()
+    !SUONA.load(Ordering::Relaxed) && corrente_ancora() && non_in_uscita()
 }
 
 /// L'applicazione non sta uscendo: la domanda «si continua?» delle copie del
@@ -1069,6 +1232,10 @@ fn misura_uno(
 /// le impronte: vedi [`RadiciMorte`].
 fn intensita(app: &AppHandle) -> Fine {
     let mut fatti = 0_usize;
+    // Quanta musica si è misurata e in quanto tempo, per la riga di fine: la
+    // velocità che dice se [`VELOCITA_MINIMA`] è giusta per questa macchina.
+    let mut audio_ms = 0_u64;
+    let mut speso = Duration::ZERO;
     let morte = RadiciMorte::default();
     let mut saltati: Vec<i64> = Vec::new();
     let fine = loop {
@@ -1085,6 +1252,9 @@ fn intensita(app: &AppHandle) -> Fine {
         };
         if stato.scansione_in_corso() {
             break Fine::Scansione;
+        }
+        if !si_lavora_adesso() {
+            break Fine::Batteria;
         }
         let schede = match con_libreria(&stato, |libreria| {
             volume::candidati_tranne(
@@ -1114,9 +1284,14 @@ fn intensita(app: &AppHandle) -> Fine {
         }
 
         // ── in mezzo: nessun lucchetto. ─────────────────────────────────────
+        let inizio = std::time::Instant::now();
         let misurati = misura_intensita(&schede, &morte);
+        speso = speso.saturating_add(inizio.elapsed());
         let mut buoni: Vec<volume::Misurato> = Vec::with_capacity(misurati.len());
         for (track_id, misurato) in misurati {
+            if let volume::Misurato::Fatta { intensita, .. } = &misurato {
+                audio_ms = audio_ms.saturating_add(intensita.durata_ms);
+            }
             match misurato {
                 // La radice non risponde: il brano resta candidato per la
                 // passata dopo, e per questa non torna nel lotto.
@@ -1154,7 +1329,12 @@ fn intensita(app: &AppHandle) -> Fine {
         }
     };
     if fatti > 0 {
-        nota!("[analisi] {fatti} brani misurati per il volume ({fine:?})");
+        // La velocità è di tutti i fili insieme: musica misurata per tempo
+        // passato a misurarla.
+        nota!(
+            "[analisi] {fatti} brani misurati per il volume ({fine:?}) velocita={}",
+            volte_il_tempo_reale(audio_ms, speso)
+        );
     }
     if !saltati.is_empty() {
         nota!(
@@ -1293,6 +1473,7 @@ fn misura_volume(
     use std::sync::atomic::AtomicU8;
 
     let copia = scheda.clone();
+    let inizio = std::time::Instant::now();
     // Alzata da qui quando l'operaio scade: il filo che resta indietro smette
     // al primo blocco che riesce a leggere.
     let abbandonata = Arc::new(AtomicBool::new(false));
@@ -1324,9 +1505,15 @@ fn misura_volume(
         Ok(misurato) => match perche.load(Ordering::Relaxed) {
             FERMATA_DA_FUORI => volume::Misurato::Interrotta,
             FERMATA_DAL_TEMPO => {
+                // Più lenta di così, perché non è arrivata in fondo: il numero
+                // che dice se la scadenza è giusta per questa macchina.
                 nota!(
-                    "[analisi] misura del volume troppo lenta brano={}: si ritenta fra un giorno",
-                    scheda.track_id
+                    "[analisi] misura del volume troppo lenta brano={} velocita<{}: si ritenta fra un giorno",
+                    scheda.track_id,
+                    volte_il_tempo_reale(
+                        u64::try_from(scheda.durata_ms).unwrap_or(0),
+                        inizio.elapsed()
+                    )
                 );
                 volume::Misurato::Negata {
                     track_id: scheda.track_id,
@@ -1353,6 +1540,17 @@ fn misura_volume(
             volume::Misurato::NonRaggiungibile
         }
     }
+}
+
+/// Quante volte il tempo reale: `audio_ms` di musica in `speso`, con un
+/// decimale — `12.5x`. Solo numeri, come ogni riga del diario.
+fn volte_il_tempo_reale(audio_ms: u64, speso: Duration) -> String {
+    let speso_ms = u64::try_from(speso.as_millis()).unwrap_or(u64::MAX).max(1);
+    let decimi = audio_ms
+        .saturating_mul(10)
+        .checked_div(speso_ms)
+        .unwrap_or(0);
+    format!("{}.{}x", decimi.checked_div(10).unwrap_or(0), decimi % 10)
 }
 
 /// Quanto si concede a un brano: la base più la sua durata a

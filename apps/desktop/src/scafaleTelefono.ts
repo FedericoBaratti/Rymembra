@@ -7,11 +7,17 @@
  * cose stanno una sopra l'altra: la testata, il contenuto, il lettore, le
  * schede (`stile/telefono.css`).
  *
- * La coda e la terza colonna non ci sono: sul telefono la coda sta dentro «In
- * riproduzione», che è già la colonna a schermo intero, e due modi di aprire la
- * stessa cosa sono un modo di troppo. Su un tablet largo più di 1100 pixel la
- * terza colonna si aprirebbe da sola all'avvio (`terzaColonna.ts`), e a
- * schermo intero, sopra la Home.
+ * La coda non c'è: sul telefono sta dentro «In riproduzione», che è già la
+ * colonna a schermo intero, e due modi di aprire la stessa cosa sono un modo
+ * di troppo.
+ *
+ * La terza colonna invece c'è, per i tablet: si apre da sola quando la pagina
+ * è larga almeno 1100 pixel (`terzaColonna.ts`) — un tablet di lato — e lì è
+ * il lettore, fissa a destra (`telefono.css`), al posto del mini lettore che si
+ * fa da parte (`Impaginazione.tsx`). Su un telefono non è mai così larga, e non
+ * si vede. Prima non c'era, e su un tablet di lato (da Android 16 il blocco in
+ * verticale non vale sugli schermi grandi) la colonna risultava aperta senza
+ * esserci: il mini lettore si faceva da parte per niente, e il lettore spariva.
  *
  * Della skin resta tutto il resto — colori, caratteri, forme, le parti — perché
  * questo albero usa gli stessi widget e le stesse parti. Gli indirizzi dei nodi
@@ -58,5 +64,6 @@ export const SCAFALE_TELEFONO: NodoScafale = {
     widget("selection-bar", "selezione"),
     widget("player", "lettore"),
     widget("phone-nav", "navigazione"),
+    widget("column", "colonna"),
   ],
 };

@@ -260,6 +260,10 @@ pub enum Instradato {
     ConVoci(VociCreate),
     /// Il gesto è stato mandato all'host: il comando torna `Ok(())` senza fare
     /// altro. Quel che cambia arriva con il prossimo stato della sessione.
+    ///
+    /// Anche il gesto di chi ospita che, mentre aspettava i brani di un membro,
+    /// è stato superato da un altro (vedi `offerte`): non c'è più niente da
+    /// fare, e non è un guasto.
     Inoltrato,
     /// Il gesto non si fa: il comando torna questo errore.
     Rifiutato(AppError),

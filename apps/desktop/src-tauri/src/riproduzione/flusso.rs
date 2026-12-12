@@ -298,10 +298,23 @@ impl rymembra_play::Flusso for FlussoDiRete {
         true
     }
 
+    /// Leggere da qui aspetta la rete: il motore mette il contenitore su un
+    /// filo suo, e il filo dei comandi non resta fermo dietro una finestra che
+    /// non arriva. Vedi `rymembra_play::Flusso::in_rete`.
+    fn in_rete(&self) -> bool {
+        true
+    }
+
     /// Un salto dopo un salto, un altro brano o uno stop: la richiesta in
     /// corso smette di aspettare la rete. Vedi `FlussoHttp::ascolta_annullo`.
     fn ascolta_annullo(&mut self, annullo: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.0.ascolta_annullo(annullo);
+    }
+
+    /// Mentre il decodificatore cerca un punto, il flusso chiede poco e niente
+    /// in anticipo. Vedi `FlussoHttp::ascolta_ricerca`.
+    fn ascolta_ricerca(&mut self, in_corso: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.0.ascolta_ricerca(in_corso);
     }
 }
 
@@ -371,12 +384,25 @@ impl rymembra_play::Flusso for FlussoDiPari {
         self.remoto
     }
 
+    /// Sempre, qualunque sia l'uso: anche la voce di una sessione, che salta
+    /// esatta come un file, i byte li aspetta da un altro PC. Vedi
+    /// `rymembra_play::Flusso::in_rete`.
+    fn in_rete(&self) -> bool {
+        true
+    }
+
     /// Un salto o una voce nuova: la lettura in corso smette di aspettare
     /// l'altro PC. La connessione di lettura la butta il trasporto (vedi
     /// `LettoreRemoto`), che è il solo modo di annullare una richiesta già
     /// partita.
     fn ascolta_annullo(&mut self, annullo: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.flusso.ascolta_annullo(annullo);
+    }
+
+    /// Mentre il decodificatore cerca un punto, il flusso chiede poco e niente
+    /// in anticipo. Vedi `FlussoHttp::ascolta_ricerca`.
+    fn ascolta_ricerca(&mut self, in_corso: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.flusso.ascolta_ricerca(in_corso);
     }
 }
 
@@ -418,12 +444,31 @@ pub(super) fn apri_da_pari(
     dati: DaPari,
     formato: rymembra_play::FormatoUscita,
 ) -> Result<rymembra_play::BranoAperto, AppError> {
+    // Alzata qui sotto quando la scadenza passa: il filo che apre non si può
+    // fermare, il suo flusso sì — e lascia la richiesta in volo invece di
+    // scaricare per nessuno il brano che nessuno aspetta più. Vedi
+    // `FlussoHttp::da_con_lasciabile`.
+    let lasciato = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dentro = std::sync::Arc::clone(&lasciato);
     let esito = rymembra_app::scadenza::con_scadenza_o_caduta(
         super::APERTURA_BRANO_NOME,
         super::APERTURA_FLUSSO,
         move || {
             let sorgente = apri()?;
-            let flusso = FlussoHttp::da(sorgente)?;
+            // Sono byte di chi ascolta, o di chi lo ospita in una sessione:
+            // davanti al cursore si tengono dei secondi di musica, non una
+            // finestra. Vedi `tampone`.
+            let percorso = if dati.remoto {
+                super::misure::Percorso::Dispositivo
+            } else {
+                super::misure::Percorso::Insieme
+            };
+            let flusso = FlussoHttp::da_con_lasciabile(
+                sorgente,
+                super::tampone::politica(percorso, dati.durata_ms, false),
+                dentro,
+            )?;
+            super::misure::registra(dati.maniglia, percorso, flusso.misure());
             let sorgente = rymembra_play::Sorgente {
                 track_id: dati.maniglia,
                 media: Box::new(FlussoDiPari::nuovo(flusso, dati.remoto)),
@@ -438,6 +483,9 @@ pub(super) fn apri_da_pari(
         },
     );
     esito.unwrap_or_else(|mancato| {
+        if matches!(mancato, rymembra_app::scadenza::Mancato::Scaduto) {
+            lasciato.store(true, std::sync::atomic::Ordering::Release);
+        }
         Err(super::apertura_mancata(
             &mancato,
             super::APERTURA_FLUSSO,
@@ -497,7 +545,27 @@ pub(crate) fn sorgente_dal_cloud(
         })
     })?;
     let (sorgente, _) = archivio.apri_brano(percorso)?;
-    let flusso = FlussoHttp::da(sorgente)?;
+    // Un WebDAV può ignorare `Range` e servire una lettura alla volta: lì le
+    // richieste restano in fila. Gli altri servizi ne reggono due insieme.
+    let in_fila = rymembra_domain::nuvola::conto_di(percorso)
+        .and_then(rymembra_domain::nuvola::Servizio::del_conto)
+        .is_none_or(|servizio| servizio == rymembra_domain::nuvola::Servizio::WebDav);
+    let flusso = FlussoHttp::da_con(
+        sorgente,
+        super::tampone::politica(
+            super::misure::Percorso::Nuvola,
+            u64::try_from(scheda.durata_ms).unwrap_or(0),
+            in_fila,
+        ),
+    )?;
+    // Anche quando la sorgente serve a chi decodifica senza suonare — gli
+    // attacchi dei testi —: quelle misure restano registrate e non le legge
+    // nessuno, finché un'apertura dopo non le manda via.
+    super::misure::registra(
+        scheda.track_id,
+        super::misure::Percorso::Nuvola,
+        flusso.misure(),
+    );
     Ok(rymembra_app::playback::sorgente_con(
         scheda,
         Box::new(FlussoDiRete(flusso)),
@@ -598,6 +666,11 @@ pub(super) fn sorgente_da_flusso(
     url: &str,
     flusso: FlussoHttp,
 ) -> rymembra_play::Sorgente {
+    super::misure::registra(
+        scheda.track_id,
+        super::misure::Percorso::Catalogo,
+        flusso.misure(),
+    );
     rymembra_play::Sorgente {
         track_id: scheda.track_id,
         media: Box::new(FlussoDiRete(flusso)),

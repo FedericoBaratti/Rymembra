@@ -71,54 +71,61 @@ function Scena({ nome }: { nome: Illustrazione }) {
       strokeLinecap="round"
       strokeLinejoin="round"
     >
-      {nome === "libreria" && (
+      {nome === "telefono" && (
         <>
-          {/* Il telefono e il computer, e in mezzo la libreria che li tiene
-              insieme: l'ultima riga è tratteggiata e spenta, il dispositivo che
-              non c'è. */}
-          <rect x="16" y="36" width="44" height="76" rx="8" />
-          <path d="M28 54h20M28 68h20M28 82h20" />
-          <rect x="172" y="44" width="54" height="38" rx="4" />
-          <path d="M164 94h70M184 58h30M184 68h18" />
-          <rect className="accento" x="88" y="30" width="64" height="80" rx="10" />
-          <path className="accento" d="M102 52h36M102 68h36" />
-          <path d="M102 86h36" strokeDasharray="3 6" opacity="0.4" />
-          <path d="M60 74h28M152 74h20" strokeDasharray="2 6" />
+          {/* Il telefono con le righe della libreria, una spinta verso destra
+              (in coda), e in basso le tre schede e «Crea». */}
+          <rect x="84" y="10" width="72" height="122" rx="12" />
+          <path d="M98 32h44M98 48h44M98 64h30" />
+          <path className="accento" d="M98 84h30m-6-6l6 6-6 6" />
+          <path d="M84 104h72" opacity="0.5" />
+          <circle cx="100" cy="118" r="3" fill="currentColor" />
+          <circle cx="116" cy="118" r="3" />
+          <circle cx="132" cy="118" r="3" />
+          <path className="accento" d="M146 113v10m-5-5h10" />
         </>
       )}
-      {nome === "sottofondo" && (
+      {nome === "connect" && (
         <>
-          {/* La finestra che si chiude, e l'icona che resta nel vassoio con la
-              musica che continua. */}
-          <rect x="22" y="22" width="118" height="78" rx="8" strokeDasharray="4 6" opacity="0.55" />
-          <path d="M120 34l10 10m0-10l-10 10" opacity="0.55" />
-          <rect x="14" y="112" width="212" height="16" rx="6" />
-          <rect className="accento" x="186" y="115" width="24" height="10" rx="3" />
-          <path className="accento" d="M164 50v26a8 8 0 1 1-4-7V52l22-5v22" />
-          <path d="M198 96c4-3 4-9 0-12M206 100c7-6 7-16 0-22" opacity="0.6" />
+          {/* Il computer e il telefono: la musica passa dall'uno all'altro, e
+              torna indietro. */}
+          <rect x="16" y="34" width="80" height="54" rx="6" />
+          <path d="M40 104h32M56 88v16" />
+          <path d="M48 50v22l18-11z" opacity="0.5" />
+          <rect x="172" y="28" width="48" height="84" rx="9" />
+          <path className="accento" d="M188 56v24l18-12z" />
+          <path className="accento" d="M104 50c20-20 44-20 62 0m-9-7l9 7-10 3" />
+          <path d="M166 92c-20 20-44 20-62 0" strokeDasharray="3 6" />
         </>
       )}
-      {nome === "auto" && (
+      {nome === "scarico" && (
         <>
-          {/* Lo schermo dell'auto, con la copertina e il tasto di riproduzione. */}
-          <rect x="30" y="24" width="180" height="92" rx="12" />
-          <rect className="accento" x="46" y="40" width="60" height="60" rx="8" />
-          <path className="accento" d="M62 82V58l24 12-24 12z" />
-          <path d="M122 50h70M122 66h50M122 82h60" />
-          <path d="M16 126h208" opacity="0.5" />
+          {/* Il telefono in cui scende un brano, e accanto i livelli della
+              qualità, uno acceso. */}
+          <rect x="40" y="14" width="64" height="114" rx="10" />
+          <path className="accento" d="M72 30v40m-14-14l14 14 14-14" />
+          <path d="M56 90h32M56 104h22" />
+          <rect x="140" y="98" width="14" height="22" rx="3" />
+          <rect x="162" y="80" width="14" height="40" rx="3" />
+          <rect className="accento" x="184" y="60" width="14" height="60" rx="3" fill="currentColor" />
+          <rect x="206" y="40" width="14" height="80" rx="3" strokeDasharray="3 4" opacity="0.4" />
         </>
       )}
-      {nome === "aggiornamenti" && (
+      {nome === "widget" && (
         <>
-          {/* Una nuvola che scende, la barra che si riempie, e i passi. */}
-          <path d="M72 66a22 22 0 0 1 4-43 28 28 0 0 1 52 8 20 20 0 0 1 2 39" />
-          <path className="accento" d="M104 48v36m-14-14l14 14 14-14" />
-          <rect x="40" y="98" width="160" height="10" rx="5" />
-          <rect className="accento" x="40" y="98" width="104" height="10" rx="5" fill="currentColor" />
-          <circle cx="48" cy="126" r="4" fill="currentColor" />
-          <circle cx="96" cy="126" r="4" fill="currentColor" />
-          <circle className="accento" cx="144" cy="126" r="4" fill="currentColor" />
-          <circle cx="192" cy="126" r="4" />
+          {/* La schermata del telefono col widget del lettore e le icone, e un
+              tablet di lato con «In riproduzione» aperta a destra. */}
+          <rect x="16" y="16" width="64" height="112" rx="10" />
+          <rect className="accento" x="24" y="32" width="48" height="20" rx="5" />
+          <path className="accento" d="M58 37v10l8-5z" />
+          <rect x="26" y="66" width="10" height="10" rx="3" />
+          <rect x="43" y="66" width="10" height="10" rx="3" />
+          <rect x="60" y="66" width="10" height="10" rx="3" />
+          <rect x="104" y="30" width="120" height="80" rx="10" />
+          <path d="M182 30v80" opacity="0.5" />
+          <path d="M116 50h54M116 64h54M116 78h40" />
+          <rect className="accento" x="191" y="42" width="24" height="24" rx="4" />
+          <path d="M192 82h22M192 92h16" />
         </>
       )}
     </svg>

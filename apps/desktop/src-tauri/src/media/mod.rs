@@ -93,6 +93,36 @@ use crate::riproduzione::{StatoLettore, StatoRiproduzione};
 
 pub use sistema::{avvia, stacca};
 
+/// C'è un «Avanti» da offrire nella sessione di Android: un brano dopo in
+/// coda, la ripetizione di tutta la coda, o l'autoplay che continuerà quando la
+/// coda finisce.
+///
+/// L'autoplay conta col valore **in vigore** (`continua_da_solo`), non con la
+/// preferenza: in una sessione di «Ascolta insieme» o col timer «alla fine di
+/// questo brano» dopo l'ultimo non viene niente, e un «Avanti» acceso lì
+/// fermerebbe la musica. Il brano dell'autoplay lo sceglie il preparatore
+/// appena l'ultimo comincia, e se l'«Avanti» arriva prima lo sceglie
+/// `prossimo_ora`: in tutti e due i casi il salto trova un brano.
+#[cfg_attr(
+    desktop,
+    allow(
+        dead_code,
+        reason = "sul computer la usa solo la prova: le SMTC non hanno «Avanti» spento"
+    )
+)]
+pub(crate) const fn c_e_un_dopo(
+    posizione: Option<usize>,
+    lunghezza: usize,
+    ripeti_tutto: bool,
+    continua_da_solo: bool,
+) -> bool {
+    let in_coda = match posizione {
+        Some(dove) => dove.saturating_add(1) < lunghezza,
+        None => false,
+    };
+    in_coda || ripeti_tutto || (continua_da_solo && posizione.is_some())
+}
+
 /// Di quanto si sposta un `Seek` senza durata.
 ///
 /// Gli stessi cinque secondi delle frecce in [`crate::riproduzione`]: il gesto
@@ -551,8 +581,10 @@ fn esegui(app: &Nucleo, gesto: Gesto, turno: &mut Turno<'_>) {
         Gesto::Prossimo => crate::riproduzione::prossimo_ora(app.clone(), lettore),
         Gesto::Precedente => crate::riproduzione::precedente_ora(app.clone(), lettore),
         Gesto::VaiA(ms) => crate::riproduzione::vai_a_ora(app.clone(), lettore, ms),
+        // Su questo filo passano anche la pausa e gli altri tasti: un brano che
+        // sta solo sul dispositivo di un membro non si aspetta qui.
         #[cfg(mobile)]
-        Gesto::Auto(gesto) => crate::auto::esegui(app, gesto),
+        Gesto::Auto(gesto) => crate::insieme::senza_aspettare(|| crate::auto::esegui(app, gesto)),
     };
     if let Err(err) = esito {
         // Chi ha chiesto dallo schermo dell'auto non vede la fascia della
@@ -998,6 +1030,20 @@ mod prove {
             );
         }
     }
+    /// Sull'ultimo brano «Avanti» c'è se l'autoplay continuerà — col valore in
+    /// vigore, non con la preferenza — e non c'è senza un brano corrente.
+    #[test]
+    fn avanti_c_e_anche_sull_ultimo_se_l_autoplay_continua() {
+        // In mezzo alla coda, sempre.
+        assert!(c_e_un_dopo(Some(0), 3, false, false));
+        // L'ultimo: solo con «ripeti tutto» o con l'autoplay in vigore.
+        assert!(!c_e_un_dopo(Some(2), 3, false, false));
+        assert!(c_e_un_dopo(Some(2), 3, true, false));
+        assert!(c_e_un_dopo(Some(2), 3, false, true));
+        // Senza un brano corrente l'autoplay non ha da dove continuare.
+        assert!(!c_e_un_dopo(None, 0, false, true));
+    }
+
     #[test]
     fn una_durata_sconosciuta_non_mette_nessun_tetto() {
         // `0` vuol dire «non si sa», non «lungo zero»: con un tetto a zero ogni

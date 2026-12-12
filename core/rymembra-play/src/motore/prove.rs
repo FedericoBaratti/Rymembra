@@ -330,7 +330,7 @@ struct Banco {
     condiviso: Arc<Condiviso>,
     /// Da tenere vivi: il canale dei comandi e l'anello delle curve non
     /// vengono usati, ma se cadessero il contesto parlerebbe con dei morti.
-    _manda: Sender<Comando>,
+    _manda: Sender<Spedito>,
     _curve: rtrb::Consumer<Coefficienti>,
     /// La metà della callback che risponde allo svuotamento: vedi
     /// [`Stretta`].
@@ -516,11 +516,32 @@ fn una_ripresa_a_motore_vuoto_non_tiene_sveglio_il_filo() {
     assert_eq!(banco.ctx.attesa(), Attesa::Comando);
 }
 
-/// Mentre suona, l'anello pieno si svuota da sé: il filo resta al passo, ed è
-/// quel che tiene il gapless.
+/// Mentre suona ad anello pieno la callback lo svuota da sé, e niente altro
+/// avanza a passi: il filo aspetta un comando, al più un passo lungo — venti
+/// risvegli al secondo invece di duecentocinquanta. Una curva a metà lo
+/// rimette al passo corto.
 #[test]
-fn mentre_suona_il_filo_resta_al_passo() {
+fn mentre_suona_ad_anello_pieno_il_filo_fa_un_passo_lungo() {
+    let mut banco = banco_che_suona();
+    assert!(!banco.ctx.resto.is_empty(), "l'anello del banco è pieno");
+    assert_eq!(banco.ctx.attesa(), Attesa::AnelloPieno);
+    banco.ctx.esegui(Comando::Equalizzatore {
+        guadagni: [6.0; BANDE],
+        attivo: true,
+    });
+    assert_eq!(
+        banco.ctx.attesa(),
+        Attesa::Passo,
+        "una curva a metà va guardata a passi"
+    );
+}
+
+/// Con uno svuotamento chiesto e non ancora fatto `resto` aspetta come ad
+/// anello pieno, ma è la stretta di mano di un salto: si resta al passo.
+#[test]
+fn uno_svuotamento_in_sospeso_resta_al_passo() {
     let banco = banco_che_suona();
+    banco.condiviso.svuota.store(true, Ordering::Release);
     assert_eq!(banco.ctx.attesa(), Attesa::Passo);
 }
 
@@ -4258,4 +4279,812 @@ fn un_salto_fra_due_intermezzi_non_si_perde() {
         .any(|p| p.track_id == Some(1) && (50..=200).contains(&p.ms));
     assert!(tornato, "il salto a 100 ms è stato lasciato cadere");
     assert_eq!(eventi(&registro), ["iniziato:1", "iniziato:2", "fermato"]);
+}
+
+// ── il brano in rete: il filo dei comandi non aspetta ───────────────────
+//
+// Un flusso che dichiara `in_rete` ha il contenitore su un filo suo
+// (`decodifica/demultiplatore.rs`): quando i byte non ci sono il filo che
+// decodifica non resta fermo nella lettura — fa il suo giro e torna. Queste
+// prove tengono chiuso un rubinetto e guardano che cosa fa il motore nel
+// frattempo, e che cosa esce quando lo si riapre.
+
+/// Il rubinetto di [`ByteAlRubinetto`]: fin dove i byte «sono arrivati».
+#[derive(Default)]
+struct Rubinetto {
+    /// Fin dove si può leggere senza aspettare.
+    arrivati: std::sync::Mutex<u64>,
+    cambiato: std::sync::Condvar,
+    /// Il numero di sistema con cui far fallire le letture, se non è zero.
+    guasto: std::sync::atomic::AtomicI32,
+    /// I nomi dei fili che hanno dovuto aspettare.
+    attese: std::sync::Mutex<Vec<String>>,
+}
+
+impl Rubinetto {
+    fn apri_fino_a(&self, byte: u64) {
+        *self.arrivati.lock().unwrap() = byte;
+        self.cambiato.notify_all();
+    }
+
+    fn apri_tutto(&self) {
+        self.apri_fino_a(u64::MAX);
+    }
+
+    /// Da qui ogni lettura che aspetta fallisce con questo numero di sistema.
+    fn rompi(&self, numero: i32) {
+        self.guasto.store(numero, Ordering::Release);
+        self.cambiato.notify_all();
+    }
+
+    fn chi_ha_aspettato(&self) -> Vec<String> {
+        self.attese.lock().unwrap().clone()
+    }
+}
+
+/// Dei byte in memoria che arrivano quando lo dice la prova: la lettura serve
+/// fin dove il [`Rubinetto`] è aperto, e oltre **aspetta**, come una rete.
+struct ByteAlRubinetto {
+    dentro: std::io::Cursor<Vec<u8>>,
+    rubinetto: Arc<Rubinetto>,
+    annullo: Option<Arc<AtomicBool>>,
+}
+
+impl std::io::Read for ByteAlRubinetto {
+    fn read(&mut self, dove: &mut [u8]) -> std::io::Result<usize> {
+        let totale = self.dentro.get_ref().len() as u64;
+        let posizione = self.dentro.position();
+        if posizione >= totale || dove.is_empty() {
+            return Ok(0);
+        }
+        let mut arrivati = self.rubinetto.arrivati.lock().unwrap();
+        let mut annotato = false;
+        // Una prova che sbaglia a contare i byte non deve restare qui per
+        // sempre e portarsi dietro la suite: dopo venti secondi la rete «cade».
+        let scadenza = Instant::now() + Duration::from_secs(20);
+        while *arrivati <= posizione {
+            if Instant::now() >= scadenza {
+                return Err(std::io::Error::from_raw_os_error(121));
+            }
+            let numero = self.rubinetto.guasto.load(Ordering::Acquire);
+            if numero != 0 {
+                return Err(std::io::Error::from_raw_os_error(numero));
+            }
+            // Come un flusso vero: un numero di sistema, mai `Interrupted`.
+            if self
+                .annullo
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire))
+            {
+                return Err(std::io::Error::from_raw_os_error(64));
+            }
+            if !annotato {
+                annotato = true;
+                let nome = std::thread::current().name().unwrap_or("?").to_owned();
+                self.rubinetto.attese.lock().unwrap().push(nome);
+            }
+            arrivati = self
+                .rubinetto
+                .cambiato
+                .wait_timeout(arrivati, Duration::from_millis(2))
+                .unwrap()
+                .0;
+        }
+        let quanti = usize::try_from((*arrivati).min(totale) - posizione)
+            .unwrap_or(usize::MAX)
+            .min(dove.len());
+        drop(arrivati);
+        std::io::Read::read(&mut self.dentro, &mut dove[..quanti])
+    }
+}
+
+impl std::io::Seek for ByteAlRubinetto {
+    fn seek(&mut self, da: std::io::SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(&mut self.dentro, da)
+    }
+}
+
+impl crate::decodifica::Flusso for ByteAlRubinetto {
+    fn lunghezza(&self) -> Option<u64> {
+        u64::try_from(self.dentro.get_ref().len()).ok()
+    }
+    fn in_rete(&self) -> bool {
+        true
+    }
+    fn ascolta_annullo(&mut self, annullo: Arc<AtomicBool>) {
+        self.annullo = Some(annullo);
+    }
+}
+
+/// Quanto del file è arrivato all'apertura: l'intestazione e poco più, perché
+/// il contenitore si riconosca e nient'altro sia già in coda.
+const TESTA_ARRIVATA: u64 = 2_048;
+
+/// Una rampa di un secondo — il campione al tempo `t` vale `t` — dietro un
+/// rubinetto aperto solo sulla testa.
+fn rampa_in_rete(track_id: i64) -> (Sorgente, Arc<Rubinetto>) {
+    let campioni: Vec<f32> = (0..48_000u16).map(|n| f32::from(n) / 48_000.0).collect();
+    in_rete(track_id, wav(48_000, &campioni))
+}
+
+/// Dei byte qualunque dietro un rubinetto aperto solo sulla testa.
+fn in_rete(track_id: i64, byte: Vec<u8>) -> (Sorgente, Arc<Rubinetto>) {
+    let rubinetto = Arc::new(Rubinetto::default());
+    rubinetto.apri_fino_a(TESTA_ARRIVATA);
+    let sorgente = Sorgente {
+        media: Box::new(ByteAlRubinetto {
+            dentro: std::io::Cursor::new(byte),
+            rubinetto: Arc::clone(&rubinetto),
+            annullo: None,
+        }),
+        ..brano(track_id, 48_000, 0.0)
+    };
+    (sorgente, rubinetto)
+}
+
+/// Fa girare il motore — riempie, svuota l'anello, aggiorna — finché
+/// `finito` non dice di sì, e restituisce quel che è uscito. Con un tetto di
+/// tempo: il filo che legge è un altro, e quando consegna non lo decide la
+/// prova.
+fn gira_finche(banco: &mut Banco, mut finito: impl FnMut(&Banco, &[f32]) -> bool) -> Vec<f32> {
+    let mut fuori = Vec::new();
+    let scadenza = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lavorato = banco.ctx.riempi();
+        let mut presi = 0u64;
+        while let Ok(campione) = banco.consumatore.pop() {
+            fuori.push(campione);
+            presi += 1;
+        }
+        banco
+            .condiviso
+            .fotogrammi
+            .fetch_add(presi, Ordering::Relaxed);
+        banco.ctx.aggiorna();
+        if finito(banco, &fuori) {
+            return fuori;
+        }
+        assert!(
+            Instant::now() < scadenza,
+            "il motore non arriva dove la prova lo aspetta: usciti {} campioni",
+            fuori.len()
+        );
+        if !lavorato {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Il brano è uscito tutto: niente da decodificare e niente nell'anello.
+fn tutto_uscito(banco: &Banco, _: &[f32]) -> bool {
+    banco.ctx.corrente.is_none() && banco.ctx.resto.is_empty() && banco.consumatore.is_empty()
+}
+
+/// Un banco fuori pausa, che è come suona un brano: così `attesa` risponde
+/// per chi sta ascoltando.
+fn banco_fuori_pausa() -> Banco {
+    let banco = banco(48_000);
+    banco.ctx.intese.riprendi(&banco.condiviso);
+    banco
+}
+
+#[test]
+fn un_brano_affamato_non_e_finito() {
+    // Il difetto di prima: a rete ferma il filo restava dentro la lettura. Il
+    // difetto da non mettere al suo posto: scambiare «non ancora» per «finito»
+    // e passare al brano dopo, o dichiarare la coda finita.
+    let (registro, osservatore) = spia();
+    let mut banco = banco_con(48_000, osservatore);
+    banco.ctx.intese.riprendi(&banco.condiviso);
+    let (sorgente, rubinetto) = rampa_in_rete(1);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.esegui(suona(brano));
+
+    // Esce quel che c'era in testa, poi più niente.
+    let usciti = gira_finche(&mut banco, |banco, _| {
+        !rubinetto.chi_ha_aspettato().is_empty()
+            && banco.ctx.resto.is_empty()
+            && banco.consumatore.is_empty()
+    });
+    assert!(
+        usciti.len() < 2_000,
+        "sono arrivati duemila byte: non possono uscire {} campioni",
+        usciti.len()
+    );
+    for _ in 0..50 {
+        assert!(!banco.ctx.riempi(), "non c'è niente da riempire");
+        banco.ctx.aggiorna();
+    }
+    assert!(banco.ctx.corrente.is_some(), "il brano è ancora lui");
+    assert!(!banco.ctx.fine_dichiarata, "e non è finito");
+    assert_eq!(
+        banco.ctx.attesa(),
+        Attesa::Passo,
+        "mentre suona, anche affamato, il filo torna presto a guardare"
+    );
+    assert!(
+        !registro.lock().unwrap().iter().any(|e| e == "fermato"),
+        "nessuno ha fermato niente: {:?}",
+        registro.lock().unwrap()
+    );
+    // E ad aspettare la rete non è stato il filo che decodifica — qui, quello
+    // della prova.
+    let io = std::thread::current().name().unwrap_or("?").to_owned();
+    assert!(
+        rubinetto.chi_ha_aspettato().iter().all(|nome| *nome != io),
+        "ha aspettato {:?}, e il filo dei comandi è {io}",
+        rubinetto.chi_ha_aspettato()
+    );
+}
+
+#[test]
+fn un_brano_affamato_non_perde_e_non_ripete_un_campione() {
+    // La stessa musica, arrivata a singhiozzo, è la stessa musica.
+    let controllo = {
+        let mut banco = banco_fuori_pausa();
+        let brano = aperto(&banco.ctx, brano_a_rampa(1));
+        banco.ctx.esegui(suona(brano));
+        gira_finche(&mut banco, tutto_uscito)
+    };
+
+    let mut banco = banco_fuori_pausa();
+    let (sorgente, rubinetto) = rampa_in_rete(1);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.esegui(suona(brano));
+    let mut usciti = Vec::new();
+    // Il file è di novantaseimila byte: dodici scatti da ottomila, e fra
+    // l'uno e l'altro il motore gira a secco.
+    for scatto in 1..=12_u64 {
+        rubinetto.apri_fino_a(TESTA_ARRIVATA + scatto * 8_000);
+        let attesi = usize::try_from(scatto * 3_000).unwrap();
+        let da_prima = usciti.len();
+        usciti.extend(gira_finche(&mut banco, |_, fuori| {
+            da_prima + fuori.len() >= attesi
+        }));
+    }
+    rubinetto.apri_tutto();
+    usciti.extend(gira_finche(&mut banco, tutto_uscito));
+
+    assert_eq!(
+        usciti.len(),
+        controllo.len(),
+        "lo stesso numero di campioni"
+    );
+    let diverso = usciti
+        .iter()
+        .zip(&controllo)
+        .position(|(a, b)| (a - b).abs() > 1e-6);
+    assert_eq!(diverso, None, "il primo campione diverso");
+}
+
+#[test]
+fn i_comandi_si_eseguono_mentre_la_rete_tace() {
+    let mut banco = banco_fuori_pausa();
+    let (sorgente, rubinetto) = rampa_in_rete(1);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.esegui(suona(brano));
+    let _ = gira_finche(&mut banco, |banco, _| {
+        !rubinetto.chi_ha_aspettato().is_empty() && banco.consumatore.is_empty()
+    });
+
+    // Da qui la rete non dà più niente. Volume, equalizzatore, un salto e la
+    // decodifica: nessuno resta fermo.
+    let inizio = Instant::now();
+    banco.ctx.esegui(Comando::Volume {
+        volume: 0.25,
+        muto: false,
+    });
+    banco.ctx.esegui(Comando::Equalizzatore {
+        guadagni: [0.0; BANDE],
+        attivo: true,
+    });
+    banco.ctx.esegui(Comando::AnnullaSfuma);
+    banco.ctx.esegui(Comando::VaiA(700));
+    let _ = banco.ctx.riempi();
+    banco.ctx.aggiorna();
+    let passato = inizio.elapsed();
+    assert!(
+        passato < Duration::from_millis(100),
+        "quattro comandi e un giro in {passato:?}, a rete ferma"
+    );
+    let guadagno = f32::from_bits(banco.condiviso.guadagno.load(Ordering::Relaxed));
+    assert!(
+        (guadagno - volume_uscita(0.25, false)).abs() < 1e-6,
+        "il volume è arrivato alla callback: {guadagno}"
+    );
+    // Il salto è stato preso: la posizione promessa è quella chiesta, e il
+    // brano sta atterrando.
+    banco.ctx.aggiorna();
+    assert!(
+        banco
+            .ctx
+            .corrente
+            .as_ref()
+            .is_some_and(Decodificatore::in_atterraggio),
+        "il salto è in volo"
+    );
+}
+
+#[test]
+fn un_salto_in_volo_si_lascia_sostituire() {
+    let mut banco = banco_fuori_pausa();
+    let (sorgente, rubinetto) = rampa_in_rete(1);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.esegui(suona(brano));
+    let _ = gira_finche(&mut banco, |banco, _| {
+        !rubinetto.chi_ha_aspettato().is_empty() && banco.consumatore.is_empty()
+    });
+
+    // Due salti, tutti e due verso byte che non sono arrivati: il secondo
+    // toglie di mezzo il primo senza aspettarlo.
+    banco.ctx.esegui(Comando::VaiA(300));
+    for _ in 0..20 {
+        let _ = banco.ctx.riempi();
+    }
+    banco.ctx.esegui(Comando::VaiA(600));
+    rubinetto.apri_tutto();
+    let usciti = gira_finche(&mut banco, |_, fuori| fuori.len() >= 100);
+    let primo = usciti[0];
+    assert!(
+        (primo - 0.6).abs() < 0.002,
+        "il primo campione dopo i due salti è a {primo} s e non a 0,6"
+    );
+    // E da lì la rampa continua senza buchi né ripetizioni.
+    let passo = 1.0 / 48_000.0;
+    for coppia in usciti.windows(2).take(90) {
+        assert!(
+            (coppia[1] - coppia[0] - passo).abs() < 1e-4,
+            "la rampa salta fra {} e {}",
+            coppia[0],
+            coppia[1]
+        );
+    }
+}
+
+#[test]
+fn un_guasto_di_rete_da_affamati_arriva_lo_stesso() {
+    // A rete morta il brano non deve restare «in attesa» per sempre: il guasto
+    // arriva, dice di essere la rete, e il motore si ferma tenendo il brano —
+    // come quando la lettura la faceva lui.
+    let (registro, osservatore) = spia();
+    let mut banco = banco_con(48_000, osservatore);
+    banco.ctx.intese.riprendi(&banco.condiviso);
+    let (sorgente, rubinetto) = rampa_in_rete(1);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.esegui(suona(brano));
+    let _ = gira_finche(&mut banco, |banco, _| {
+        !rubinetto.chi_ha_aspettato().is_empty() && banco.consumatore.is_empty()
+    });
+
+    rubinetto.rompi(64);
+    let _ = gira_finche(&mut banco, |banco, _| banco.ctx.corrente.is_none());
+    let eventi = registro.lock().unwrap().clone();
+    assert!(
+        eventi
+            .iter()
+            .any(|e| e.starts_with("errore:fs.networkUnavailable")),
+        "il guasto dice di essere la rete: {eventi:?}"
+    );
+    assert!(
+        !eventi.iter().any(|e| e.contains("decodeFailed")),
+        "e non un file rotto: {eventi:?}"
+    );
+}
+
+#[test]
+fn un_brano_in_rete_avviato_a_meta_conta_la_svolta_all_atterraggio() {
+    // `apri_fermo` e poi `riprendi_a`: la svolta deve restare in viaggio, e la
+    // pausa in corso alzata, finché il brano non è arrivato al suo punto —
+    // altrimenti un avvio programmato cade nell'anello vuoto.
+    let mut banco = banco(48_000);
+    let (sorgente, rubinetto) = rampa_in_rete(5);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.intese.chieste.fetch_add(1, Ordering::SeqCst);
+    banco.ctx.intese.pausa(&banco.condiviso);
+    banco.ctx.esegui(Comando::Suona {
+        brano: Box::new(brano),
+        da_ms: 500,
+    });
+    assert!(
+        banco.ctx.intese.in_viaggio(),
+        "il brano sta ancora atterrando"
+    );
+    assert_eq!(
+        banco.ctx.attesa(),
+        Attesa::Passo,
+        "in pausa, ma non a riposo: l'atterraggio va visto subito"
+    );
+    // Chi comanda toglie la pausa: quella in corso aspetta l'atterraggio.
+    banco.ctx.intese.riprendi(&banco.condiviso);
+    for _ in 0..20 {
+        let _ = banco.ctx.riempi();
+    }
+    assert!(banco.condiviso.in_pausa.load(Ordering::SeqCst));
+    assert!(banco.consumatore.is_empty(), "niente è entrato nell'anello");
+
+    rubinetto.apri_tutto();
+    let usciti = gira_finche(&mut banco, |_, fuori| !fuori.is_empty());
+    assert!(
+        !banco.ctx.intese.in_viaggio(),
+        "atterrato: la svolta è contata"
+    );
+    assert!(
+        !banco.condiviso.in_pausa.load(Ordering::SeqCst),
+        "e la pausa in corso è dove la vuole chi comanda"
+    );
+    assert!(
+        (usciti[0] - 0.5).abs() < 0.002,
+        "il primo campione è a {} s",
+        usciti[0]
+    );
+    // Tornato a riposo quando serve: in pausa, senza atterraggi, si aspetta
+    // un comando.
+    banco.ctx.intese.pausa(&banco.condiviso);
+    assert_eq!(banco.ctx.attesa(), Attesa::Comando);
+}
+
+#[test]
+fn un_brano_in_rete_non_parte_prima_del_suo_primo_campione() {
+    // Dall'inizio, senza salti: il primo pacchetto non è ancora arrivato. La
+    // svolta contata subito toglieva la pausa in corso con l'anello vuoto, e
+    // la callback suonava silenzio — contato fra i vuoti, e con l'orologio
+    // che avanzava — finché la rete non consegnava: sul banco, dieci-quaranta
+    // millisecondi a ogni avvio di un FLAC.
+    let mut banco = banco(48_000);
+    let (sorgente, rubinetto) = rampa_in_rete(5);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.intese.chieste.fetch_add(1, Ordering::SeqCst);
+    banco.ctx.intese.pausa(&banco.condiviso);
+    banco.ctx.esegui(Comando::Suona {
+        brano: Box::new(brano),
+        da_ms: 0,
+    });
+    banco.ctx.intese.riprendi(&banco.condiviso);
+    for _ in 0..20 {
+        let _ = banco.ctx.riempi();
+    }
+    assert!(
+        banco.ctx.intese.in_viaggio(),
+        "senza il primo blocco il brano non è ancora partito"
+    );
+    assert!(
+        banco.condiviso.in_pausa.load(Ordering::SeqCst),
+        "e la callback non suona un anello vuoto"
+    );
+    assert_eq!(
+        banco.ctx.attesa(),
+        Attesa::Passo,
+        "il primo blocco va visto appena arriva"
+    );
+
+    rubinetto.apri_tutto();
+    let usciti = gira_finche(&mut banco, |_, fuori| !fuori.is_empty());
+    assert!(
+        !banco.ctx.intese.in_viaggio(),
+        "arrivato il primo blocco, la svolta è contata"
+    );
+    assert!(!banco.condiviso.in_pausa.load(Ordering::SeqCst));
+    assert!(
+        usciti[0].abs() < 0.002,
+        "il primo campione è il primo del brano, non {} s",
+        usciti[0]
+    );
+}
+
+#[test]
+fn un_brano_in_rete_che_non_si_legge_chiude_lo_stesso_la_sua_svolta() {
+    // Il primo blocco non arriverà mai: la rete cade. La svolta si conta col
+    // guasto — altrimenti resterebbe in viaggio per sempre, e chi comanda non
+    // potrebbe più né fermare né riprovare.
+    let mut banco = banco(48_000);
+    let (sorgente, rubinetto) = rampa_in_rete(5);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.intese.chieste.fetch_add(1, Ordering::SeqCst);
+    banco.ctx.esegui(Comando::Suona {
+        brano: Box::new(brano),
+        da_ms: 0,
+    });
+    assert!(banco.ctx.intese.in_viaggio());
+    rubinetto.rompi(64);
+    let scadenza = Instant::now() + Duration::from_secs(10);
+    while banco.ctx.intese.in_viaggio() && Instant::now() < scadenza {
+        let _ = banco.ctx.riempi();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !banco.ctx.intese.in_viaggio(),
+        "il guasto della prima lettura chiude la svolta"
+    );
+}
+
+#[test]
+fn fermare_un_brano_che_atterra_chiude_la_sua_svolta() {
+    let mut banco = banco(48_000);
+    let (sorgente, _rubinetto) = rampa_in_rete(5);
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.intese.chieste.fetch_add(1, Ordering::SeqCst);
+    banco.ctx.esegui(Comando::Suona {
+        brano: Box::new(brano),
+        da_ms: 500,
+    });
+    assert!(banco.ctx.intese.in_viaggio());
+    // Lo stop è una svolta sua.
+    banco.ctx.intese.chieste.fetch_add(1, Ordering::SeqCst);
+    banco.ctx.esegui(Comando::Ferma);
+    assert!(
+        !banco.ctx.intese.in_viaggio(),
+        "nessuna svolta resta in viaggio per sempre"
+    );
+    assert_eq!(banco.ctx.attesa(), Attesa::Comando, "fermo: si riposa");
+}
+
+#[test]
+fn la_dissolvenza_aspetta_il_brano_che_entra_dalla_rete() {
+    // Il brano che entra arriva a singhiozzo: la sovrapposizione deve uscire
+    // identica a quella con il brano già tutto in mano, campione per
+    // campione — né silenzio al posto dei suoi campioni, né il brano spostato.
+    let suona_due = |banco: &mut Banco, secondo: Sorgente| {
+        banco.ctx.esegui(Comando::Dissolvenza { ms: 400 });
+        let primo = aperto(&banco.ctx, brano(1, 48_000, 0.8));
+        banco.ctx.esegui(suona(primo));
+        let secondo = aperto(&banco.ctx, secondo);
+        banco.ctx.esegui(Comando::Prepara(Some(Box::new(secondo))));
+    };
+    let controllo = {
+        let mut banco = banco_fuori_pausa();
+        suona_due(&mut banco, brano_a_rampa(2));
+        gira_finche(&mut banco, tutto_uscito)
+    };
+
+    let mut banco = banco_fuori_pausa();
+    let (sorgente, rubinetto) = rampa_in_rete(2);
+    suona_due(&mut banco, sorgente);
+    // Fin dove il primo brano suona da solo: seicento millisecondi, cioè
+    // ventottomilaottocento campioni, meno il blocco a cavallo — che è quello
+    // rimasto in mano. Poi la sovrapposizione vuole il secondo, che non c'è.
+    let mut usciti = gira_finche(&mut banco, |banco, _| banco.ctx.blocco_sospeso.is_some());
+    assert!(
+        usciti.len() >= 24_000 && usciti.len() <= 28_800,
+        "il primo brano è uscito fin dove comincia la sovrapposizione: {}",
+        usciti.len()
+    );
+    for _ in 0..20 {
+        assert!(!banco.ctx.riempi(), "il blocco aspetta l'entrante");
+    }
+    for scatto in 1..=6_u64 {
+        rubinetto.apri_fino_a(TESTA_ARRIVATA + scatto * 4_000);
+        let prima = usciti.len();
+        let fermo = Instant::now() + Duration::from_millis(30);
+        usciti.extend(gira_finche(&mut banco, |_, _| Instant::now() >= fermo));
+        assert!(usciti.len() >= prima);
+    }
+    rubinetto.apri_tutto();
+    usciti.extend(gira_finche(&mut banco, tutto_uscito));
+
+    assert_eq!(
+        usciti.len(),
+        controllo.len(),
+        "lo stesso numero di campioni"
+    );
+    let diverso = usciti
+        .iter()
+        .zip(&controllo)
+        .position(|(a, b)| (a - b).abs() > 1e-6);
+    assert_eq!(diverso, None, "il primo campione diverso");
+}
+
+#[test]
+fn il_filo_che_legge_caduto_fa_cadere_quello_che_decodifica() {
+    // Un panico di symphonia arrivava sul filo della decodifica, e la rete che
+    // lo raccoglie (`filo_sorvegliato`) annuncia il guasto e fa ricostruire il
+    // motore. Col contenitore su un filo suo deve arrivarci lo stesso: fermato
+    // di là, lascerebbe un brano muto e un motore che crede di stare bene.
+    struct Panicanti(ByteAlRubinetto);
+    impl std::io::Read for Panicanti {
+        fn read(&mut self, dove: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                self.0.dentro.position() < 20_000,
+                "il contenitore è caduto a metà"
+            );
+            self.0.read(dove)
+        }
+    }
+    impl std::io::Seek for Panicanti {
+        fn seek(&mut self, da: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(da)
+        }
+    }
+    impl crate::decodifica::Flusso for Panicanti {
+        fn lunghezza(&self) -> Option<u64> {
+            self.0.lunghezza()
+        }
+        fn in_rete(&self) -> bool {
+            true
+        }
+        fn ascolta_annullo(&mut self, annullo: Arc<AtomicBool>) {
+            self.0.ascolta_annullo(annullo);
+        }
+    }
+    let mut banco = banco_fuori_pausa();
+    let rubinetto = Arc::new(Rubinetto::default());
+    rubinetto.apri_tutto();
+    let campioni = vec![0.3_f32; 48_000];
+    let sorgente = Sorgente {
+        media: Box::new(Panicanti(ByteAlRubinetto {
+            dentro: std::io::Cursor::new(wav(48_000, &campioni)),
+            rubinetto,
+            annullo: None,
+        })),
+        ..brano(1, 48_000, 0.0)
+    };
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.esegui(suona(brano));
+    let caduto = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = gira_finche(&mut banco, tutto_uscito);
+    }));
+    let carico = caduto.expect_err("il panico del filo che legge arriva di qua");
+    assert!(
+        messaggio_del_panico(carico.as_ref()).contains("caduto a metà"),
+        "con il suo messaggio"
+    );
+}
+
+#[test]
+fn un_file_salta_sul_filo_come_prima() {
+    // Per un file non cambia niente: il salto è fatto quando `esegui` torna,
+    // e nessun filo in più legge per lui.
+    let mut banco = banco_fuori_pausa();
+    let brano = aperto(&banco.ctx, brano_a_rampa(1));
+    assert!(!brano.decodificatore.legge_altrove());
+    banco.ctx.esegui(suona(brano));
+    banco.ctx.esegui(Comando::VaiA(400));
+    let decodificatore = banco.ctx.corrente.as_ref().expect("il brano c'è");
+    assert!(!decodificatore.in_atterraggio(), "il salto è già fatto");
+    assert!(banco.ctx.riempi());
+    let primo = banco.consumatore.pop().expect("c'è musica");
+    assert!((primo - 0.4).abs() < 0.002, "si è a {primo} s");
+}
+
+/// La stessa sorgente, con i byte in rete e già tutti arrivati: quel che si
+/// prova è la strada — il contenitore su un filo suo — e non l'attesa.
+fn in_rete_tutta(sorgente: Sorgente, byte: &[u8]) -> Sorgente {
+    let (in_rete, rubinetto) = in_rete(sorgente.track_id, byte.to_vec());
+    rubinetto.apri_tutto();
+    Sorgente {
+        media: in_rete.media,
+        ..sorgente
+    }
+}
+
+/// Suona un brano fino in fondo e restituisce quel che è uscito.
+fn suonato(sorgente: Sorgente) -> Vec<f32> {
+    let mut banco = banco_fuori_pausa();
+    let brano = aperto(&banco.ctx, sorgente);
+    banco.ctx.esegui(suona(brano));
+    gira_finche(&mut banco, tutto_uscito)
+}
+
+#[test]
+fn un_flac_e_un_opus_in_rete_suonano_come_dal_disco() {
+    // Il contenitore su un filo suo non cambia un campione: i due formati su
+    // cui pesa di più — il FLAC coi suoi blocchi di metadati, l'Opus dentro le
+    // pagine Ogg col pre-skip e la coda da togliere — escono identici.
+    //
+    // I due campioni sono corti, e arrivano tutti prima di cominciare: un Ogg
+    // all'apertura va a leggersi l'ultima pagina, e con la sola testa
+    // arrivata il riconoscimento aspetterebbe la coda. La musica che arriva a
+    // singhiozzo la prova `un_brano_affamato_non_perde_e_non_ripete_un_campione`.
+    let controllo_flac = suonato(flac(1));
+    let controllo_opus = suonato(opus(1, "opus"));
+    assert!(controllo_flac.len() > 10_000 && controllo_opus.len() > 10_000);
+    for (nome, controllo, in_rete) in [
+        (
+            "flac",
+            controllo_flac,
+            in_rete_tutta(flac(1), FLAC_COSTANTE),
+        ),
+        (
+            "opus",
+            controllo_opus,
+            in_rete_tutta(opus(1, "opus"), OPUS_TONO),
+        ),
+    ] {
+        let brano = BranoAperto::apri(
+            in_rete,
+            FormatoUscita {
+                frequenza: 48_000,
+                canali: 1,
+            },
+        )
+        .expect("si apre");
+        assert!(
+            brano.decodificatore.legge_altrove(),
+            "{nome}: su un filo suo"
+        );
+        let mut banco = banco_fuori_pausa();
+        banco.ctx.esegui(suona(brano));
+        let usciti = gira_finche(&mut banco, tutto_uscito);
+        assert_eq!(usciti.len(), controllo.len(), "{nome}: quanti campioni");
+        let diverso = usciti
+            .iter()
+            .zip(&controllo)
+            .position(|(a, b)| (a - b).abs() > 1e-6);
+        assert_eq!(diverso, None, "{nome}: il primo campione diverso");
+    }
+}
+
+// ── la fonte: quando la musica aspetta la rete ──────────────────────────────
+
+/// Due secondi a 48 kHz, in fotogrammi.
+const AVVIATO_PROVA: u64 = 96_000;
+
+fn conti(epoca: u32, spinti: u64) -> ContiDellAnello {
+    ContiDellAnello {
+        epoca,
+        spinti,
+        avviato: AVVIATO_PROVA,
+    }
+}
+
+fn fonte(brano: i64, affamato: bool) -> Option<Fonte> {
+    Some(Fonte { brano, affamato })
+}
+
+#[test]
+fn un_brano_e_affamato_solo_dopo_i_suoi_primi_due_secondi() {
+    // Il via: niente pausa netta, anche se aspetta la rete.
+    let all_inizio = stato_della_fonte(fonte(1, true), false, conti(3, 500), None);
+    assert!(!all_inizio.affamato);
+    assert!(!all_inizio.esaurito);
+    // Due secondi spinti dal via: adesso sì.
+    let dopo = stato_della_fonte(
+        fonte(1, true),
+        false,
+        conti(3, 500 + AVVIATO_PROVA),
+        all_inizio.via,
+    );
+    assert!(dopo.affamato);
+    assert_eq!(dopo.via, all_inizio.via);
+    // Con i pacchetti, no.
+    assert!(
+        !stato_della_fonte(
+            fonte(1, false),
+            false,
+            conti(3, 500 + AVVIATO_PROVA),
+            dopo.via
+        )
+        .affamato
+    );
+}
+
+#[test]
+fn un_salto_e_il_brano_dopo_ricominciano_il_conto() {
+    let avviato = stato_della_fonte(fonte(1, true), false, conti(3, 0), None);
+    let avviato = stato_della_fonte(fonte(1, true), false, conti(3, AVVIATO_PROVA), avviato.via);
+    assert!(avviato.affamato);
+    // Un salto: l'epoca cresce e i fotogrammi spinti tornano a zero. Anche un
+    // salto di un minuto in avanti riparte da zero.
+    let salto = stato_della_fonte(fonte(1, true), false, conti(4, 0), avviato.via);
+    assert!(!salto.affamato);
+    // Il brano dopo, senza stacco: stessa epoca, conto che riparte dal suo via.
+    let dopo = stato_della_fonte(
+        fonte(2, true),
+        false,
+        conti(3, 5 * AVVIATO_PROVA),
+        avviato.via,
+    );
+    assert!(!dopo.affamato);
+    assert_eq!(dopo.via.map(|via| via.spinti), Some(5 * AVVIATO_PROVA));
+}
+
+#[test]
+fn senza_niente_in_lavorazione_la_coda_si_suona() {
+    // Il brano è finito e il dopo non c'è ancora — si sta aprendo, o non si
+    // apre —: chi aspettava due secondi suona la coda che c'è.
+    let finito = stato_della_fonte(None, false, conti(3, 4 * AVVIATO_PROVA), None);
+    assert!(finito.esaurito);
+    assert!(!finito.affamato);
+    // Una dissolvenza, un blocco tenuto da parte o dei campioni non ancora
+    // entrati: c'è ancora qualcosa che arriva.
+    assert!(!stato_della_fonte(None, true, conti(3, 0), None).esaurito);
 }

@@ -43,9 +43,10 @@
  * non ancora mandato, e una copia dell'ultimo guasto della fascia, per dirlo
  * anche dentro il pannello.
  */
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { creaArchivio, ugualiInSuperficie, useArchivio } from "../archivio";
+import { durataDi, ricordaErrore } from "../avvisi";
 import { ConfermaGesto } from "../ConfermaGesto";
 import { useDati } from "../dati";
 import { Dialogo } from "../Dialogo";
@@ -96,7 +97,6 @@ import {
 } from "../ipc";
 import { t, tSe, useLingua, type Chiave } from "../lingue";
 import { Trans } from "../lingue/Trans";
-import { gestoLontano } from "../lontano";
 import { useAscolto } from "../pagine";
 import { Presenza, useSpecchioPresente } from "../presenza";
 import { useLettore } from "../riproduzione";
@@ -104,6 +104,7 @@ import { Annuncio } from "./Annuncio";
 import { useCopia } from "./Copia";
 import { Icona } from "./Icone";
 import { Interruttore } from "./Interruttore";
+import { AvvisiFermi, RigaAvviso } from "./RigaAvviso";
 import { Segmentato } from "./Segmentato";
 import { CursoreLatenza } from "./UscitaAudio";
 
@@ -220,18 +221,6 @@ let eventiArrivati = 0;
 
 /** Il numero dell'ultimo avviso. */
 let avvisiArrivati = 0;
-
-/**
- * Quanto resta a schermo una notizia, in millisecondi.
- *
- * Otto secondi, fra i sei dell'uscita spostata e i dieci dell'«Annulla» della
- * coda: si legge e basta, come la prima, ma arriva quasi sempre mentre si
- * guarda altrove — «Marco è entrato» lo si nota dal suono che cambia. I guasti
- * invece restano finché non si chiudono: «la connessione è caduta» spiega una
- * coda che è appena cambiata sotto gli occhi, e sparire da solo vorrebbe dire
- * lasciare la domanda senza risposta.
- */
-const DURATA_NOTIZIA = 8_000;
 
 /** Un guasto nel diario: solo il codice, mai il testo — vedi le regole del diario. */
 function annota(dove: string, e: unknown): void {
@@ -413,12 +402,9 @@ function ospitaComunque(onErrore: (e: unknown) => void): void {
   comanda(ipc.insiemeOspita(), onErrore);
 }
 
-/**
- * Chiede a un associato che ospita di entrare nella sua sessione. Via
- * internet, sui dati mobili, «Solo Wi-Fi» chiede prima (`gestoLontano`).
- */
+/** Chiede a un associato che ospita di entrare nella sua sessione. */
 function chiediDiEntrare(pari: number, onErrore: (e: unknown) => void): void {
-  void gestoLontano(() => ipc.insiemeChiedi(pari), onErrore);
+  ipc.insiemeChiedi(pari).catch(onErrore);
 }
 
 /** Quanto vale un invito mandato: lo stesso minuto del nucleo. */
@@ -449,20 +435,14 @@ function invita(pari: number, diritti: DirittiInsieme, onErrore: (e: unknown) =>
       return { ...prima, invitati: dopo };
     });
   dimenticaLivello("inviti", pari);
-  // Via internet, sui dati mobili, «Solo Wi-Fi» chiede prima (`gestoLontano`):
-  // il minuto parte a ogni tentativo, e un invito messo da parte per la
-  // domanda non lascia il tasto spento.
-  void gestoLontano(async () => {
-    const scade = Date.now() + DURATA_INVITO;
-    ARCHIVIO.scrivi((prima) => ({ ...prima, invitati: new Map(prima.invitati).set(pari, scade) }));
-    window.setTimeout(() => togli(scade), DURATA_INVITO);
-    try {
-      await ipc.insiemeInvita(pari, diritti);
-    } catch (e) {
-      togli(null);
-      throw e;
-    }
-  }, onErrore);
+  const scade = Date.now() + DURATA_INVITO;
+  ARCHIVIO.scrivi((prima) => ({ ...prima, invitati: new Map(prima.invitati).set(pari, scade) }));
+  window.setTimeout(() => togli(scade), DURATA_INVITO);
+  // Un invito che non parte non lascia il tasto spento.
+  ipc.insiemeInvita(pari, diritti).catch((e: unknown) => {
+    togli(null);
+    onErrore(e);
+  });
 }
 
 /**
@@ -691,6 +671,14 @@ export function InsiemeInApp({
     }
     avvisiArrivati += 1;
     const numero = avvisiArrivati;
+    // Un guasto se ne va dalla riga dopo sei secondi: Attività lo ricorda,
+    // con le parole che si sono viste.
+    if (avvisoEGuasto(chiave)) {
+      ricordaErrore(
+        tSe(chiave, t("together.notice.generic"), { nome: isolato(nomeDi(avviso.nome)) }),
+        null,
+      );
+    }
     ARCHIVIO.scrivi((prima) => ({
       ...prima,
       avviso: { chiave, nome: avviso.nome, numero },
@@ -980,12 +968,10 @@ function SceltaOspita({
 // ── la fascia, gli inviti, gli avvisi ──────────────────────────────────────
 
 /**
- * Quel che «Ascolta insieme» ha da dire sopra la pagina: l'ultimo avviso e la
- * sessione in corso.
- *
- * Montato in due posti come l'«Annulla» della coda: sopra la pagina, e sopra
- * lo schermo intero, che copre la pagina e la rende `inert`. Gli inviti stanno
- * a parte, in `InvitiInsieme`: vedi lì perché.
+ * Quel che «Ascolta insieme» ha da dire nella riga degli avvisi: l'ultimo
+ * avviso («Marco è entrato», una conferma breve) e la sessione, quando nel
+ * lettore non c'è il suo segno. Gli inviti stanno a parte, in `InvitiInsieme`,
+ * perché Attività li mostra e l'ultimo avviso no.
  */
 export function AvvisiInsieme({ onErrore }: { onErrore: (e: unknown) => void }) {
   return (
@@ -997,42 +983,40 @@ export function AvvisiInsieme({ onErrore }: { onErrore: (e: unknown) => void }) 
 }
 
 /**
- * Gli inviti e le richieste che aspettano, sopra la pagina.
- *
- * Separati dal resto perché sono gli unici che restano in vista a elenco
- * scorso, e stanno nello stesso contenitore aderente dell'«Annulla» della coda
- * (`.aderenti-pagina` in `App.tsx`): ognuno aderente per conto suo, due inviti
- * e un «Annulla» si fermavano tutti nello stesso punto, uno sopra l'altro, e
- * si leggeva solo l'ultimo.
+ * Gli inviti e le richieste che aspettano: uno stato della riga degli avvisi
+ * per ciascuno, finché non scade. Scorso via, un invito resta in Attività, e
+ * nel pannello.
  */
 export function InvitiInsieme({ onErrore }: { onErrore: (e: unknown) => void }) {
   return <InAttesa dove="fascia" onErrore={onErrore} />;
 }
 
 /**
- * La sessione in corso, in cima alla pagina, con il tasto per uscirne.
+ * La sessione in corso, con il tasto per uscirne: nella riga degli avvisi
+ * quando il lettore non la mostra, e in Attività.
  *
- * # Perché qui e non solo nella barra
+ * # Perché non solo nel lettore
  *
- * Perché la barra non c'è sempre. Si toglie quando non c'è un brano — e chi è
+ * Perché il lettore non c'è sempre. Si toglie quando non c'è un brano — e chi è
  * appena entrato in una sessione dove l'host non ha ancora fatto partire
- * niente è esattamente in quel caso — e non c'è quando la terza colonna è
- * aperta. Un «Esci» che sparisce proprio quando non si sente niente è un
- * «Esci» che non si trova. Qui sta finché la sessione dura.
+ * niente è esattamente in quel caso. Un «Esci» che sparisce proprio quando non
+ * si sente niente è un «Esci» che non si trova. Col brano, la sessione la dice
+ * il segno nel lettore, e il suo tasto apre la finestrella con «Esci».
  *
  * Dice anche, a chi segue, perché i tasti del lettore sono spenti: un tasto
  * spento non mostra il suo suggerimento e non prende il fuoco, quindi la
  * spiegazione scritta sul tasto non la legge nessuno.
  */
-function FasciaInsieme({ onErrore }: { onErrore: (e: unknown) => void }) {
+export function FasciaInsieme({ onErrore }: { onErrore: (e: unknown) => void }) {
   const stato = useStatoInsieme();
   const insieme = useNelLettore();
+  const fermo = useContext(AvvisiFermi);
+  const conBrano = useLettore((s) => s.brano !== null);
   if (stato === null) return null;
   const { fase, sessione } = stato;
   if (fase !== "entrando" && fase !== "ospita" && fase !== "membro" && fase !== "uscendo") {
     return null;
   }
-
   const ospito = fase === "ospita";
   const testo =
     fase === "entrando"
@@ -1050,65 +1034,91 @@ function FasciaInsieme({ onErrore }: { onErrore: (e: unknown) => void }) {
           );
   // La seconda riga, una cosa sola e la più urgente: i clic della
   // calibrazione — che spiegano un suono che altrimenti sembra un guasto — poi,
-  // per chi segue, i comandi che chi ospita non gli ha dato e l'aggancio.
-  const sotto =
-    sessione?.calibrazione === true
-      ? t("together.calibrate.running")
-      : fase !== "membro"
-        ? null
+  // per chi segue, l'aggancio e i comandi che chi ospita non gli ha dato.
+  const calibra = sessione?.calibrazione === true;
+  const aggancio = fase === "membro" && stato.sincronia !== null && !stato.sincronia.agganciato;
+  const sotto = calibra
+    ? t("together.calibrate.running")
+    : fase !== "membro"
+      ? null
+      : aggancio && stato.sincronia !== null
+        ? t(annuncioSincronia(stato.sincronia))
         : insieme?.diritti === "ascolta"
           ? t("together.rights.line.listen")
           : insieme?.diritti === "comanda"
             ? t("together.rights.line.control")
-            : stato.sincronia !== null && !stato.sincronia.agganciato
-              ? t(annuncioSincronia(stato.sincronia))
-              : null;
+            : null;
+
+  // A sessione avviata con un brano, la sessione la dice il lettore: il segno
+  // sotto il titolo e il suo tasto (`SegnoInsieme`, e nel mini lettore del
+  // telefono). Nella riga resta quando il lettore non c'è — nessun brano
+  // ancora —, nei passaggi, e finché c'è da spiegare un suono: la
+  // calibrazione e l'aggancio, che durano poco. In Attività sempre, col suo
+  // «Esci».
+  const momento =
+    fase === "entrando" || fase === "uscendo"
+      ? fase
+      : calibra
+        ? "calibra"
+        : aggancio
+          ? "aggancio"
+          : "sessione";
+  if (!fermo && conBrano && momento === "sessione") return null;
 
   // Una conferma solo se c'è qualcuno da lasciare a metà brano: vedi
   // `terminaPerTutti`, che è la stessa strada del pannello e delle Impostazioni.
   const termina = () => terminaPerTutti(stato, "termina", onErrore);
 
   return (
-    <div
-      className="notizia toast-card fascia-insieme"
-      role="group"
-      aria-label={t("together.title")}
-    >
-      <Icona nome="i-insieme" dim={16} />
-      <span>
-        <strong>{testo}</strong>
-        {sotto !== null && <small className="sotto-insieme">{sotto}</small>}
-      </span>
-      {fase !== "uscendo" && (
-        <button
-          type="button"
-          className="bottone minuto btn-ghost"
-          aria-label={t("together.open")}
-          onClick={apriFinestra}
-        >
-          {t("together.open.short")}
-        </button>
-      )}
-      {fase === "entrando" && (
-        <button
-          type="button"
-          className="bottone minuto btn-ghost"
-          onClick={() => esci(false, onErrore)}
-        >
-          {t("common.cancel")}
-        </button>
-      )}
-      {(fase === "ospita" || fase === "membro") && (
-        <button
-          type="button"
-          className="bottone minuto btn-ghost"
-          aria-label={ospito ? t("together.end") : t("together.leave")}
-          onClick={ospito ? termina : () => esci(false, onErrore)}
-        >
-          {ospito ? t("together.end.short") : t("together.leave.short")}
-        </button>
-      )}
-    </div>
+    <RigaAvviso
+      chiave="insieme-sessione"
+      identita={momento}
+      tono="neutro"
+      icona="i-insieme"
+      classe="fascia-insieme"
+      ruolo="group"
+      etichetta={t("together.title")}
+      durata={null}
+      testo={
+        <>
+            <strong>{testo}</strong>
+            {sotto !== null && <small className="sotto-insieme">{sotto}</small>}
+          </>
+        }
+        azioni={
+          <>
+          {fase !== "uscendo" && (
+            <button
+              type="button"
+              className="bottone minuto btn-ghost"
+              aria-label={t("together.open")}
+              onClick={apriFinestra}
+            >
+              {t("together.open.short")}
+            </button>
+          )}
+          {fase === "entrando" && (
+            <button
+              type="button"
+              className="bottone minuto btn-ghost"
+              onClick={() => esci(false, onErrore)}
+            >
+              {t("common.cancel")}
+            </button>
+          )}
+          {(fase === "ospita" || fase === "membro") && (
+            <button
+              type="button"
+              className="bottone minuto btn-ghost"
+              aria-label={ospito ? t("together.end") : t("together.leave")}
+              onClick={ospito ? termina : () => esci(false, onErrore)}
+            >
+              {ospito ? t("together.end.short") : t("together.leave.short")}
+            </button>
+          )}
+        </>
+      }
+    />
   );
 }
 
@@ -1116,13 +1126,12 @@ function FasciaInsieme({ onErrore }: { onErrore: (e: unknown) => void }) {
  * Gli inviti ricevuti e, per chi ospita, le richieste d'ingresso: con il conto
  * alla rovescia e i due tasti.
  *
- * In due vesti: `fascia` sopra la pagina, come l'«Annulla» della coda —
- * aderente in cima anche a elenco scorso, perché un invito che scade in un
- * minuto non può stare fuori vista — e `pannello` dentro il pannello, che
- * quando è aperto copre la pagina: senza questa seconda veste, un invito
- * arrivato col pannello aperto si vedrebbe e non si potrebbe accettare. È la
- * stessa ragione per cui nel pannello ci sono anche l'ultimo avviso e
- * l'ultimo guasto (`NotizieNelPannello`).
+ * In due vesti: `fascia` nella riga degli avvisi — uno stato per invito, finché
+ * non scade, perché un invito che vale un minuto non può stare fuori vista — e
+ * `pannello` dentro il pannello, che quando è aperto copre la pagina: senza
+ * questa seconda veste, un invito arrivato col pannello aperto si vedrebbe e
+ * non si potrebbe accettare. È la stessa ragione per cui nel pannello ci sono
+ * anche l'ultimo avviso e l'ultimo guasto (`NotizieNelPannello`).
  */
 function InAttesa({
   dove,
@@ -1131,6 +1140,7 @@ function InAttesa({
   dove: "fascia" | "pannello";
   onErrore: (e: unknown) => void;
 }) {
+  const fermo = useContext(AvvisiFermi);
   const stato = useStatoInsieme();
   const inviti = stato?.inviti ?? [];
   const richieste = stato?.richieste ?? [];
@@ -1149,7 +1159,7 @@ function InAttesa({
   const ultimo = vivi.at(-1);
   const domanda = associazione === null ? null : domandaDiAssociazione(associazione);
   const annuncio =
-    dove !== "fascia"
+    dove !== "fascia" || fermo
       ? null
       : domanda !== null
         ? t(domanda.chiave, { nome: domanda.nome })
@@ -1167,14 +1177,10 @@ function InAttesa({
     const livello = () => ARCHIVIO.leggi().livelli.richieste.get(voce.id) ?? DIRITTI_DI_PARTENZA;
     const accetta = () => {
       risposto(invito ? "inviti" : "richieste", voce.id);
-      // Via internet, sui dati mobili, «Solo Wi-Fi» chiede prima.
-      void gestoLontano(
-        () =>
-          invito
-            ? ipc.insiemeRispondi(voce.id, true)
-            : ipc.insiemeAmmetti(voce.id, true, livello()),
-        onErrore,
-      );
+      (invito
+        ? ipc.insiemeRispondi(voce.id, true)
+        : ipc.insiemeAmmetti(voce.id, true, livello())
+      ).catch(onErrore);
     };
     const rifiuta = () => {
       risposto(invito ? "inviti" : "richieste", voce.id);
@@ -1227,18 +1233,17 @@ function InAttesa({
     // quello della finestrella del pannello che contiene la riga. Vedi
     // «i consensi, fuori dalle skin» in `finestrelle.css`.
     return dove === "fascia" ? (
-      <div
+      <RigaAvviso
         key={`${voce.tipo}-${voce.id}`}
-        className={
-          invito
-            ? "notizia toast-card attesa-insieme"
-            : "notizia toast-card attesa-insieme con-diritti"
-        }
-        data-consenso=""
+        chiave={`insieme-${voce.tipo}:${voce.id}`}
+        tono="neutro"
+        icona="i-insieme"
+        classe={invito ? "attesa-insieme" : "attesa-insieme con-diritti"}
+        durata={null}
+        dati={{ "data-consenso": "" }}
       >
-        <Icona nome="i-insieme" dim={16} />
         {contenuto}
-      </div>
+      </RigaAvviso>
     ) : (
       <li
         key={`${voce.tipo}-${voce.id}`}
@@ -1254,18 +1259,21 @@ function InAttesa({
   // gli altri (vedi sopra), e non apre niente da sola (02-14).
   const rigaAssociazione =
     associazione === null ? null : dove === "fascia" ? (
-      <div
+      <RigaAvviso
         key={`associazione-${associazione.id}`}
-        className="notizia toast-card attesa-insieme"
-        data-consenso=""
+        chiave={`insieme-associazione:${associazione.id}`}
+        tono="neutro"
+        icona="i-insieme"
+        classe="attesa-insieme"
+        durata={null}
+        dati={{ "data-consenso": "" }}
       >
-        <Icona nome="i-insieme" dim={16} />
         <RichiestaDiAssociazione
           associazione={associazione}
           secondi={secondiRestanti(associazione.scadeMs, adesso)}
           onErrore={onErrore}
         />
-      </div>
+      </RigaAvviso>
     ) : (
       <li key={`associazione-${associazione.id}`} className="riga-insieme" data-consenso="">
         <RichiestaDiAssociazione
@@ -1276,12 +1284,13 @@ function InAttesa({
       </li>
     );
 
-  // Sopra la pagina la regione c'è sempre, anche senza inviti: deve esistere
-  // **prima** che arrivi la frase da dire. Vedi `Annuncio.tsx`.
+  // Nella riga la regione c'è sempre, anche senza inviti: deve esistere
+  // **prima** che arrivi la frase da dire. Vedi `Annuncio.tsx`. In Attività
+  // no: là parla già la riga.
   if (dove === "fascia") {
     return (
       <>
-        <Annuncio testo={annuncio} />
+        {!fermo && <Annuncio testo={annuncio} />}
         {rigaAssociazione}
         {righe}
       </>
@@ -1325,14 +1334,8 @@ function AvvisoDiPassaggio({
 }) {
   const avviso = useArchivio(ARCHIVIO, (v) => v.avviso);
   const stato = useStatoInsieme();
+  const fermo = useContext(AvvisiFermi);
   const guasto = avviso !== null && avvisoEGuasto(avviso.chiave);
-
-  useEffect(() => {
-    if (avviso === null || guasto) return;
-    const numero = avviso.numero;
-    const conto = window.setTimeout(() => chiudiAvviso(numero), DURATA_NOTIZIA);
-    return () => window.clearTimeout(conto);
-  }, [avviso, guasto]);
 
   const testo =
     avviso === null
@@ -1345,20 +1348,26 @@ function AvvisoDiPassaggio({
       ? fidatiCheOspitano(stato).find((f) => f.nome === avviso.nome)
       : undefined;
 
+  // Quanto resta lo decide la riga: una conferma breve, un guasto sei
+  // secondi (e poi in Attività), «Entra nella sessione» il tempo di un gesto.
+  const tono = guasto ? "errore" : "neutro";
   return (
     <>
-      {/* Il guasto parla da sé, `alert` sul riquadro come la fascia d'errore;
-          la notizia la dice la regione sempre montata. */}
-      {parla && <Annuncio testo={guasto ? null : testo} />}
+      {/* Il guasto nella riga parla da sé, `alert` sul riquadro come la fascia
+          d'errore; la notizia la dice la regione sempre montata. Nel pannello
+          la riga è ferma e non grida: se tocca a lei, parla la regione. */}
+      {parla && <Annuncio testo={guasto && !fermo ? null : testo} />}
       {avviso !== null && (
-        <Presenza parte="toast-card">
-          <div
-            className={guasto ? "errore toast-card" : "notizia toast-card"}
-            role={guasto && parla ? "alert" : undefined}
-          >
-            <Icona nome={guasto ? "i-alert" : "i-insieme"} dim={16} />
-            <span>{testo}</span>
-            {daRaggiungere !== undefined && (
+        <RigaAvviso
+          chiave="insieme-avviso"
+          identita={avviso.numero}
+          tono={tono}
+          icona={guasto ? "i-alert" : "i-insieme"}
+          testo={testo}
+          durata={durataDi({ tono, conGesto: daRaggiungere !== undefined })}
+          onVia={() => chiudiAvviso(avviso.numero)}
+          azioni={
+            daRaggiungere !== undefined && (
               <button
                 type="button"
                 className="bottone minuto primario"
@@ -1370,17 +1379,9 @@ function AvvisoDiPassaggio({
               >
                 {t("together.join")}
               </button>
-            )}
-            <button
-              type="button"
-              className="tasto icon-btn"
-              aria-label={t("common.close")}
-              onClick={() => chiudiAvviso(avviso.numero)}
-            >
-              <Icona nome="i-x" dim={14} />
-            </button>
-          </div>
-        </Presenza>
+            )
+          }
+        />
       )}
     </>
   );
@@ -1443,10 +1444,14 @@ function NotizieNelPannello({
   parla: boolean;
   onErrore: (e: unknown) => void;
 }) {
+  // L'avviso nel pannello è fermo: il suo conto lo tiene la copia nella
+  // riga, che quando lo chiude lo chiude anche qui.
   return (
     <>
       <GuastoNelPannello parla={parla} />
-      <AvvisoDiPassaggio parla={parla} onErrore={onErrore} />
+      <AvvisiFermi value={true}>
+        <AvvisoDiPassaggio parla={parla} onErrore={onErrore} />
+      </AvvisiFermi>
     </>
   );
 }

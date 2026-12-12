@@ -51,7 +51,7 @@ use rymembra_domain::nuvola::{Cambio, Servizio, VoceRemota, e_virtuale, interess
 use rymembra_domain::tempo::istante_ms;
 use rymembra_net::flusso::Sorgente;
 use rymembra_net::http::{
-    Cancello, Corpo, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, percento,
+    Cancello, Consegna, Corpo, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, percento,
 };
 use serde_json::Value;
 
@@ -755,6 +755,32 @@ impl Sorgente for DaDrive {
         quanti: u64,
         avanti: &dyn Fn() -> bool,
     ) -> Result<Pezzo, AppError> {
+        self.leggi_verso(da, quanti, avanti, &mut Consegna::raccolta())
+    }
+
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        self.leggi_verso(da, quanti, avanti, &mut Consegna::a_tratti(arriva))
+            .map(|pezzo| pezzo.totale)
+    }
+}
+
+impl DaDrive {
+    /// Il corpo di [`Sorgente::pezzo_finche`] e di [`Sorgente::pezzo_a_tratti`]:
+    /// le stesse regole — il `403` letto nel corpo, il permesso rinfrescato a
+    /// un `401` — coi byte raccolti o consegnati mentre arrivano.
+    fn leggi_verso(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        consegna: &mut Consegna<'_>,
+    ) -> Result<Pezzo, AppError> {
         // Un `403` passa da `Api::errore`, che legge il perché nel corpo: la
         // quota di scaricamento, un file che non si lascia scaricare, il
         // limite di frequenza. Il resto come ogni intervallo: un `401` resta
@@ -767,24 +793,26 @@ impl Sorgente for DaDrive {
             }
         };
         let permesso = self.api.accesso.permesso()?;
-        let esito = self.flusso.intervallo_tradotto(
+        let esito = self.flusso.intervallo_verso(
             &self.url,
             da,
             quanti,
             avanti,
             &[("authorization", &permesso.intestazione())],
-            &traduci,
+            Some(&traduci),
+            consegna,
         );
         let esito = match esito {
             Err(err) if matches!(err.code(), ErrorCode::NetHttp { status: 401, .. }) => {
                 let nuovo = self.api.accesso.rifiutato(&permesso)?;
-                self.flusso.intervallo_tradotto(
+                self.flusso.intervallo_verso(
                     &self.url,
                     da,
                     quanti,
                     avanti,
                     &[("authorization", &nuovo.intestazione())],
-                    &traduci,
+                    Some(&traduci),
+                    consegna,
                 )
             }
             altro => altro,

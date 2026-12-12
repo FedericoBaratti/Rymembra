@@ -161,7 +161,7 @@ test("al collegamento si propone di rinominare, da tutte e due le parti, col com
   assert.match(domanda, /titolo=\{t\("devices\.link\.rename\.title"\)\}/);
   assert.match(domanda, /iniziale=\{daNominare\.nome\}/);
   assert.match(domanda, /ipc\.lontanoRinomina\(daNominare\.chiave, nome\)/);
-  assert.match(DISPOSITIVI, /daNominare !== null && richiesta === null && link === null && riprova === null/);
+  assert.match(DISPOSITIVI, /\{daNominare !== null && richiesta === null && link === null && \(/);
   for (const chiave of [
     "devices.link.rename.title",
     "devices.link.rename.sub",

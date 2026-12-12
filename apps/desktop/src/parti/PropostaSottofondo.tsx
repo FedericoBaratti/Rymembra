@@ -1,8 +1,13 @@
 /**
- * La proposta del sottofondo, **una volta sola**, in una scheda nella pila
- * delle notifiche: la risposta la ricorda il nucleo (`ui.proposta.sottofondo`),
- * e chi ha già risposto — o ha già tutto acceso, o non può accendere niente —
- * non la vede mai.
+ * La proposta del sottofondo, **una volta sola**, in una finestrella: la
+ * risposta la ricorda il nucleo (`ui.proposta.sottofondo`), e chi ha già
+ * risposto — o ha già tutto acceso, o non può accendere niente — non la vede
+ * mai.
+ *
+ * Era una scheda nella pila delle notifiche, e una domanda con tre risposte
+ * stava lì in basso sopra l'elenco finché qualcuno non sceglieva. È una
+ * domanda: si fa una volta, al centro, e chi risponde torna a quel che
+ * faceva. Escape è «Più tardi».
  *
  * # Sul computer
  *
@@ -36,11 +41,10 @@
  *
  * # «Più tardi»
  *
- * Non c'è una terza **risposta**, né una X per chiuderla: lasciarla lì non è una
- * risposta, e la domanda torna al prossimo avvio finché non ne ha una. Ma una
- * scheda che copre il fondo della colonna a ogni avvio, e che non si toglie
- * senza decidere, era il difetto che il collaudo in Windows Sandbox ha trovato
- * (D5). «Più tardi» la nasconde **per questa sessione** e non la chiude per
+ * Non c'è una terza **risposta**: chiuderla non è una risposta, e la domanda
+ * torna al prossimo avvio finché non ne ha una. Ma una domanda che non si
+ * toglie senza decidere era il difetto che il collaudo in Windows Sandbox ha
+ * trovato (D5). «Più tardi» la nasconde **per questa sessione** e non la chiude per
  * sempre: il nucleo ricorda il rimando in memoria (`proposta_sottofondo_rimanda`),
  * non nel database — la sessione è quella del programma, non della pagina, che
  * con la X sul vassoio muore e rinasce — e al prossimo avvio la domanda si rifà.
@@ -62,8 +66,7 @@ import { useEffect, useState } from "react";
 import { ipc } from "../ipc";
 import { t } from "../lingue";
 import { MOBILE } from "../piattaforma";
-import { Annuncio } from "./Annuncio";
-import { Icona } from "./Icone";
+import { Dialogo } from "../Dialogo";
 
 export function PropostaSottofondo({
   pronta,
@@ -146,44 +149,45 @@ export function PropostaSottofondo({
 
   const visibile = pronta && daFare;
   const frase = t(MOBILE ? "background.proposal.phone.text" : "background.proposal.desktop.text");
+  if (!visibile) return null;
+  // La finestrella si dice da sé, col titolo e la domanda: niente regione a
+  // parte. Il fuoco parte da «Più tardi», che non accende né spegne niente.
   return (
-    <>
-      <Annuncio testo={visibile ? frase : null} />
-      {visibile && (
-        <div className="notizia toast-card proposta-sottofondo" role="group" aria-label={frase}>
-          <Icona nome={MOBILE ? "i-telefono" : "i-computer"} dim={16} />
-          <span>{frase}</span>
-          {/* I tasti sotto la frase: tre accanto a una frase lunga la
-              stringerebbero a una colonna di parole (`.proposta-sottofondo`). */}
-          <div className="tasti-proposta">
-            <button
-              type="button"
-              className="bottone minuto btn-ghost"
-              disabled={rispondendo}
-              onClick={() => risponde(true)}
-            >
-              {t(MOBILE ? "background.proposal.phone.yes" : "background.proposal.desktop.yes")}
-            </button>
-            <button
-              type="button"
-              className="bottone minuto btn-ghost"
-              disabled={rispondendo}
-              onClick={() => risponde(false)}
-            >
-              {t(MOBILE ? "background.proposal.phone.no" : "background.proposal.desktop.no")}
-            </button>
-            <button
-              type="button"
-              className="bottone minuto btn-ghost"
-              title={t("background.proposal.later.hint")}
-              disabled={rispondendo}
-              onClick={rimanda}
-            >
-              {t("background.proposal.later")}
-            </button>
-          </div>
-        </div>
-      )}
-    </>
+    <Dialogo
+      titolo={t(MOBILE ? "background.proposal.phone.title" : "background.proposal.desktop.title")}
+      descrizione={frase}
+      classe="finestrella stretta glass-modal"
+      occupato={rispondendo}
+      onChiudi={rimanda}
+    >
+      <div className="tasti-finestrella">
+        <button
+          type="button"
+          className="bottone"
+          title={t("background.proposal.later.hint")}
+          disabled={rispondendo}
+          onClick={rimanda}
+          data-fuoco-iniziale
+        >
+          {t("background.proposal.later")}
+        </button>
+        <button
+          type="button"
+          className="bottone"
+          disabled={rispondendo}
+          onClick={() => risponde(false)}
+        >
+          {t(MOBILE ? "background.proposal.phone.no" : "background.proposal.desktop.no")}
+        </button>
+        <button
+          type="button"
+          className="bottone primario"
+          disabled={rispondendo}
+          onClick={() => risponde(true)}
+        >
+          {t(MOBILE ? "background.proposal.phone.yes" : "background.proposal.desktop.yes")}
+        </button>
+      </div>
+    </Dialogo>
   );
 }

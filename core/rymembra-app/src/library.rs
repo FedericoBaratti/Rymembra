@@ -140,6 +140,7 @@ pub mod condivisa;
 mod identificativi;
 mod immagini;
 mod interrogazioni;
+mod raggruppata;
 mod righe;
 mod scansione;
 
@@ -164,15 +165,20 @@ pub use interrogazioni::{
     origine_dell_album, read_formato, read_summary, recently_added_albums, search, search_count,
     summaries_by_id, trascurati,
 };
+pub use raggruppata::{
+    ArtistaTrovato, Genere, Principale, RicercaRaggruppata, brani_del_genere, generi,
+    id_del_genere, ricerca_raggruppata,
+};
 pub use righe::{
     Cancellazione, TrackRow, applica_rimozioni, cancella_brani, known_tracks, read_track,
     riassumi_rimozioni, rileggi_tutti_i_tag,
 };
 pub use scansione::{Deposito, plan};
 
+pub(crate) use aggregati::ARTISTA_EFFETTIVO;
 pub(crate) use interrogazioni::{COLONNE_BRANO, track_from_row};
 
-use aggregati::{ARTISTA_EFFETTIVO, PEZZO, aggregati_in_regola, conta_aggregati, segnaposti};
+use aggregati::{PEZZO, aggregati_in_regola, conta_aggregati, segnaposti};
 use camminata::{cammina_con, cartella_che_contiene};
 use immagini::{
     FoglioLetto, FoglioRicordato, aggiorna_le_memorie, chiavi_dei_fogli, fogli_con_brani,

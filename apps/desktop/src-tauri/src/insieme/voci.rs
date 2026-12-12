@@ -220,6 +220,28 @@ impl Servite {
         self.voci.get(&uid).map(|s| &s.voce)
     }
 
+    /// Il file di questo PC di una voce descritta, da copiare in versione
+    /// leggera per chi segue via internet: solo un file intero, non un pezzo
+    /// d'immagine CD, e solo di una voce di questo PC.
+    #[must_use]
+    pub fn da_copiare(&self, uid: u64) -> Option<FileServito> {
+        let servita = self.voci.get(&uid)?;
+        let intero = matches!(
+            &servita.voce.sorgente,
+            SorgenteSulFilo::File { segmento: None, .. }
+        );
+        if servita.di != 0 || !intero {
+            return None;
+        }
+        let chiave = servita.file.as_ref()?;
+        Some(FileServito {
+            percorso: chiave.percorso.clone(),
+            dimensione: chiave.dimensione,
+            modificato_ms: chiave.modificato_ms,
+            brano: Some(servita.track_id?),
+        })
+    }
+
     /// Descrive una voce nuova e dice quali gettoni dare. Una voce che non si
     /// può mandare — niente file e niente riferimento, o un riferimento oltre
     /// il tetto — non si descrive: resta fuori dallo stato, e il diario lo
@@ -263,6 +285,10 @@ impl Servite {
                                 percorso: chiave.percorso.clone(),
                                 dimensione: chiave.dimensione,
                                 modificato_ms: chiave.modificato_ms,
+                                // Per la copia leggera. Di un'immagine CD la
+                                // riga è una traccia sola, e la copia non si fa
+                                // (`lontano::servizio::leggera::si_fa`).
+                                brano: Some(brano.track_id),
                             },
                         ));
                         // Un file nuovo: il suo descrittore, se non lo si ha
@@ -791,7 +817,7 @@ pub fn voce_da_filo(
     v: &VoceSulFilo,
     proprietario: Option<String>,
     copertina: bool,
-    apri: &dyn Fn(Gettone) -> ApriInRete,
+    apri: &dyn Fn(Gettone, bool) -> ApriInRete,
 ) -> Voce {
     let apertura = match &v.sorgente {
         SorgenteSulFilo::File {
@@ -800,7 +826,9 @@ pub fn voce_da_filo(
             segmento,
             ..
         } => Apertura::Rete {
-            apri: apri(*gettone),
+            // La copia leggera solo per un file intero: un pezzo d'immagine CD
+            // si suona dall'immagine, ai suoi millisecondi.
+            apri: apri(*gettone, segmento.is_none()),
             estensione: estensione.clone(),
             segmento: segmento.map(|s| (s.inizio_ms, s.fine_ms)),
             immagine: segmento.map(|_| format!("insieme-{}", gettone.impronta())),
@@ -813,8 +841,9 @@ pub fn voce_da_filo(
         // nuovo: la voce resta in coda, col suo titolo, e aprirla dice
         // `playback.sourceUnavailable` come un riferimento che non porta a
         // niente. Non la si scarta: lo specchio deve avere le stesse posizioni
-        // della coda dell'host.
-        SorgenteSulFilo::Sconosciuta => Apertura::Catalogo {
+        // della coda dell'host. Un brano «di chi ospita» non arriva mai in
+        // uno stato (lo scarta `Messaggio::valida`): se arrivasse, lo stesso.
+        SorgenteSulFilo::DiChiOspita { .. } | SorgenteSulFilo::Sconosciuta => Apertura::Catalogo {
             riferimento: String::new(),
         },
     };
@@ -1078,6 +1107,28 @@ mod prove {
     }
 
     #[test]
+    fn si_copia_in_anticipo_solo_un_file_intero_di_questo_pc() {
+        let mut servite = Servite::default();
+        let mut nuovo = generatore();
+        servite
+            .aggiungi(1, &brano(7, r"C:\m\intero.flac", None), &mut nuovo)
+            .unwrap();
+        servite
+            .aggiungi(
+                2,
+                &brano(8, r"C:\m\immagine.flac", Some((0, Some(1_000)))),
+                &mut nuovo,
+            )
+            .unwrap();
+        let file = servite.da_copiare(1).expect("un file intero");
+        assert_eq!(file.brano, Some(7));
+        assert_eq!(file.percorso, PathBuf::from(r"C:\m\intero.flac"));
+        assert_eq!((file.dimensione, file.modificato_ms), (1_000, 5));
+        assert_eq!(servite.da_copiare(2), None, "un pezzo d'immagine CD");
+        assert_eq!(servite.da_copiare(3), None, "una voce che non c'è");
+    }
+
+    #[test]
     fn le_voci_di_un_immagine_cd_condividono_un_gettone_solo() {
         let mut servite = Servite::default();
         let mut nuovo = generatore();
@@ -1106,7 +1157,9 @@ mod prove {
         assert!(secondi.is_empty(), "{secondi:?}");
         let gettone = |uid| match &servite.voce(uid).unwrap().sorgente {
             SorgenteSulFilo::File { gettone, .. } => *gettone,
-            SorgenteSulFilo::Catalogo { .. } | SorgenteSulFilo::Sconosciuta => panic!(),
+            SorgenteSulFilo::Catalogo { .. }
+            | SorgenteSulFilo::DiChiOspita { .. }
+            | SorgenteSulFilo::Sconosciuta => panic!(),
         };
         assert_eq!(gettone(1), gettone(2));
         // Tolta una delle due, il gettone resta; tolte tutte e due, si revoca.
@@ -1305,7 +1358,7 @@ mod prove {
             },
         ];
         let aperte = std::cell::Cell::new(0);
-        let apri = |_g: Gettone| -> ApriInRete {
+        let apri = |_g: Gettone, _copia: bool| -> ApriInRete {
             aperte.set(aperte.get() + 1);
             Arc::new(|| {
                 Err(AppError::new(
@@ -1364,7 +1417,8 @@ mod prove {
             },
             None,
         );
-        let apri = |_g: Gettone| -> ApriInRete { panic!("niente rete per un catalogo") };
+        let apri =
+            |_g: Gettone, _copia: bool| -> ApriInRete { panic!("niente rete per un catalogo") };
         let voce = voce_da_filo(&v, None, true, &apri);
         assert!(
             matches!(&voce.apertura, Apertura::Catalogo { riferimento } if riferimento == "archive:gd77/t01")

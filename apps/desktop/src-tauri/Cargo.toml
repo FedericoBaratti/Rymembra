@@ -107,6 +107,11 @@ rymembra-catalogo = { path = "../../../core/rymembra-catalogo" }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
+# Gli eventi del collegamento (iroh, `iroh::_events::*`) nel diario delle build
+# di prova: vedi `sonda/collegamento.rs`. Un ascoltatore scritto a mano sopra
+# `tracing`, che nell'albero c'è già per iroh e tauri: nessun pacchetto nuovo
+# nel `Cargo.lock`. Senza le macro, che lì non servono.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # Senza `protocol-asset`: le copertine passano da uno schema nostro, che accetta
 # un'impronta e non un percorso. Il protocollo generale servirebbe file
 # arbitrari dietro una lista di cartelle permesse — più superficie, per una cosa
@@ -319,6 +324,12 @@ minisign-verify = "0.3"
 jamendo = ["rymembra-catalogo/jamendo"]
 
 [dev-dependencies]
+# Il banco di prova dello streaming (`riproduzione/banco.rs`): la linea finta di
+# `rymembra-net` e il motore senza scheda audio di `rymembra-play`. Sono gli
+# stessi due crate di sopra con una feature in più, accesa solo qui: nessuna
+# build dell'applicazione la porta dentro.
+rymembra-net = { path = "../../../core/rymembra-net", features = ["banco"] }
+rymembra-play = { path = "../../../core/rymembra-play", features = ["banco"] }
 # Installare una skin scrive un file: provarlo vuol dire una cartella vera che
 # sparisce da sé. La stessa versione di `rymembra-app` e `rymembra-play`.
 tempfile = "3"

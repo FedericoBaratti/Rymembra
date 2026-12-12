@@ -218,6 +218,114 @@ pub async fn telefono_apri_documento(tipi: Vec<String>) -> Esito<Option<String>>
     }
 }
 
+/// Quanto si tiene di un testo da condividere: la riga «Titolo – Artista ·
+/// Album», con margine. Il resto si taglia: la finestra non manda romanzi alle
+/// altre app.
+const TESTO_DA_CONDIVIDERE: usize = 2_000;
+
+/// Quanto si tiene del titolo del foglio di condivisione: una parola o due.
+const TITOLO_DEL_FOGLIO: usize = 100;
+
+/// Le prime `quanti` lettere di `testo`.
+fn tagliato(testo: &str, quanti: usize) -> String {
+    testo.chars().take(quanti).collect()
+}
+
+/// Apre il foglio di condivisione di Android su un testo: la riga di un brano
+/// o di un disco (`condividi.ts`). `titolo` è quello del foglio. Non aspetta
+/// chi sceglie l'app.
+///
+/// # Errori
+///
+/// `internal.unexpected` se il ponte non risponde; `internal.aborted` fuori da
+/// Android.
+#[tauri::command]
+pub async fn condividi_testo(testo: String, titolo: String) -> Esito<()> {
+    let testo = tagliato(&testo, TESTO_DA_CONDIVIDERE);
+    let titolo = tagliato(&titolo, TITOLO_DEL_FOGLIO);
+    #[cfg(target_os = "android")]
+    return in_attesa("condivisione di un testo", move || {
+        rymembra_android::sistema::condividi_testo(&testo, &titolo)
+    })
+    .await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (testo, titolo);
+        solo_su_android()
+    }
+}
+
+/// Condivide il **file** di un brano: una copia in `cache/condivisi`, la sola
+/// cartella da cui il `FileProvider` concede un brano (`res/xml/file_paths.xml`),
+/// e il foglio di condivisione di Android. Una copia alla volta: quella di
+/// prima se ne va. Il diario dice solo quanti byte.
+///
+/// Quali brani: [`crate::comandi::file_da_condividere`] — un file di qui,
+/// tutto suo.
+///
+/// # Errori
+///
+/// Quelli di `file_da_condividere`; `internal.aborted` se la copia non riesce o
+/// fuori da Android; `internal.unexpected` se il ponte non risponde.
+#[tauri::command]
+pub async fn condividi_brano(app: tauri::AppHandle, id: i64, titolo: String) -> Esito<()> {
+    let titolo = tagliato(&titolo, TITOLO_DEL_FOGLIO);
+    #[cfg(target_os = "android")]
+    {
+        let percorso =
+            crate::disparte::leggi_la_libreria(app, "condivisione di un brano", move |libreria| {
+                crate::comandi::file_da_condividere(&libreria.connection, id)
+            })
+            .await
+            .map_err(errore)?;
+        crate::disparte::in_disparte("condivisione di un brano", move || {
+            copia_e_condividi(&percorso, &titolo)
+        })
+        .await
+        .map_err(errore)?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, id, titolo);
+        solo_su_android()
+    }
+}
+
+/// La copia in `cache/condivisi` e il foglio di condivisione: vedi
+/// [`condividi_brano`].
+///
+/// Nessun percorso nella causa, che arriva al diario: la copia porta il nome
+/// del file, cioè spesso titolo e artista. Per questo le cause del ponte sono
+/// frasi fisse e non il suo messaggio — quello del `FileProvider`, per dire,
+/// cita il percorso intero — e quelle del disco sono solo il tipo del guasto.
+#[cfg(target_os = "android")]
+fn copia_e_condividi(percorso: &str, titolo: &str) -> Esito<()> {
+    use std::fs;
+    let rotto = |causa: String| {
+        errore(
+            AppError::new(ErrorCode::InternalAborted {
+                what: Some("condivisione di un brano".to_owned()),
+            })
+            .with_cause(causa),
+        )
+    };
+    let cartella = rymembra_android::sistema::cartella_cache()
+        .map_err(|_| rotto("la cartella della cache non risponde".to_owned()))?
+        .join("condivisi");
+    // Una copia alla volta: chi ha ricevuto la precedente l'ha già letta, o
+    // l'ha persa con lo scorrere della cache.
+    let _ = fs::remove_dir_all(&cartella);
+    fs::create_dir_all(&cartella).map_err(|err| rotto(err.kind().to_string()))?;
+    let nome = std::path::Path::new(percorso)
+        .file_name()
+        .ok_or_else(|| rotto("il brano non ha un nome di file".to_owned()))?;
+    let copia = cartella.join(nome);
+    let byte = fs::copy(percorso, &copia).map_err(|err| rotto(err.kind().to_string()))?;
+    crate::nota!("[condividi] la copia di un brano: {byte} byte");
+    rymembra_android::sistema::condividi(&copia, crate::comandi::tipo_audio(percorso), titolo)
+        .map_err(|_| rotto("il foglio di condivisione non si apre".to_owned()))
+}
+
 /// Fa scegliere dove salvare, e ci copia `sorgente` — un file che il nucleo ha
 /// appena scritto dove dice [`telefono_file_temporaneo`]. Torna `false` se chi
 /// guarda ha annullato. La copia nella cache si toglie comunque.
@@ -454,6 +562,40 @@ pub async fn telefono_barre(chiaro: bool) -> Esito<()> {
     }
 }
 
+/// La pagina si vede? Lo dice lei: al montaggio e a ogni `visibilitychange`
+/// (`telefono_in_vista`). Parte da sì, e torna sì quando nasce una finestra
+/// ([`pagina_nuova`]): una WebView nuova nasce visibile senza che nessun
+/// `visibilitychange` lo dica, e un «no» lasciato da quella di prima — morta
+/// con la sua attività — fermerebbe la barra di quella nuova.
+static PAGINA_IN_VISTA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// La pagina dice se si vede.
+///
+/// # Perché
+///
+/// L'orologio del lettore manda la posizione alla pagina quattro volte al
+/// secondo, e ogni colpo è uno script valutato sul filo principale di Android:
+/// a schermo spento, per tutto un ascolto, quattro risvegli al secondo per
+/// una barra che nessuno guarda. Sul telefono l'orologio la manda solo alla
+/// pagina in vista — vedi [`pagina_in_vista`]. Sul computer la si registra e
+/// basta.
+#[tauri::command]
+pub fn telefono_in_vista(vista: bool) {
+    PAGINA_IN_VISTA.store(vista, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sul telefono: la pagina si vede? Sul computer sempre sì — ci possono essere
+/// più finestre, e il consumo che questa domanda toglie è del telefono.
+pub fn pagina_in_vista() -> bool {
+    cfg!(desktop) || PAGINA_IN_VISTA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// È nata una finestra, o la pagina ha detto `pronto`: si vede. Vedi
+/// [`PAGINA_IN_VISTA`].
+pub fn pagina_nuova() {
+    PAGINA_IN_VISTA.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Manda l'app in secondo piano, come il tasto Home: la musica continua.
 ///
 /// # Errori
@@ -590,6 +732,7 @@ pub fn crea_la_finestra(app: &tauri::AppHandle) -> tauri::Result<()> {
     let Some(configurazione) = app.config().app.windows.first() else {
         return Ok(());
     };
+    pagina_nuova();
     tauri::WebviewWindowBuilder::from_config(app, configurazione)?
         .on_permission_request(|_, tipo| risposta_ai_permessi(&tipo))
         .build()
@@ -778,6 +921,77 @@ pub fn installa_l_uscita_audio() {
                 integrata: uscita.integrata,
             })
     });
+}
+
+/// La scorciatoia dell'icona toccata e non ancora presa dalla finestra. Una
+/// sola: due tocchi di fila, vince l'ultimo — è dove si voleva andare.
+static SCORCIATOIA: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Più lunga di così una voce non la scrive Rymembra (`tipo:chiave`, con la
+/// chiave al più di `raccolta::CHIAVE_MASSIMA`).
+#[cfg(target_os = "android")]
+const VOCE_MASSIMA: usize = 4096;
+
+/// Una scorciatoia dell'icona è stata toccata: la si tiene per la finestra —
+/// che a freddo non c'è ancora — e la si avvisa. La prende
+/// [`telefono_scorciatoia_in_attesa`].
+#[cfg(target_os = "android")]
+pub fn scorciatoia_arrivata(app: &crate::nucleo::Nucleo, voce: String) {
+    if voce.len() > VOCE_MASSIMA {
+        crate::nota!(
+            "[telefono] una scorciatoia troppo lunga ({} byte): la si scarta",
+            voce.len()
+        );
+        return;
+    }
+    *SCORCIATOIA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(voce);
+    app.emetti("telefono:apri", 0_usize);
+}
+
+/// La scorciatoia dell'icona in attesa, se c'è. Una volta sola.
+#[tauri::command]
+pub async fn telefono_scorciatoia_in_attesa() -> Esito<Option<String>> {
+    Ok(SCORCIATOIA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take())
+}
+
+/// Rifà le scorciatoie dell'icona dai contesti ascoltati, se sono cambiate da
+/// quelle date ad Android l'ultima volta: le chiamate ad Android sono contate.
+/// Il diario dice solo quante sono.
+#[cfg(target_os = "android")]
+pub fn rifai_le_scorciatoie(stato: &crate::stato::Stato) {
+    use rymembra_android::sistema::Scorciatoia;
+    static ULTIME: std::sync::Mutex<Option<Vec<Scorciatoia>>> = std::sync::Mutex::new(None);
+    let Ok(contesti) = crate::stato::con_libreria(stato, |libreria| {
+        rymembra_app::raccolta::per_le_scorciatoie(&libreria.connection)
+    }) else {
+        return;
+    };
+    let voci: Vec<Scorciatoia> = contesti
+        .into_iter()
+        .map(|contesto| Scorciatoia {
+            voce: format!("{}:{}", contesto.tipo, contesto.chiave),
+            nome: contesto.titolo.unwrap_or_else(|| contesto.chiave.clone()),
+            tipo: contesto.tipo,
+        })
+        .collect();
+    let mut ultime = ULTIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ultime.as_ref() == Some(&voci) {
+        return;
+    }
+    match rymembra_android::sistema::scorciatoie(&voci) {
+        Ok(()) => *ultime = Some(voci),
+        Err(_) => crate::nota!(
+            "[telefono] le scorciatoie dell'icona ({}) non si rifanno",
+            voci.len()
+        ),
+    }
 }
 
 #[cfg(test)]

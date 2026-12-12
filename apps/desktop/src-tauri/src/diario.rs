@@ -44,6 +44,10 @@
 //! `%LOCALAPPDATA%` e `%USERPROFILE%` — le stesse parole che si scriverebbero
 //! in una segnalazione, e che dicono ancora **dove** senza dire **chi**.
 //!
+//! Le build di prova scrivono qualcosa in più — una riga di salute al minuto e
+//! gli eventi del collegamento —, con regole loro sugli indirizzi: vedi
+//! `sonda`, che in rilascio non c'è.
+//!
 //! # La rotazione, e perché tre file
 //!
 //! Un diario che cresce all'infinito è un difetto suo: due anni di avvii sono

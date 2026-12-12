@@ -256,6 +256,30 @@ pub const CHIAVE_NOVITA_VISTA: &str = "ui.novita.vista";
 /// senza farne una lista che cresce per sempre.
 pub const MASSIMO_CARTELLE_APERTE: usize = 200;
 
+/// Come si guarda la libreria del telefono: il filtro, l'ordine, la vista a
+/// lista o a griglia.
+///
+/// JSON opaco, come le scorciatoie: i nomi dei filtri e degli ordini sono
+/// della finestra. Resta su questa macchina (fuori dal profilo, che porta solo
+/// le chiavi del suo elenco): è il modo di guardare **questo** schermo.
+pub const CHIAVE_RACCOLTA: &str = "ui.raccolta";
+
+/// Quanto può pesare [`CHIAVE_RACCOLTA`]: quattro chilobyte, dieci volte quel
+/// che serve.
+const RACCOLTA_UI_MASSIMA: usize = 4 * 1024;
+
+/// Le ultime ricerche della scheda Cerca, dalla più recente.
+///
+/// Restano su questa macchina, come la cronologia: quel che si è cercato qui
+/// non va a finire in un profilo portato altrove.
+pub const CHIAVE_RICERCHE_RECENTI: &str = "ui.ricerche.recenti";
+
+/// Quante ricerche recenti si ricordano: venti.
+pub const RICERCHE_RECENTI_MASSIME: usize = 20;
+
+/// Quanto può essere lunga una ricerca ricordata, in caratteri.
+const RICERCA_RICORDATA_MASSIMA: usize = 200;
+
 /// Le tre scelte del tema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tema {
@@ -828,6 +852,85 @@ pub fn imposta_proposta_sottofondo(
     settings::write(connection, CHIAVE_PROPOSTA_SOTTOFONDO, riga)
 }
 
+/// Come si guarda la libreria del telefono, o `None` se mai scelto.
+///
+/// # Errori
+///
+/// `db.queryFailed`.
+pub fn raccolta_ui(connection: &Connection) -> Result<Option<String>, AppError> {
+    settings::read(connection, CHIAVE_RACCOLTA)
+}
+
+/// Scrive come si guarda la libreria del telefono.
+///
+/// # Errori
+///
+/// `settings.corrupt` se il testo non è un oggetto JSON o supera quattro
+/// chilobyte; `db.queryFailed` per il resto.
+pub fn imposta_raccolta_ui(connection: &Connection, json: &str) -> Result<(), AppError> {
+    let json = json.trim();
+    let oggetto = serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .filter(serde_json::Value::is_object);
+    if oggetto.is_none() || json.len() > RACCOLTA_UI_MASSIMA {
+        return Err(AppError::new(ErrorCode::SettingsCorrupt {
+            quarantined_as: None,
+        })
+        .with_cause("la vista della libreria non è un oggetto JSON nei limiti"));
+    }
+    settings::write(connection, CHIAVE_RACCOLTA, json)
+}
+
+/// Le ricerche recenti, dalla più recente. Un valore illeggibile vale «nessuna».
+///
+/// # Errori
+///
+/// `db.queryFailed`.
+pub fn ricerche_recenti(connection: &Connection) -> Result<Vec<String>, AppError> {
+    Ok(settings::read(connection, CHIAVE_RICERCHE_RECENTI)?
+        .and_then(|testo| serde_json::from_str::<Vec<String>>(&testo).ok())
+        .map(|voci| ripulisci_le_ricerche(&voci))
+        .unwrap_or_default())
+}
+
+/// Scrive le ricerche recenti, nell'ordine dato: ripulite, senza doppioni
+/// (maiuscole a parte), al più [`RICERCHE_RECENTI_MASSIME`]. Un elenco vuoto
+/// le cancella.
+///
+/// # Errori
+///
+/// `db.queryFailed`.
+pub fn imposta_ricerche_recenti(connection: &Connection, voci: &[String]) -> Result<(), AppError> {
+    let voci = ripulisci_le_ricerche(voci);
+    if voci.is_empty() {
+        settings::forget(connection, CHIAVE_RICERCHE_RECENTI)?;
+        return Ok(());
+    }
+    let json = serde_json::to_string(&voci).map_err(|err| {
+        AppError::new(ErrorCode::SettingsCorrupt {
+            quarantined_as: None,
+        })
+        .with_cause(err.to_string())
+    })?;
+    settings::write(connection, CHIAVE_RICERCHE_RECENTI, &json)
+}
+
+/// Le ricerche come si tengono: senza spazi intorno, non vuote, tagliate a
+/// [`RICERCA_RICORDATA_MASSIMA`] caratteri, la prima di ogni doppione.
+fn ripulisci_le_ricerche(voci: &[String]) -> Vec<String> {
+    let mut viste = std::collections::HashSet::new();
+    voci.iter()
+        .map(|voce| {
+            voce.trim()
+                .chars()
+                .take(RICERCA_RICORDATA_MASSIMA)
+                .collect::<String>()
+        })
+        .filter(|voce| !voce.is_empty())
+        .filter(|voce| viste.insert(voce.to_lowercase()))
+        .take(RICERCHE_RECENTI_MASSIME)
+        .collect()
+}
 #[cfg(test)]
 mod prove {
     use super::*;
@@ -1334,5 +1437,32 @@ mod prove {
             "si toglie la riga invece di scrivere una stringa vuota"
         );
         assert_eq!(giro_visto(&c), Ok(None));
+    }
+
+    #[test]
+    fn le_ricerche_recenti_si_ripuliscono_e_si_tengono_venti() {
+        let c = crate::db::open_in_memory().expect("database").connection;
+        let mut voci = vec![" Queen ".to_owned(), "queen".to_owned(), String::new()];
+        voci.extend((0..30).map(|i| format!("ricerca {i}")));
+        imposta_ricerche_recenti(&c, &voci).expect("scrittura");
+        let lette = ricerche_recenti(&c).expect("lettura");
+        assert_eq!(lette.len(), RICERCHE_RECENTI_MASSIME);
+        assert_eq!(lette[0], "Queen");
+        assert_eq!(lette[1], "ricerca 0");
+        imposta_ricerche_recenti(&c, &[]).expect("svuota");
+        assert!(ricerche_recenti(&c).expect("lettura").is_empty());
+    }
+
+    #[test]
+    fn la_vista_della_libreria_e_un_oggetto_json() {
+        let c = crate::db::open_in_memory().expect("database").connection;
+        assert_eq!(raccolta_ui(&c), Ok(None));
+        imposta_raccolta_ui(&c, r#"{"vista":"griglia"}"#).expect("scrittura");
+        assert_eq!(
+            raccolta_ui(&c),
+            Ok(Some(r#"{"vista":"griglia"}"#.to_owned()))
+        );
+        assert!(imposta_raccolta_ui(&c, "[1]").is_err());
+        assert!(imposta_raccolta_ui(&c, "non json").is_err());
     }
 }

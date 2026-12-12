@@ -82,6 +82,9 @@
 mod coda;
 mod fili;
 mod flusso;
+// Visibile nel crate: chi apre un brano di un altro dispositivo
+// (`lontano::sfoglia`) ci lascia come chiedere la strada.
+pub(crate) mod misure;
 pub(crate) use flusso::sorgente_dal_cloud;
 pub mod insieme;
 mod ospiti;
@@ -89,6 +92,7 @@ mod riapertura;
 mod ripiego;
 mod seguito;
 mod suono;
+pub(crate) mod tampone;
 mod uscite;
 
 // Perché i sottomoduli si riesportano qui.
@@ -125,7 +129,9 @@ use crate::stato::{Stato, adesso_ms, con_libreria, con_libreria_entro};
 
 use crate::insieme::{Gesto, Instradato, VociCreate};
 
-use self::coda::{gesto_di_coda, gesto_di_coda_saltando, ricorda_coda_di_prima, salva_coda};
+use self::coda::{
+    gesto_di_coda, gesto_di_coda_da, gesto_di_coda_saltando, ricorda_coda_di_prima, salva_coda,
+};
 use self::fili::prepara_prossimo;
 use self::flusso::{apri_flusso, riferimento_di, sorgente_da_flusso};
 use self::ospiti::Chi;
@@ -363,6 +369,11 @@ pub struct StatoRiproduzione {
     pub durata_ms: u64,
     /// Lo shuffle è acceso.
     pub shuffle: bool,
+    /// Il mono: tutti i canali uguali, la loro media.
+    pub mono: bool,
+    /// Smart Shuffle è acceso: lo shuffle, con dei brani proposti in mezzo.
+    /// Con `shuffle` acceso, sempre.
+    pub smart: bool,
     /// Come si ripete: `off`, `one`, `all`.
     pub ripeti: String,
     /// Il volume, da 0 a 1.
@@ -398,6 +409,18 @@ pub struct StatoRiproduzione {
     pub versione_coda: u64,
     /// Dove siamo dentro la coda.
     pub posizione_coda: Option<usize>,
+    /// Le parti della coda: «In coda», i proposti, l'autoplay, «Prossimi da».
+    pub parti: PartiDellaCoda,
+    /// La rete ha fermato il brano e lo si sta riprovando da soli: vedi
+    /// `riapertura::riprendi_da_sola`. Per la sessione di Android, che mentre
+    /// aspetta dice «in caricamento» e non «fermo»; la finestra ha già la
+    /// fascia con «Riprova», e non lo riceve.
+    #[serde(skip)]
+    #[cfg_attr(
+        not(target_os = "android"),
+        expect(dead_code, reason = "la legge la sessione di Android")
+    )]
+    pub in_attesa_della_rete: bool,
     /// L'equalizzatore è acceso.
     pub eq_attivo: bool,
     /// La curva dell'equalizzatore, in decibel per banda.
@@ -423,8 +446,14 @@ pub struct StatoRiproduzione {
     /// orologi sono lo stesso solo finché nessuno cambia fuso mentre la musica
     /// suona.
     pub spegnimento_ms: Option<i64>,
-    /// A coda finita si continua da soli.
+    /// A coda finita si continua da soli: la **preferenza**, quella che
+    /// l'interruttore mostra.
     pub autoplay: bool,
+    /// A coda finita si continua da soli **adesso**: la preferenza, meno quel
+    /// che la spegne per un po' — una sessione di «Ascolta insieme», il timer
+    /// «alla fine di questo brano». È quel che decide se sull'ultimo brano la
+    /// notifica, l'auto e le cuffie hanno un «Avanti» (`media::android`).
+    pub continua_da_solo: bool,
     /// Quanto si sovrappongono due brani, in secondi. `0` è spenta.
     ///
     /// In secondi e non in millisecondi perché è così che si sceglie: il
@@ -519,6 +548,27 @@ pub struct StatoRiproduzione {
     pub insieme: Option<crate::insieme::InsiemeNelLettore>,
 }
 
+/// Le parti della coda, come la finestra le disegna: vedi «Due parti» in
+/// `rymembra_domain::queue`.
+///
+/// Posizioni e non un'origine per brano: la coda viaggia solo quando cambia
+/// (`coda_in_pagina`), mentre questo viaggia a ogni stato, e un'origine per
+/// ognuno dei cinquantamila brani di «Tutti» sarebbe la coda intera spedita di
+/// nuovo. I brani che non sono del contesto sono pochi, e quelli «In coda»
+/// stanno in fila dopo il corrente: basta il loro numero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartiDellaCoda {
+    /// Quanti brani, subito dopo il corrente, l'utente ha messo in coda.
+    pub in_coda: usize,
+    /// Dove stanno, nell'ordine della coda, i brani proposti da Smart Shuffle.
+    pub consigliati: Vec<usize>,
+    /// Dove stanno i brani scelti dall'autoplay.
+    pub autoplay: Vec<usize>,
+    /// Da dove viene il resto: «Prossimi da». `None` in sessione.
+    pub contesto: Option<playback::ContestoCoda>,
+}
+
 /// Il motore audio non c'è: perché, e da quando.
 ///
 /// # Perché questo tipo esiste
@@ -611,6 +661,9 @@ pub struct Lettore {
     /// brano successivo, che gira a ogni cambio di traccia e non deve
     /// interrogare il database per sapere un bit.
     autoplay: bool,
+    /// Il mono: una copia di quel che il motore ha già, come `eq`, perché il
+    /// motore non la racconta e un motore riaperto non la sa.
+    mono: bool,
     /// Quanto dura la sovrapposizione fra due brani, in secondi.
     ///
     /// Una copia di quel che il motore ha già, come per `eq` e
@@ -641,6 +694,14 @@ pub struct Lettore {
     /// riavvii vorrebbe dire spiegare una scelta che il programma non ricorda
     /// più di aver fatto.
     motivo_prossimo: Option<(i64, &'static str)>,
+    /// Il brano dopo il quale l'autoplay ha cercato un seguito e non ha trovato
+    /// niente da suonare: la libreria è già tutta in coda, o adesso nessun
+    /// brano è raggiungibile.
+    ///
+    /// Finché quel brano è il corrente, sull'ultimo brano «Avanti» resta spento
+    /// (`continua_da_solo`): premuto, fermerebbe la musica. Si confronta col
+    /// corrente, quindi decade da solo quando il brano cambia.
+    autoplay_a_vuoto: Option<i64>,
     /// La coda che l'ultimo gesto ha sostituito, per l'«Annulla».
     ///
     /// Una sola, la più recente: l'avviso che la offre dura qualche secondo, e
@@ -648,6 +709,13 @@ pub struct Lettore {
     /// Dentro il lettore perché si scrive nello stesso istante in cui la coda
     /// cambia, con lo stesso lucchetto in mano. Vedi [`coda::coda_ripristina`].
     coda_di_prima: Option<coda::CodaDiPrima>,
+    /// Da dove viene la coda: «Prossimi da: Kind of Blue».
+    ///
+    /// `None` per una coda senza un contesto con un nome — i risultati di una
+    /// ricerca, brani accodati a mano. In sessione resta quello di prima e non
+    /// si mostra: la coda è di tutti, e quella dell'utente torna all'uscita
+    /// col suo contesto. Si conserva con la coda: vedi [`coda::scrivi_coda`].
+    contesto: Option<playback::ContestoCoda>,
     /// La coda è stata toccata a mano dopo l'ultima volta che è stata sostituita.
     ///
     /// Accodare, mettere dopo, togliere, riordinare: una coda così vale anche
@@ -2015,6 +2083,9 @@ fn brano_della_riga(
     formato: rymembra_play::FormatoUscita,
 ) -> Result<rymembra_play::BranoAperto, AppError> {
     let stato = libreria_di(app, "apertura del brano")?;
+    // Le misure di un'apertura di prima di questa voce — magari di un'altra
+    // copia — non sono di questa: vedi `misure::si_riapre`.
+    misure::si_riapre(maniglia);
     let intorno = intorno_di(app, maniglia);
     let mut scheda = con_libreria(&stato, |libreria| {
         playback::scheda_da_suonare(&libreria.connection, track_id, intorno)
@@ -2415,8 +2486,10 @@ fn su_evento(app: &Nucleo, annuncio: Annuncio) {
             // catalogo quella frase manda a controllare un NAS che non c'è:
             // qui, dove si sa quale brano era, diventa quella giusta.
             let mut err = (**err).clone();
-            if err.code().kind() == ErrorCodeKind::FsNetworkUnavailable
-                && !superato
+            // Letto prima che la frase cambi: per un flusso il codice diventa
+            // quello dell'interruzione, e la ripresa da sola vale per tutti e due.
+            let rete_caduta = err.code().kind() == ErrorCodeKind::FsNetworkUnavailable && !superato;
+            if rete_caduta
                 && let Some(track_id) = annota_ripresa_da(
                     &stato_lettore,
                     annuncio.posizione,
@@ -2426,6 +2499,12 @@ fn su_evento(app: &Nucleo, annuncio: Annuncio) {
                 && e_un_flusso(app, track_id)
             {
                 err = interruzione_di_flusso(err);
+            }
+            // La rete ha fermato un brano che suonava: si riprova da soli per
+            // dieci minuti, come Spotify. Se il segno non c'è — un guasto già
+            // superato — il filo se ne accorge e se ne va.
+            if rete_caduta {
+                riapertura::riprendi_da_sola(app);
             }
             app.emetti("riproduzione:errore", crate::errore::errore(err));
         }
@@ -2440,6 +2519,10 @@ fn su_evento(app: &Nucleo, annuncio: Annuncio) {
 /// motore la scriveva **dopo** l'annuncio: quel che si leggeva era la
 /// posizione del brano di prima, e la durata giusta la ripescava il database.
 fn iniziato(app: &Nucleo, lettore: &mut Lettore, track_id: i64, posizione: Posizione) {
+    // Il diario: si chiude il riassunto del brano in rete di prima, e comincia
+    // quello di questo se arriva dalla rete. Prima di ogni uscita anticipata:
+    // anche la voce di calibrazione chiude il brano che c'era.
+    misure::iniziato(track_id, &lettore.motore);
     // La voce di calibrazione non è in coda e non è un ascolto: la coda resta
     // sul brano che ripartirà dopo, e l'ascolto di quel brano resta fermo dov'è
     // (lo ha fermato `insieme::calibra`). Senza questa uscita, la coda — che
@@ -2570,9 +2653,21 @@ fn iniziato(app: &Nucleo, lettore: &mut Lettore, track_id: i64, posizione: Posiz
     manda_stato(app, lettore);
 }
 
+/// Spegne il timer «alla fine di questo brano», se è quello acceso: un timer a
+/// minuti resta suo.
+pub(super) fn spegni_il_timer_di_fine_brano(stato_lettore: &StatoLettore) {
+    let _ = stato_lettore.spegnimento.compare_exchange(
+        FINE_DEL_BRANO,
+        0,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// L'ultimo brano è uscito per intero: il ramo `Fermato` di [`su_evento`],
 /// con il lucchetto del lettore già in mano.
 fn fermato(app: &Nucleo, stato_lettore: &StatoLettore, lettore: &mut Lettore) {
+    misure::fermato(&lettore.motore);
     // Lo stop con cui si è usciti da una sessione: vedi
     // `Lettore::fermato_della_sessione`. Si ridisegna e basta.
     let della_sessione = std::mem::take(&mut lettore.fermato_della_sessione);
@@ -2608,12 +2703,15 @@ fn fermato(app: &Nucleo, stato_lettore: &StatoLettore, lettore: &mut Lettore) {
     // a dirlo acceso, e il giorno dopo la prima canzone si fermava di nuovo da
     // sola senza che nessuno l'avesse chiesto. Lo scambio solo se vale ancora
     // «fine del brano»: un timer a minuti acceso nel frattempo resta suo.
-    let _ = stato_lettore.spegnimento.compare_exchange(
-        FINE_DEL_BRANO,
-        0,
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    //
+    // Non se la fermata è di una rete caduta: il brano non è finito, la ripresa
+    // da sola lo riprende dal punto a metà, e il timer deve ancora fermarlo alla
+    // sua fine. Spento qui, dopo una caduta di venti secondi la musica andava
+    // avanti per sempre, con l'autoplay in fondo alla coda. Lo spegne chi lascia
+    // la ripresa (`riapertura::tenta_finche_serve`), se la musica resta ferma.
+    if !rete_caduta {
+        spegni_il_timer_di_fine_brano(stato_lettore);
+    }
     // Il corrente è finito e in canna non c'era niente perché il brano dopo
     // non si è aperto: la coda va su di lui, così la finestra mostra quale —
     // fermo, accanto all'errore — e «riproduci» riprova quello invece di
@@ -3406,6 +3504,59 @@ pub async fn formato_visibile_scegli(app: Nucleo, acceso: bool) -> Esito<bool> {
     .await
 }
 
+// ── il buffer dei brani in rete ─────────────────────────────────────────────
+
+/// Quanta musica si tiene in memoria davanti al cursore per i brani in rete:
+/// se il buffer si adatta da sé, e quanti secondi al più.
+#[tauri::command]
+pub async fn tampone_rete(app: Nucleo) -> Esito<playback::TamponeRete> {
+    crate::disparte::leggi_la_libreria(app, "buffer di rete", |libreria| {
+        playback::load_tampone_rete(&libreria.connection)
+    })
+    .await
+    .map_err(errore)
+}
+
+/// Sceglie quanta musica tenere davanti per i brani in rete. Riporta com'è
+/// rimasta: scrive, **rilegge** e restituisce quel che è scritto, come gli
+/// altri setter di questo modulo — e dentro i limiti, se il numero ne usciva.
+///
+/// Vale dal prossimo brano che si apre: quello che sta suonando tiene il
+/// buffer con cui è partito. Cambiargli le regole a metà vorrebbe dire o
+/// buttare quel che ha già in mano, o riaprirlo — e nessuna delle due cose è
+/// quel che ci si aspetta da un cursore delle impostazioni.
+///
+/// La scelta non passa dal lettore: il motore non la conosce, e la legge chi
+/// apre il brano (`tampone::di_adesso`). Per questo non serve una scheda audio
+/// perché resti scritta.
+#[tauri::command]
+pub async fn tampone_rete_scegli(
+    app: Nucleo,
+    automatico: bool,
+    massimo_s: u32,
+) -> Esito<playback::TamponeRete> {
+    crate::disparte::comanda("buffer di rete", move || {
+        let stato_app = libreria_di(&app, "buffer di rete").map_err(errore)?;
+        let rimasto = con_libreria(&stato_app, |libreria| {
+            playback::save_tampone_rete(
+                &libreria.connection,
+                playback::TamponeRete {
+                    automatico,
+                    massimo_s,
+                },
+            )?;
+            playback::load_tampone_rete(&libreria.connection)
+        })
+        .map_err(errore)?;
+        tampone::scegli(tampone::Tampone {
+            automatico: rimasto.automatico,
+            massimo_s: rimasto.massimo_s,
+        });
+        Ok(rimasto)
+    })
+    .await
+}
+
 // ── la strada dei gesti, quando c'è una sessione ────────────────────────────
 
 /// Com'è finita la strada di un gesto, per il comando che l'ha chiesta.
@@ -3537,18 +3688,15 @@ async fn col_lettore_in_fila<T: Send + 'static>(
         .await
 }
 
-/// [`col_lettore_in_disparte`], per un comando che **parte dalla finestra** e
-/// che la finestra sa far diventare una domanda: `suona`, `radio`, `riprendi`,
-/// `alterna`, `prossimo`, `precedente`, `coda_vai` — gli stessi che `ipc.ts`
-/// fa passare da `conIlSiDeiDatiMobili`.
+/// [`col_lettore_in_disparte`], per un comando che **parte dalla finestra**:
+/// `suona`, `radio`, `riprendi`, `alterna`, `prossimo`, `precedente`, `coda_vai`.
 ///
-/// Sui dati mobili con «Chiedi» un brano che esiste solo su un altro dispositivo
-/// risponde `lontano.reteAConsumo`, e la finestra chiede «Usare i dati mobili?».
-/// Ma chiede solo dai gesti che parte lei: il filo che esegue questo comando
-/// porta l'etichetta [`ConLaPagina`](crate::lontano::ConLaPagina), e ogni altro
-/// — un tasto multimediale, la notifica, Android Auto, il brano dopo, il filo
-/// che a fine brano riprova — no, e lì «Chiedi» vale «No» (S11-3). L'elenco dei
-/// comandi che la usano lo confronta con `ipc.ts` una prova.
+/// Il filo che esegue questo comando porta l'etichetta
+/// [`ConLaPagina`](crate::lontano::ConLaPagina): un brano che non si apre torna
+/// come errore al comando, e la finestra lo dice, invece di saltarlo
+/// ([`si_passa_oltre`]). Ogni altro filo — un tasto multimediale, la notifica,
+/// Android Auto, il brano dopo, il filo che a fine brano riprova — non la porta,
+/// e lì il brano si salta (S11-3).
 async fn col_lettore_chiedendo<T: Send + 'static>(
     app: Nucleo,
     nome: &'static str,
@@ -3601,6 +3749,20 @@ pub async fn suona(app: Nucleo, brani: Vec<i64>, indice: usize) -> Esito<()> {
 /// sessione crea sono quelle che si sentiranno. Vedi
 /// [`insieme::finestra_di_sessione`].
 pub fn suona_ora(app: Nucleo, stato: StatoLettore, brani: Vec<i64>, indice: usize) -> Esito<()> {
+    suona_ora_da(app, stato, brani, indice, false, 0)
+}
+
+/// [`suona_ora`], con il brano scelto che parte da `da_ms`, e fermo lì se
+/// `in_pausa`: Connect, che porta qui la musica da un altro dispositivo senza
+/// farla ripartire da capo, e senza farla suonare se di là era in pausa.
+pub fn suona_ora_da(
+    app: Nucleo,
+    stato: StatoLettore,
+    brani: Vec<i64>,
+    indice: usize,
+    in_pausa: bool,
+    da_ms: u64,
+) -> Esito<()> {
     let (brani, indice) = insieme::finestra_di_sessione(&app, brani, indice);
     let gesto = Gesto::Suona {
         ids: brani.clone(),
@@ -3609,7 +3771,7 @@ pub fn suona_ora(app: Nucleo, stato: StatoLettore, brani: Vec<i64>, indice: usiz
     let Some(voci) = voci_dalla_strada(&app, &gesto).map_err(errore)? else {
         return Ok(());
     };
-    gesto_di_coda(&app, &stato, |lettore| {
+    gesto_di_coda_da(&app, &stato, in_pausa, da_ms, |lettore| {
         // Voci o righe lo decide il lettore, e un brano scelto che non è
         // diventato una voce non tocca la coda di tutti: vedi
         // `insieme::lista_da_suonare`.
@@ -3627,10 +3789,19 @@ pub fn suona_ora(app: Nucleo, stato: StatoLettore, brani: Vec<i64>, indice: usiz
         let tenute = insieme::tenute_dal_lettore(&stato, lettore);
         lettore.coda.play_tracks(brani, indice, seme());
         lettore.coda_curata = false;
+        // Il contesto lo dice la finestra subito dopo (`contesto_ascoltato`):
+        // fino ad allora la coda nuova non ne ha uno, e quello di prima non è
+        // suo. In sessione resta quello dell'utente: vedi `Lettore::contesto`.
+        if lettore.sessione.is_none() {
+            contesto_sostituito(lettore, None);
+        }
         insieme::dimentica_le_uscite(&app, &stato, lettore, &prima, tenute);
         Ok(true)
     })
-    .map_err(errore)
+    .map_err(errore)?;
+    // Con Smart Shuffle acceso, il contesto nuovo ha i suoi proposti.
+    proponi_per_smart(&app, &stato, true);
+    Ok(())
 }
 
 /// [`radio_ora`], sul pool bloccante: vedi [`col_lettore_in_disparte`].
@@ -3662,14 +3833,18 @@ pub fn radio_ora(app: Nucleo, stato: StatoLettore, brano: i64) -> Esito<()> {
     let stato_app = libreria_di(&app, "radio").map_err(errore)?;
     // Una radio non propone la musica di un dispositivo che non risponde.
     let origine = crate::lontano::origine_che_suona(&app);
-    let coda = con_libreria(&stato_app, |libreria| {
-        rymembra_app::autoplay::radio(
+    let (coda, contesto) = con_libreria(&stato_app, |libreria| {
+        let coda = rymembra_app::autoplay::radio(
             &libreria.connection,
             brano,
             rymembra_app::autoplay::RADIO,
             adesso_ms(),
             &origine,
-        )
+        )?;
+        // «Prossimi da: Radio di …»: senza il titolo la radio parte lo stesso.
+        let contesto = rymembra_app::raccolta::contesto_della_radio(&libreria.connection, brano)
+            .unwrap_or(None);
+        Ok((coda, contesto))
     })
     .map_err(errore)?;
 
@@ -3682,9 +3857,12 @@ pub fn radio_ora(app: Nucleo, stato: StatoLettore, brano: i64) -> Esito<()> {
         chiudi_ascolto(&app, lettore);
         lettore.coda.play_tracks(brani, 0, seme());
         lettore.coda_curata = false;
+        contesto_sostituito(lettore, contesto);
         Ok(true)
     })
-    .map_err(errore)
+    .map_err(errore)?;
+    proponi_per_smart(&app, &stato, true);
+    Ok(())
 }
 
 /// Apre il brano corrente della coda e lo fa partire.
@@ -3863,9 +4041,8 @@ const SALTI_DI_FILA: u32 = 3;
 /// è la riga a non esserci più, o la voce di una sessione: si salta.
 ///
 /// Si salta anche un brano che esiste solo su un altro dispositivo e che adesso
-/// non si può aprire — `lontano.reteAConsumo` (i dati mobili non lo consentono:
-/// «No», o «Chiedi», che senza nessuno che risponda vale «No») e
-/// `lontano.irraggiungibile` (il dispositivo non risponde) —: non manca la
+/// non si può aprire — `lontano.reteAConsumo` (i dati mobili non lo consentono)
+/// e `lontano.irraggiungibile` (il dispositivo non risponde) —: non manca la
 /// sorgente intera, ma quella di **quel** brano, e quelli di qui si suonano.
 fn si_salta(err: &AppError) -> bool {
     let cartella_c_e = |percorso: &str| {
@@ -3888,9 +4065,9 @@ fn si_salta(err: &AppError) -> bool {
                 | ErrorCodeKind::FsPathInvalid
                 // Un brano che esiste solo su un altro dispositivo, e i dati mobili non
                 // lo consentono o il dispositivo non risponde: il brano dopo ha buone
-                // probabilità di essere di qui. Vale per chi non può rispondere a una
-                // domanda — a fine brano nessuno ha premuto niente —, e i
-                // `SALTI_DI_FILA` impediscono che la coda scorra via (S11-3).
+                // probabilità di essere di qui. Vale dove la finestra non c'è — a fine
+                // brano nessuno ha premuto niente —, e i `SALTI_DI_FILA` impediscono
+                // che la coda scorra via (S11-3).
                 | ErrorCodeKind::LontanoReteAConsumo
                 | ErrorCodeKind::LontanoIrraggiungibile
         ),
@@ -3959,11 +4136,10 @@ enum Fine {
 /// Un brano non si è aperto: si passa a un altro?
 ///
 /// Sì se non si apre per colpa sua ([`si_salta`]), se non si sono già saltati
-/// [`SALTI_DI_FILA`] brani di fila, e se **nessuno può rispondere** a «Usare i dati
-/// mobili?». Dalla finestra (`la_pagina_puo_chiedere`) il brano che non si apre
-/// torna come errore al comando, e la pagina chiede: saltarlo la lascerebbe senza
-/// la sua domanda. A fine brano, da un tasto, dalla notifica o da Android Auto non
-/// c'è nessuno a cui chiedere, e «Chiedi» vale «No».
+/// [`SALTI_DI_FILA`] brani di fila, e se il gesto **non parte dalla finestra**.
+/// Dalla finestra (`la_pagina_puo_chiedere`) il brano che non si apre torna come
+/// errore al comando, e la pagina lo dice. A fine brano, da un tasto, dalla
+/// notifica o da Android Auto non c'è nessuno a cui dirlo, e si passa oltre.
 fn si_passa_oltre(err: &AppError, saltati: u32, la_pagina_puo_chiedere: bool) -> bool {
     !la_pagina_puo_chiedere && saltati < SALTI_DI_FILA && si_salta(err)
 }
@@ -4070,22 +4246,23 @@ fn avvisa_del_salto(app: &Nucleo, id: i64, err: &AppError) {
 }
 
 /// [`avvia_corrente`] per un «avanti» o un «indietro»: se il brano non si apre per
-/// colpa sua e nessuno può rispondere, si passa a quello oltre invece di fermarsi.
+/// colpa sua e il gesto non parte dalla finestra, si passa a quello oltre invece di
+/// fermarsi.
 ///
 /// # Perché
 ///
 /// Un «avanti» che arriva dal sistema — il controllo media nella notifica, il
-/// tasto delle cuffie, Android Auto, il vassoio — non ha una finestra che risponda
-/// a «Usare i dati mobili?» ([`crate::lontano::sfoglia::la_pagina_puo_chiedere`]).
-/// Con «Chiedi» sui dati mobili e un brano che esiste solo su un altro dispositivo,
-/// [`avvia_corrente`] si fermava lì: il lettore in pausa a 0:00, con la fascia
-/// «sei sui dati mobili…», mentre a fine brano lo stesso brano si salta e la musica
-/// continua (S11-4, 5 prove su 5 sui due emulatori). Adesso passano dalla stessa
-/// decisione della fine brano ([`si_passa_oltre`]), con lo stesso limite di
-/// [`SALTI_DI_FILA`].
+/// tasto delle cuffie, Android Auto, il vassoio — non ha una finestra che dica che
+/// il brano non si apre ([`crate::lontano::sfoglia::la_pagina_puo_chiedere`]).
+/// Fino alla 3.3.0, sui dati mobili e con un brano che esiste solo su un altro
+/// dispositivo, [`avvia_corrente`] si fermava lì: il lettore in pausa a 0:00, con
+/// la fascia «sei sui dati mobili…», mentre a fine brano lo stesso brano si salta e
+/// la musica continua (S11-4, 5 prove su 5 sui due emulatori). Adesso passano
+/// dalla stessa decisione della fine brano ([`si_passa_oltre`]), con lo stesso
+/// limite di [`SALTI_DI_FILA`].
 ///
 /// Dalla finestra non cambia niente: il brano che non si apre torna come errore al
-/// comando, e la pagina chiede.
+/// comando, e la pagina lo dice.
 ///
 /// `gesti_prima` è quello di chi ha deciso, per **tutti** i tentativi: una pausa
 /// chiesta mentre si salta vince su ogni brano che parte dopo (vedi
@@ -4511,20 +4688,26 @@ pub fn riprendi_ora_con(app: Nucleo, stato: StatoLettore, contato: impl FnOnce()
     let Some((corrente, chiesto)) = da_aprire else {
         return Ok(());
     };
-    // Il segno salvato è di una riga della libreria: una voce di sessione non
-    // ne ha uno, e riparte dall'inizio o dal punto chiesto qui sopra.
-    let da_ms = match (chiesto, corrente.filter(|id| ospiti::e_di_libreria(*id))) {
-        (Some(ms), _) => ms,
-        (None, Some(id)) => libreria_di(&app, "segno di ripresa")
-            .and_then(|stato_app| {
-                con_libreria(&stato_app, |libreria| {
-                    playback::load_posizione(&libreria.connection, id)
-                })
-            })
-            .unwrap_or(0),
-        (None, None) => 0,
-    };
+    let da_ms = chiesto.unwrap_or_else(|| segno_di_ripresa(&app, corrente));
     avvia_corrente(&app, &stato, false, da_ms, gesti).map_err(errore)
+}
+
+/// Il segno salvato di `corrente` (`player.position`), da cui riparte un play a
+/// motore vuoto quando nessuno ha chiesto un altro punto.
+///
+/// Il segno è di una riga della libreria: una voce di sessione non ne ha uno,
+/// e riparte dall'inizio. Zero anche se la libreria non risponde.
+fn segno_di_ripresa(app: &Nucleo, corrente: Option<i64>) -> u64 {
+    let Some(id) = corrente.filter(|id| ospiti::e_di_libreria(*id)) else {
+        return 0;
+    };
+    libreria_di(app, "segno di ripresa")
+        .and_then(|stato_app| {
+            con_libreria(&stato_app, |libreria| {
+                playback::load_posizione(&libreria.connection, id)
+            })
+        })
+        .unwrap_or(0)
 }
 
 /// Alterna fra pausa e ripresa.
@@ -4601,6 +4784,11 @@ pub fn prossimo_ora(app: Nucleo, stato: StatoLettore) -> Esito<()> {
     if let Strada::Fatto = strada(&app, &Gesto::Prossimo).map_err(errore)? {
         return Ok(());
     }
+    // Sull'ultimo brano, con l'autoplay che vale, la notifica e l'auto mostrano
+    // «Avanti» (`media::android::c_e_un_dopo`): se il preparatore non ha ancora
+    // scelto, si sceglie adesso, così il salto trova un brano invece di fermare
+    // la musica. Non fa niente se un dopo c'è già.
+    coda::accoda_l_autoplay_se_serve(&app, &stato);
     gesto_di_coda_saltando(&app, &stato, Verso::Avanti, |lettore| {
         chiudi_ascolto(&app, lettore);
         match lettore.coda.advance(true) {
@@ -4820,6 +5008,48 @@ pub async fn riproduzione_stato(app: Nucleo) -> Esito<StatoRiproduzione> {
     col_lettore_in_disparte(app, "stato del lettore", riproduzione_stato_ora).await
 }
 
+/// Lo stato del lettore per chi lo guarda da fuori — Connect, da un altro
+/// dispositivo —: la fotografia di [`riproduzione_stato`], senza segnare la
+/// coda come spedita alla finestra (la finestra continua a ricevere la sua).
+/// `None` se il lettore non c'è o non si è aperto.
+///
+/// # A motore vuoto
+///
+/// Dopo un riavvio la coda c'è ma il motore non ha ancora aperto niente, e
+/// dice zero; un play invece riparte dal segno salvato. L'altro dispositivo
+/// mostrava 0:00 e «Ascolta qui» partiva dall'inizio. Qui la posizione è
+/// quella da cui ripartirebbe il play, con la regola di [`riprendi_ora_con`]:
+/// un salto chiesto a motore vuoto, poi il punto in cui una rete caduta ha
+/// fermato il brano, poi il segno salvato. Solo letti: il play li consuma.
+pub(crate) fn stato_per_fuori(app: &Nucleo) -> Option<StatoRiproduzione> {
+    let stato = app.try_state::<StatoLettore>()?;
+    let (abbozzo, a_motore_vuoto) = {
+        let guardia = prendi_il_lettore(&stato).ok()?;
+        let lettore = guardia.as_ref().ok()?;
+        let a_motore_vuoto = lettore.motore.posizione().track_id.is_none().then(|| {
+            let corrente = lettore.coda.current();
+            let a_vuoto = lettore
+                .puntina_a_vuoto
+                .filter(|(id, _)| Some(*id) == corrente)
+                .map(|(_, ms)| ms);
+            let dalla_ripresa = stato
+                .ripresa
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .filter(|ripresa| Some(ripresa.track_id) == corrente)
+                .map(|ripresa| ripresa.ms);
+            (corrente, a_vuoto.or(dalla_ripresa))
+        });
+        (abbozzo(app, lettore), a_motore_vuoto)
+    };
+    let mut fuori = completa(app, abbozzo, None);
+    if let Some((corrente, chiesto)) = a_motore_vuoto {
+        // A lucchetto del lettore lasciato: il segno sta nella libreria.
+        fuori.posizione_ms = chiesto.unwrap_or_else(|| segno_di_ripresa(app, corrente));
+    }
+    Some(fuori)
+}
+
 /// La coda del lettore, con la versione con cui il nucleo l'ha numerata.
 ///
 /// Per una finestra che ha perso l'evento `riproduzione:stato` che la portava:
@@ -4877,6 +5107,8 @@ fn riproduzione_stato_ora(app: Nucleo, stato: StatoLettore) -> Esito<StatoRiprod
             posizione_ms: 0,
             durata_ms: 0,
             shuffle: false,
+            mono: false,
+            smart: false,
             ripeti: nome_ripetizione(RepeatMode::Off).to_owned(),
             volume: Volume::default().volume,
             muto: false,
@@ -4884,11 +5116,14 @@ fn riproduzione_stato_ora(app: Nucleo, stato: StatoLettore) -> Esito<StatoRiprod
             coda_in_pagina: Some(std::sync::Arc::new(Vec::new())),
             versione_coda: 0,
             posizione_coda: None,
+            parti: PartiDellaCoda::default(),
+            in_attesa_della_rete: false,
             eq_attivo: false,
             eq_guadagni: Vec::new(),
             replaygain: nome_normalizzazione(Normalizzazione::default()).to_owned(),
             spegnimento_ms: None,
             autoplay: false,
+            continua_da_solo: false,
             dissolvenza_s: 0,
             latenza_ms: 0,
             anticipo_ms: rymembra_domain::testo::ANTICIPO_MS,
@@ -4904,5 +5139,7 @@ fn riproduzione_stato_ora(app: Nucleo, stato: StatoLettore) -> Esito<StatoRiprod
     }
 }
 
+#[cfg(test)]
+mod banco;
 #[cfg(test)]
 mod prove;

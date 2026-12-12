@@ -529,6 +529,7 @@ fn una_risposta_che_annuncia_troppi_byte_chiude_la_connessione() {
             lettura,
             totale: u64::MAX,
             byte: crate::servente::LETTURA_MASSIMA + 1,
+            leggera: false,
         });
         assert_eq!(grezzo.leggi(ATTESA), chiudo("insieme.protocollo"));
     });
@@ -576,6 +577,7 @@ fn una_lettura_su_una_connessione_nuova_che_cade_si_richiede_una_volta() {
             lettura,
             totale: 3,
             byte: 3,
+            leggera: false,
         });
         grezzo
             .cifratore
@@ -590,6 +592,53 @@ fn una_lettura_su_una_connessione_nuova_che_cade_si_richiede_una_volta() {
         .pezzo(&Gettone([1; 16]), 0, 3, None)
         .expect("richiesta su una connessione nuova");
     assert_eq!(letto, (vec![1, 2, 3], 3));
+    filo.join().expect("grezzo");
+}
+
+#[test]
+fn un_host_di_prima_risponde_col_file_e_chi_chiedeva_la_copia_lo_sa() {
+    // La domanda porta il segno; un host di prima non lo legge e risponde
+    // con un `Pezzo` senza segno, che è quello che si scrive qui: falso non
+    // si scrive. Chi chiedeva la copia ha il file, e lo sa.
+    let ascolto = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("ascolto");
+    let indirizzo = ascolto.local_addr().expect("indirizzo");
+    let identita = Identita::nuova().expect("chiave");
+    let chiave = identita.pubblica();
+    let (chiesta, aspetta_chiesta) = channel();
+    let filo = std::thread::spawn(move || {
+        let (presa, _) = ascolto.accept().expect("accetta");
+        let (mut grezzo, _) = Grezzo::stringi_con(identita, presa, false, VERSIONE, Uso::Controllo);
+        let Some(Trasporto::Leggi {
+            lettura, leggera, ..
+        }) = grezzo.leggi(ATTESA)
+        else {
+            panic!("doveva arrivare una lettura");
+        };
+        let _ = chiesta.send(leggera);
+        grezzo.manda(&Trasporto::Pezzo {
+            lettura,
+            totale: 3,
+            byte: 3,
+            leggera: false,
+        });
+        grezzo
+            .cifratore
+            .aggiungi(Tipo::Byte, &[1, 2, 3])
+            .expect("cifra");
+        grezzo.cifratore.manda(&mut grezzo.presa).expect("scrive");
+        let _ = grezzo.leggi(Duration::from_millis(300));
+    });
+    let (membro, _eventi) = vera(Tempi::default());
+    let letto = membro
+        .lettore(Dove::Lan(indirizzo), chiave)
+        .pezzo_scelto(&Gettone([1; 16]), 0, 3, true, &|| false)
+        .expect("il file");
+    assert_eq!(letto, (vec![1, 2, 3], 3, false));
+    assert_eq!(
+        aspetta_chiesta.recv_timeout(ATTESA),
+        Ok(true),
+        "la domanda porta il segno"
+    );
     filo.join().expect("grezzo");
 }
 
@@ -759,6 +808,7 @@ fn una_revoca_durante_una_lettura_inoltrata_la_fa_finire_con_gettone_scaduto() {
             lettura,
             totale: 3,
             byte: 3,
+            leggera: false,
         });
         grezzo
             .cifratore

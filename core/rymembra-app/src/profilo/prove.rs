@@ -129,8 +129,8 @@ fn l_identificativo_del_dispositivo_non_esce() {
 
 #[test]
 fn le_chiavi_di_questa_macchina_restano_qui() {
-    // Sei omissioni deliberate in una prova sola, ognuna con la sua
-    // ragione, perché senza di questa sarebbero indistinguibili da sei
+    // Sette omissioni deliberate in una prova sola, ognuna con la sua
+    // ragione, perché senza di questa sarebbero indistinguibili da sette
     // dimenticanze — che è il difetto che un elenco di inclusioni si porta
     // dietro.
     //
@@ -146,7 +146,9 @@ fn le_chiavi_di_questa_macchina_restano_qui() {
     // - `ui.zoom` è la correzione che resta dopo la scalatura di Windows su
     //   **questo** monitor: cambiato il monitor o la scalatura, il gradino
     //   giusto è un altro. Qui il danno si vede — e `Ctrl+0` lo annulla — ma
-    //   l'omissione è deliberata come le altre cinque.
+    //   l'omissione è deliberata come le altre.
+    // - `player.tampone_rete` è quanta musica tenere davanti per i brani in
+    //   rete: dipende dalla linea di questa macchina, non da chi ascolta.
     let mut c = libreria();
     for (chiave, valore) in [
         ("player.output", r#""FiiO K11""#),
@@ -157,7 +159,17 @@ fn le_chiavi_di_questa_macchina_restano_qui() {
             r#"{"FiiO K11":{"ms":-120,"fonte":"microfono","verificata":true,"quando_ms":0}}"#,
         ),
         ("player.queue", r#"{"tracks":[1,2,3]}"#),
+        (
+            crate::playback::CHIAVE_CONTESTO_CODA,
+            r#"{"tipo":"album","chiave":"k","nome":"n"}"#,
+        ),
         (crate::preferenze::CHIAVE_ZOOM, "1.5"),
+        (
+            crate::playback::CHIAVE_TAMPONE_RETE,
+            r#"{"automatico":false,"massimoS":120}"#,
+        ),
+        (crate::preferenze::CHIAVE_RACCOLTA, r#"{"vista":"griglia"}"#),
+        (crate::preferenze::CHIAVE_RICERCHE_RECENTI, r#"["queen"]"#),
     ] {
         settings::write(&c, chiave, valore).expect("scrittura");
     }
@@ -177,7 +189,13 @@ fn le_chiavi_di_questa_macchina_restano_qui() {
         crate::playback::CHIAVE_LATENZA,
         crate::playback::CHIAVE_LATENZA_PER_USCITA,
         "player.queue",
+        crate::playback::CHIAVE_CONTESTO_CODA,
         crate::preferenze::CHIAVE_ZOOM,
+        crate::playback::CHIAVE_TAMPONE_RETE,
+        // Il modo di guardare la libreria di questo schermo, e quel che si è
+        // cercato qui.
+        crate::preferenze::CHIAVE_RACCOLTA,
+        crate::preferenze::CHIAVE_RICERCHE_RECENTI,
     ] {
         assert!(
             !raccolto.preferenze.voci.contains_key(chiave),

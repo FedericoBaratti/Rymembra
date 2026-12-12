@@ -143,8 +143,8 @@
    dei gesti. Con la tastiera aperta schede e lettore non ci sono, e la pila
    scende a toccare la tastiera. */
 :root[data-forma="telefono"] .pila-toast {
-  left: var(--spazio-3);
-  right: var(--spazio-3);
+  left: calc(var(--riquadro-sinistra, 0px) + var(--spazio-3));
+  right: calc(var(--riquadro-destra, 0px) + var(--spazio-3));
   bottom: calc(var(--riquadro-basso, 0px) + var(--barra-nav-h) + var(--spazio-2));
   align-items: stretch;
 }
@@ -167,6 +167,65 @@
 :root[data-forma="telefono"] .pila-toast > .errore {
   width: auto;
   max-width: none;
+}
+
+/* Sul telefono l'avviso è una riga, come quello di Spotify sopra il mini
+   lettore: la frase in due righe al più, i tasti accanto, niente ×. Si manda
+   via col dito, di lato (`RigaAvviso.tsx`): `pan-y` lascia al browser lo
+   scorrimento in verticale e dà il gesto di lato a chi lo segue. Il
+   dettaglio di un guasto qui non c'è: lo si legge in Attività. */
+:root[data-forma="telefono"] .pila-toast > .riga-avviso {
+  align-items: center;
+  min-height: 48px;
+  padding: var(--spazio-2) var(--spazio-3);
+  touch-action: pan-y;
+  transform: translateX(var(--via-x, 0px));
+  transition:
+    transform var(--transition-fast),
+    opacity var(--transition-fast);
+}
+:root[data-forma="telefono"] .pila-toast > .riga-avviso[data-strisciando] {
+  transition: none;
+}
+:root[data-forma="telefono"] .pila-toast .riga-avviso > .testo-avviso {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+:root[data-forma="telefono"] .pila-toast .riga-avviso .dettaglio-errore {
+  display: none;
+}
+
+/* La riga della sessione ha due frasi: con chi si ascolta e, sotto, perché
+   la si vede — l'aggancio, i clic della calibrazione, i comandi lasciati a
+   chi ospita. Nelle due righe di sopra il nome di un PC si prendeva tutto e la
+   seconda frase, che è la ragione della riga, non si leggeva mai. Qui la
+   prima sta in una riga coi puntini e la seconda ne ha due sue. Senza la
+   seconda — «Entro nella sessione di…» — vale la regola di tutte, due righe. */
+:root[data-forma="telefono"] .pila-toast .fascia-insieme > .testo-avviso:has(> .sotto-insieme) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+:root[data-forma="telefono"] .pila-toast .fascia-insieme > .testo-avviso:has(> .sotto-insieme) > strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-forma="telefono"] .pila-toast .fascia-insieme .sotto-insieme {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+/* Con «In riproduzione» a schermo intero la riga sale sotto la sua testata,
+   sopra la copertina: in basso ci sono i comandi, e un avviso lì sopra
+   coprirebbe proprio «Pausa». */
+:root[data-forma="telefono"]:has(.foglio-np) .pila-toast {
+  top: calc(var(--riquadro-alto, env(safe-area-inset-top, 0px)) + var(--barra-alta-h) + var(--spazio-2));
+  bottom: auto;
 }
 
 /* Le barre di scorrimento: sul telefono si scorre col dito, e la sua barra la
@@ -348,6 +407,13 @@
   font-size: 15px;
 }
 
+/* ── Connect, il foglio «Dispositivi» ────────────────────────────────────── */
+/* «Ascolta qui» e «Fai suonare lì» alti un dito, come gli altri tasti dei
+   fogli: col loro padding erano 36 px. */
+:root[data-forma="telefono"] .connect-sposta .bottone {
+  min-height: var(--dito);
+}
+
 /* ── le Impostazioni ─────────────────────────────────────────────────────── */
 
 /* Mentre si cerca, il campo prende tutta la riga e i risultati vanno sotto,
@@ -511,4 +577,36 @@
 }
 :root[data-forma="telefono"] .regole {
   gap: var(--spazio-3);
+}
+
+/* ── lo schermo largo: tablet e pieghevoli aperti ────────────────────────── */
+
+/* Su uno schermo grande l'app gira anche di lato (`MainActivity.scegliIlVerso`).
+   Larga almeno 1100 pixel la pagina apre la terza colonna (`terzaColonna.ts`),
+   e la colonna è il lettore: fissa a destra, alta quanto lo schermo, col
+   ritaglio della fotocamera e le barre di sistema fuori. Il mini lettore si fa
+   da parte (`Impaginazione.tsx`), e il resto dello scafale le lascia il posto.
+   La larghezza è quella del computer, `--colonna-w`. */
+:root[data-forma="telefono"] [data-scafale][data-colonna] {
+  padding-right: calc(var(--colonna-w) + var(--riquadro-destra, 0px));
+}
+:root[data-forma="telefono"] .posto-column {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  width: calc(var(--colonna-w) + var(--riquadro-destra, 0px));
+  box-sizing: border-box;
+  padding: var(--riquadro-alto, 0px) var(--riquadro-destra, 0px) var(--riquadro-basso, 0px) 0;
+  background: var(--color-surface-1);
+}
+:root[data-forma="telefono"] .posto-column > .colonna {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* Le notifiche stanno sopra la pagina, non sopra la colonna: come sul computer. */
+:root[data-forma="telefono"] [data-scafale][data-colonna] .pila-toast {
+  right: calc(var(--colonna-w) + var(--riquadro-destra, 0px) + var(--spazio-3));
 }

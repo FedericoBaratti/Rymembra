@@ -7,7 +7,8 @@ use rymembra_play::{BANDE, LIMITE_DB};
 
 use super::{
     CHIAVE_EQ, CHIAVE_EQ_PRESET, CHIAVE_FORMATO_VISIBILE, CHIAVE_REPLAYGAIN, CHIAVE_SPETTRO_BANDE,
-    CHIAVE_SPETTRO_QUALITA, CHIAVE_SPETTRO_VISIBILE, CHIAVE_VOLUME, ModoLivello,
+    CHIAVE_SPETTRO_QUALITA, CHIAVE_SPETTRO_VISIBILE, CHIAVE_TAMPONE_RETE, CHIAVE_VOLUME,
+    ModoLivello,
 };
 
 /// Volume e silenziamento, come stanno su disco.
@@ -225,6 +226,34 @@ pub fn save_autoplay(connection: &Connection, attivo: bool) -> Result<(), AppErr
 /// `db.queryFailed` se il database non risponde.
 pub fn load_autoplay(connection: &Connection) -> Result<bool, AppError> {
     Ok(crate::settings::read_json::<bool>(connection, CHIAVE_AUTOPLAY)?.unwrap_or(false))
+}
+
+// ── mono ────────────────────────────────────────────────────────────────────
+
+/// Il mono: tutti i canali uguali, la loro media. Vedi `rymembra_play`,
+/// `Motore::mono`.
+///
+/// Di questa macchina e non del profilo, come l'uscita: serve a chi ascolta
+/// con un auricolare solo o con una cassa sola, cioè a com'è fatto l'ascolto
+/// qui. L'elenco delle preferenze che viaggiano (`profilo`) non la nomina.
+pub const CHIAVE_MONO: &str = "player.mono";
+
+/// Conserva la scelta sul mono.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn save_mono(connection: &Connection, acceso: bool) -> Result<(), AppError> {
+    crate::settings::write_json(connection, CHIAVE_MONO, &acceso)
+}
+
+/// Legge la scelta sul mono. Assente vale spento: lo stereo di sempre.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn load_mono(connection: &Connection) -> Result<bool, AppError> {
+    Ok(crate::settings::read_json::<bool>(connection, CHIAVE_MONO)?.unwrap_or(false))
 }
 
 // ── un brano dentro l'altro ─────────────────────────────────────────────────
@@ -773,6 +802,82 @@ pub fn save_formato_visibile(connection: &Connection, acceso: bool) -> Result<()
 /// al valore di serie che questa chiave ha.
 pub fn load_formato_visibile(connection: &Connection) -> Result<bool, AppError> {
     Ok(crate::settings::read_json::<bool>(connection, CHIAVE_FORMATO_VISIBILE)?.unwrap_or(true))
+}
+
+// ── il buffer dei brani in rete ─────────────────────────────────────────────
+
+/// Quanti secondi di musica si tengono davanti, al più, se nessuno ha scelto.
+///
+/// Sessanta: sul banco di prova una linea da due megabit e mezzo che si ferma
+/// quattro secondi ogni minuto suona un FLAC da CD senza buchi con una
+/// quindicina di secondi davanti. Un minuto ne lascia quattro volte tanto a
+/// chi sta peggio di così, e in memoria sono una decina di megabyte.
+pub const TAMPONE_DI_SERIE_S: u32 = 60;
+
+/// Il meno che si può scegliere: sotto, un singhiozzo della linea basta a
+/// fermare la musica, e non c'è più niente da regolare.
+pub const TAMPONE_MINIMO_S: u32 = 10;
+
+/// Il più che si può scegliere: dieci minuti. Oltre non è più un buffer, è il
+/// brano intero — e a fermare la crescita, molto prima, c'è il tetto di
+/// memoria, che non si sceglie.
+pub const TAMPONE_MASSIMO_S: u32 = 600;
+
+/// Quanta musica tenere in memoria davanti al cursore per i brani in rete,
+/// come sta su disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TamponeRete {
+    /// Il buffer si adatta alla rete: tiene di più quando la linea è lenta o
+    /// si ferma, e meno quando regge. Spento, tiene sempre il massimo.
+    pub automatico: bool,
+    /// Quanti secondi di musica tenere davanti, al più.
+    pub massimo_s: u32,
+}
+
+impl Default for TamponeRete {
+    fn default() -> Self {
+        Self {
+            automatico: true,
+            massimo_s: TAMPONE_DI_SERIE_S,
+        }
+    }
+}
+
+impl TamponeRete {
+    /// La stessa scelta, dentro i limiti: un numero scritto a mano nel
+    /// database, o da una versione che ne ammetteva altri, non diventa un
+    /// buffer di zero secondi né di un'ora.
+    #[must_use]
+    pub fn nei_limiti(self) -> Self {
+        Self {
+            massimo_s: self.massimo_s.clamp(TAMPONE_MINIMO_S, TAMPONE_MASSIMO_S),
+            ..self
+        }
+    }
+}
+
+/// Conserva la scelta sul buffer dei brani in rete.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn save_tampone_rete(connection: &Connection, tampone: TamponeRete) -> Result<(), AppError> {
+    crate::settings::write_json(connection, CHIAVE_TAMPONE_RETE, &tampone.nei_limiti())
+}
+
+/// Rilegge la scelta sul buffer dei brani in rete. Mai fatta, o illeggibile,
+/// è quella di serie: automatico, un minuto al più.
+///
+/// # Errori
+///
+/// `db.queryFailed` se il database non risponde.
+pub fn load_tampone_rete(connection: &Connection) -> Result<TamponeRete, AppError> {
+    Ok(
+        crate::settings::read_json::<TamponeRete>(connection, CHIAVE_TAMPONE_RETE)?
+            .unwrap_or_default()
+            .nei_limiti(),
+    )
 }
 
 // ── l'equalizzatore ─────────────────────────────────────────────────────────

@@ -66,6 +66,7 @@ pub mod dominio;
 pub mod fusione;
 pub mod magazzino;
 pub mod motore;
+pub mod raccolta;
 pub mod registro;
 pub mod sequenza;
 
@@ -74,5 +75,6 @@ pub use documento::{Contenuto, Documento, Lapidi, PlaylistSincronizzata, VERSION
 pub use fusione::{Fuso, fondi};
 pub use magazzino::{Cartella, FileRemoto, Magazzino};
 pub use motore::{Avanzamento, Esito, Guasto, Memoria, Motore, Passata};
+pub use raccolta::CartellaDiPlaylist;
 pub use registro::{Interruttore, Momento, Registro, Scelta, Voto};
 pub use sequenza::{Elemento, Identita, Sequenza};

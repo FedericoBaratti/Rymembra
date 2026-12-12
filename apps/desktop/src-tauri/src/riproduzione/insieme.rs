@@ -80,8 +80,9 @@ pub use super::ospiti::{Apertura, ApriInRete, SchedaVoce, Voce};
 /// il `//!` di `ospiti`. `ospiti` non si vede da fuori, il ponte sì.
 pub use super::ospiti::e_di_libreria;
 
-pub use brani::{BranoDiQuesto, FileDellaVoce, Mancanza};
-pub use brani::{brani_di_questo, voci_da_libreria, voci_di_questo};
+pub use brani::{Altrove, BranoDiQuesto, DaAggiungere, FileDellaVoce, Mancanza};
+pub use brani::{aperture_da_libreria, brani_da_offrire, brani_per_la_sessione, registra_di_qui};
+pub use brani::{voci_di_questo, voci_per_un_membro};
 
 pub(super) use regole::{autoplay, brani_da_mettere, cambiato, coda_si_scrive};
 pub(super) use regole::{corrente_da_mostrare, cursore_sulla_voce, dimentica_voci};
@@ -148,6 +149,15 @@ pub(super) const ANTICIPO_NS: u64 = 250_000_000;
 /// segue un host via internet (`insieme::segui::ANTICIPO_INTERNET_NS`).
 pub(super) const ANTICIPO_INTERNET_NS: u64 = 400_000_000;
 
+/// Il tetto dell'anticipo di un salto in avanti dopo un'apertura lunga: vedi
+/// [`anticipo_del_salto`]. Oltre, chi segue non sta dietro all'host comunque,
+/// e aspettare di più vorrebbe dire solo musica più tardi.
+const SALTO_MASSIMO_NS: u64 = 8_000_000_000;
+
+/// Due salti in avanti più vicini di così sono «di fila»: il primo non è
+/// bastato, e il regolatore ha riaperto. Vedi [`anticipo_del_salto`].
+const DI_FILA_NS: u64 = 30_000_000_000;
+
 /// Fino a quando un avvio programmato vale come ancora, se il motore non ha
 /// ancora detto niente di meglio: due secondi dopo l'istante. Oltre, qualcosa
 /// non è partito — il flusso, il file — e l'ancora vera del motore dice il
@@ -183,6 +193,10 @@ pub(super) struct Sessione {
     /// [`ANTICIPO_INTERNET_NS`] se qualcuno della sessione passa da internet.
     /// Vedi [`anticipo_via_internet`].
     anticipo_ns: u64,
+    /// Chi segue: l'ultimo salto in avanti dopo un'apertura lunga — quanti ce
+    /// n'erano stati di fila prima di lui, e quando. Vedi
+    /// [`anticipo_del_salto`].
+    salti_avanti: Option<(u32, u64)>,
 }
 
 impl Sessione {
@@ -194,8 +208,49 @@ impl Sessione {
             calibrazione: None,
             pausa_dell_host: None,
             anticipo_ns: ANTICIPO_NS,
+            salti_avanti: None,
         }
     }
+
+    /// Un salto in avanti adesso: quanti ce ne sono stati di fila prima di
+    /// lui, ciascuno entro [`DI_FILA_NS`] dal precedente. `suonava`: prima di
+    /// questa riapertura la voce suonava, quindi quelli di prima sono andati
+    /// a buon fine e si riparte da zero — il 4 dicembre un salto dell'host,
+    /// venti secondi dopo un giro di salti, si portava dietro gli 8 s di
+    /// anticipo di quel giro.
+    fn salta_avanti(&mut self, adesso_ns: u64, suonava: bool) -> u32 {
+        let di_fila = match self.salti_avanti {
+            Some((quanti, quando))
+                if !suonava && adesso_ns.saturating_sub(quando) <= DI_FILA_NS =>
+            {
+                quanti.saturating_add(1)
+            }
+            _ => 0,
+        };
+        self.salti_avanti = Some((di_fila, adesso_ns));
+        di_fila
+    }
+}
+
+/// Quanto avanti programmare il salto dopo un'apertura più lunga
+/// dell'anticipo: l'anticipo della sessione più quel che l'apertura è appena
+/// costata, raddoppiato per ogni salto di fila, fino a [`SALTO_MASSIMO_NS`].
+///
+/// Il salto, nel file appena aperto, è un'altra lettura in rete, e via
+/// internet costa quanto un'apertura — su un salto lungo anche di più: sul
+/// banco, col profilo del relay, la copia leggera si apre in due secondi e
+/// salta a metà brano in tre. Con l'anticipo della sessione e basta, 400 ms,
+/// il salto arrivava tardi di nuovo, il regolatore riapriva la voce, e la
+/// riapertura era lunga uguale: un giro senza fine, e chi seguiva non si
+/// agganciava mai. Il raddoppio chiude il giro anche quando la misura
+/// dell'apertura non basta.
+fn anticipo_del_salto(anticipo_ns: u64, aperta_in: std::time::Duration, di_fila: u32) -> u64 {
+    let aperta_ns = u64::try_from(aperta_in.as_nanos()).unwrap_or(u64::MAX);
+    anticipo_ns
+        .saturating_add(aperta_ns)
+        .saturating_mul(1_u64 << di_fila.min(8))
+        .min(SALTO_MASSIMO_NS)
+        .max(anticipo_ns)
 }
 
 /// L'anticipo della sessione in mano al lettore: vedi [`Sessione::anticipo_ns`].
@@ -353,11 +408,16 @@ struct Fotografia {
 /// vedi [`finestra`]. Lo shuffle si spegne tenendo l'ordine in cui si stava
 /// ascoltando, che diventa l'ordine della sessione.
 ///
+/// Le righe che stanno solo su un altro dispositivo restano fuori: le può
+/// offrire solo chi le ha, e appena si comincia a ospitare nella sessione non
+/// c'è nessuno. Restituisce quante sono, perché chi ospita lo sappia; la coda
+/// di prima le conserva, e all'uscita tornano.
+///
 /// # Errori
 ///
 /// `internal.aborted` se il lettore non c'è, o se la coda ha continuato a
 /// cambiare; `insieme.giaInSessione` se ci si è già; quelli della libreria.
-pub fn entra_come_host(app: &Nucleo) -> Result<(), AppError> {
+pub fn entra_come_host(app: &Nucleo) -> Result<usize, AppError> {
     let stato = stato_lettore(app)?;
     super::sveglia_fuori_dal_lucchetto(&stato);
     for _ in 0..2 {
@@ -379,7 +439,7 @@ pub fn entra_come_host(app: &Nucleo) -> Result<(), AppError> {
 
         // ── 2. le voci e il brano che suona, a lettore lasciato ──
         let (finestra, posto) = finestra(&foto.ordine, foto.posto, MASSIMO_VOCI);
-        let voci = voci_allineate(app, &finestra)?;
+        let (voci, fuori) = voci_allineate(app, &finestra)?;
         let corrente = posto.and_then(|posto| voci.get(posto).copied().flatten());
         let in_motore = foto.posizione.track_id;
         // Il brano si riapre solo se è quello che la coda indica: un motore
@@ -452,6 +512,8 @@ pub fn entra_come_host(app: &Nucleo) -> Result<(), AppError> {
                 order_pos: nuovo_posto,
                 shuffle: false,
                 repeat: foto.istantanea.repeat,
+                // Piatta: in sessione la coda è di tutti, e non ha parti.
+                ..QueueSnapshot::default()
             });
             lettore.coda_curata = false;
             accendi_le_regole(&stato, lettore);
@@ -502,8 +564,8 @@ pub fn entra_come_host(app: &Nucleo) -> Result<(), AppError> {
         if fatto {
             azzera_i_segni(&stato);
             let voci = ospiti::con_registro(app, |registro| registro.quante()).unwrap_or(0);
-            nota!("[insieme] si ospita: {voci} voci in coda");
-            return Ok(());
+            nota!("[insieme] si ospita: {voci} voci in coda, {fuori} restano fuori");
+            return Ok(fuori);
         }
     }
     Err(AppError::new(ErrorCode::InternalAborted {
@@ -975,6 +1037,7 @@ pub fn specchia(
             order_pos: posto,
             shuffle: false,
             repeat: ripeti,
+            ..QueueSnapshot::default()
         };
         if lettore.coda.snapshot() == nuova {
             return Ok(());
@@ -1131,6 +1194,21 @@ fn da_me_nel(lettore: &Lettore) -> Option<DaMe> {
     })
 }
 
+/// Com'è andata una mossa, per il regolatore di chi segue: vedi
+/// `insieme::segui::Seguito::passo`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Eseguita {
+    /// L'istante a cui la voce partirà, quando non è quello chiesto:
+    /// un'apertura più lunga dell'anticipo sposta l'avvio in avanti (vedi
+    /// [`riapri`]), e il regolatore deve aspettare quello
+    /// (`Regolatore::avvio_spostato`).
+    pub avvio_spostato: Option<u64>,
+    /// Quanto è costato aprire una voce, ns, se la mossa ne ha aperta una:
+    /// la prossima riapertura si programma tanto avanti
+    /// (`Regolatore::apertura_misurata`).
+    pub aperta_in_ns: Option<u64>,
+}
+
 /// Chi segue: esegue una mossa del regolatore. `Riapri` apre la voce fuori
 /// dal lucchetto.
 ///
@@ -1139,36 +1217,38 @@ fn da_me_nel(lettore: &Lettore) -> Option<DaMe> {
 /// segno — sono quelle del motore — e la stessa cura dei microsecondi che
 /// `apri_fermo` non prende.
 ///
+/// Restituisce quel che il regolatore deve sapere dopo: vedi [`Eseguita`].
+///
 /// # Errori
 ///
 /// Quelli dell'apertura della voce; `playback.sourceUnavailable` per una voce
 /// che il registro non ha.
-pub fn applica(app: &Nucleo, mossa: Mossa, frequenza: u32) -> Result<(), AppError> {
+pub fn applica(app: &Nucleo, mossa: Mossa, frequenza: u32) -> Result<Eseguita, AppError> {
     let stato = stato_lettore(app)?;
     match mossa {
-        Mossa::Niente => Ok(()),
+        Mossa::Niente => Ok(Eseguita::default()),
         Mossa::Gradino(fotogrammi) => con_lettore(&stato, |lettore| {
             if segue(lettore) {
                 lettore.motore.gradino(fotogrammi);
             }
-            Ok(())
+            Ok(Eseguita::default())
         }),
         Mossa::Deriva(ppm) => con_lettore(&stato, |lettore| {
             if segue(lettore) {
                 lettore.motore.deriva(ppm);
             }
-            Ok(())
+            Ok(Eseguita::default())
         }),
         Mossa::Pausa => con_lettore(&stato, |lettore| {
             if !segue(lettore) {
-                return Ok(());
+                return Ok(Eseguita::default());
             }
             lettore.motore.pausa();
             if let Some(ascolto) = lettore.ascolto.as_mut() {
                 ascolto.pause(adesso_ms());
             }
             manda_stato(app, lettore);
-            Ok(())
+            Ok(Eseguita::default())
         }),
         Mossa::AvviaA { quando_ns, salta } => {
             // Il flusso in pausa riposa, e `riprendi_a` lo sveglierebbe col
@@ -1192,7 +1272,7 @@ pub fn applica(app: &Nucleo, mossa: Mossa, frequenza: u32) -> Result<(), AppErro
                         manda_stato(app, lettore);
                         Ok(())
                     });
-                    Ok(())
+                    Ok(Eseguita::default())
                 }
             }
         }
@@ -1223,7 +1303,7 @@ fn posiziona(
     stato: &StatoLettore,
     etichetta: u64,
     posizione_us: u64,
-) -> Result<(), AppError> {
+) -> Result<Eseguita, AppError> {
     let trovata = ospiti::con_registro(app, |registro| {
         registro
             .maniglia(etichetta)
@@ -1260,15 +1340,17 @@ fn posiziona(
         Ok(true)
     })?;
     if fatto {
-        return Ok(());
+        return Ok(Eseguita::default());
     }
     let formato = con_lettore(stato, |lettore| {
         Ok(segue(lettore).then(|| lettore.motore.formato()))
     })?;
     let Some(formato) = formato else {
-        return Ok(());
+        return Ok(Eseguita::default());
     };
+    let inizio = std::time::Instant::now();
     let brano = ospiti::apri(app, maniglia, &voce, formato)?;
+    let aperta_in_ns = u64::try_from(inizio.elapsed().as_nanos()).unwrap_or(u64::MAX);
     con_lettore(stato, |lettore| {
         let viva =
             ospiti::con_registro(app, |registro| registro.ancora_viva(maniglia, generazione))
@@ -1284,6 +1366,10 @@ fn posiziona(
         cursore_sulla_voce(lettore, maniglia);
         manda_stato(app, lettore);
         Ok(())
+    })?;
+    Ok(Eseguita {
+        avvio_spostato: None,
+        aperta_in_ns: Some(aperta_in_ns),
     })
 }
 
@@ -1333,15 +1419,19 @@ fn avvia_a(
 /// rifiuta l'avvio come «nel passato». Invece di lasciare il motore fermo su un
 /// punto ormai vecchio — e far ripartire da capo il regolatore con un'altra
 /// apertura lunga uguale — si salta, nel file già aperto, dove l'host sarà fra
-/// un altro anticipo, e si riparte lì: un salto in un file aperto costa molto
-/// meno di un'apertura.
+/// un po', e si riparte lì. Quanto «un po'» lo dice [`anticipo_del_salto`]:
+/// via internet il salto costa quanto un'apertura, non molto meno.
+///
+/// Il nuovo istante si restituisce: il regolatore aspettava quello vecchio, e
+/// senza saperlo, finita l'attesa, vedeva questo PC fermo e avanti dell'host
+/// di secondi — e chiedeva un'altra riapertura, lunga uguale.
 fn riapri(
     app: &Nucleo,
     stato: &StatoLettore,
     etichetta: u64,
     posizione_us: u64,
     quando_ns: u64,
-) -> Result<(), AppError> {
+) -> Result<Eseguita, AppError> {
     // La maniglia e la generazione del registro in cui la si è trovata: la
     // consegna, dopo un'apertura che può durare secondi, controlla che la voce
     // sia ancora quella. Vedi `Registro::ancora_viva`.
@@ -1362,16 +1452,23 @@ fn riapri(
             "la voce {etichetta} dell'ancora non è nel registro di questo PC"
         )));
     };
+    // Se suonava, i salti in avanti di prima sono andati a buon fine: un
+    // altro che serve adesso — l'host è saltato altrove — non è «di fila».
     let formato = con_lettore(stato, |lettore| {
-        Ok(segue(lettore).then(|| lettore.motore.formato()))
+        Ok(segue(lettore).then(|| {
+            (
+                lettore.motore.formato(),
+                da_me_nel(lettore).is_some_and(|m| m.in_corso),
+            )
+        }))
     })?;
-    let Some(formato) = formato else {
-        return Ok(());
+    let Some((formato, suonava)) = formato else {
+        return Ok(Eseguita::default());
     };
     let inizio = std::time::Instant::now();
     let brano = ospiti::apri(app, maniglia, &voce, formato)?;
     let aperta_in = inizio.elapsed();
-    con_lettore(stato, |lettore| {
+    let spostato = con_lettore(stato, |lettore| {
         // La voce è ancora quella: la calibrazione ha la sua maniglia fissa e
         // non sta nel registro, ogni altra deve esserci ancora, nella stessa
         // generazione. Il registro è un lucchetto foglia: si chiede qui.
@@ -1383,7 +1480,7 @@ fn riapri(
             // `uid` è un'altra voce — o un'uscita audio nuova mentre la voce si
             // apriva: il brano non serve più, o è per il formato di prima. Il
             // regolatore lo chiederà di nuovo al passo dopo, se serve.
-            return Ok(());
+            return Ok(None);
         }
         // La stessa voce riaperta per correggere — un salto grande, una
         // riapertura del regolatore — è lo stesso ascolto: si ferma adesso, e
@@ -1411,12 +1508,13 @@ fn riapri(
         if lettore.sessione.as_ref().and_then(|s| s.pausa_dell_host) == Some(true) {
             cursore_sulla_voce(lettore, maniglia);
             manda_stato(app, lettore);
-            return Ok(());
+            return Ok(None);
         }
         // Il punto e l'istante promessi, per la finestra: fino al primo
         // campione il motore direbbe il punto della voce di prima. Vedi
         // [`posizione_da_mostrare`]. Dopo `apri_fermo`, che dimentica quelli
         // di prima.
+        let mut spostato = None;
         let mut promessa = Programmata {
             maniglia: Some(maniglia),
             etichetta: Some(etichetta),
@@ -1429,7 +1527,12 @@ fn riapri(
         {
             // Vedi «Quando l'apertura è stata più lunga dell'anticipo».
             let adesso = tempo::adesso_ns();
-            let nuovo_quando = adesso.saturating_add(anticipo(lettore));
+            let di_fila = lettore
+                .sessione
+                .as_mut()
+                .map_or(0, |sessione| sessione.salta_avanti(adesso, suonava));
+            let salto_ns = anticipo_del_salto(anticipo(lettore), aperta_in, di_fila);
+            let nuovo_quando = adesso.saturating_add(salto_ns);
             let avanti_us = nuovo_quando
                 .saturating_sub(quando_ns)
                 .checked_div(1000)
@@ -1440,8 +1543,10 @@ fn riapri(
                 .saturating_sub(punto_ms.saturating_mul(1000))
                 .saturating_mul(1000);
             nota!(
-                "[insieme] voce aperta in {} ms, oltre l'anticipo: si salta avanti",
-                aperta_in.as_millis()
+                "[insieme] voce aperta in {} ms, oltre l'anticipo: si salta avanti, \
+                 anticipo_ms={} di_fila={di_fila}",
+                aperta_in.as_millis(),
+                salto_ns.checked_div(1_000_000).unwrap_or(0)
             );
             lettore.motore.vai_a(punto_ms);
             if lettore
@@ -1453,13 +1558,18 @@ fn riapri(
             }
             promessa.posizione_us = punto_us;
             promessa.quando_ns = nuovo_quando;
+            spostato = Some(nuovo_quando);
         }
         if let Some(sessione) = lettore.sessione.as_mut() {
             sessione.programmata = Some(promessa);
         }
         cursore_sulla_voce(lettore, maniglia);
         manda_stato(app, lettore);
-        Ok(())
+        Ok(spostato)
+    })?;
+    Ok(Eseguita {
+        avvio_spostato: spostato,
+        aperta_in_ns: Some(u64::try_from(aperta_in.as_nanos()).unwrap_or(u64::MAX)),
     })
 }
 

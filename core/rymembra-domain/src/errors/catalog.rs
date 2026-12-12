@@ -518,6 +518,17 @@ catalogo! {
     /// regole, e la riga aggiunta sparirebbe al primo ricalcolo senza che
     /// nessuno abbia sbagliato niente.
     LibraryPlaylistIsSmart = "library.playlistIsSmart", Library, Warning, Never, None, { playlist_id: Option<i64> };
+    /// In cima alla libreria ci sono già `massimo` voci fissate.
+    ///
+    /// Venti, come Spotify: oltre, la cima smetterebbe di essere una
+    /// scorciatoia. Per fissarne un'altra se ne sfissa una.
+    LibraryTooManyPins = "library.tooManyPins", Library, Warning, Never, None, { massimo: u32 };
+    /// L'immagine scelta come copertina di una playlist pesa troppo.
+    ///
+    /// Il tetto è sull'originale, prima di decodificarlo: un file da cento
+    /// megabyte scelto per sbaglio non si legge tutto in memoria per scoprire
+    /// che non serviva.
+    LibraryCoverTooLarge = "library.coverTooLarge", Library, Warning, Never, None, { limite_mib: u32 };
     /// Le regole della playlist automatica non sono valide.
     LibrarySmartRulesInvalid = "library.smartRulesInvalid", Library, Warning, Never, Some("SMART_RULES_INVALID");
     /// Campo non valido in una regola.
@@ -812,13 +823,26 @@ catalogo! {
     /// timer, o svuotare la coda da chi segue.
     InsiemeGestoNonDisponibile = "insieme.gestoNonDisponibile", Insieme, Info, Never, None, { gesto: String };
     /// Un brano di un altro dispositivo collegato — una riga della libreria unica
-    /// che sta solo là — in una sessione di «Ascolta insieme».
+    /// che sta solo là — in una sessione di «Ascolta insieme», quando quel
+    /// dispositivo non lo può offrire: non è nella sessione, non è collegato a
+    /// chi la ospita, o chi lo nomina segue e il brano non è di chi ospita.
     ///
-    /// Una sessione si fa coi brani di questo dispositivo: chi ospita offrirebbe
-    /// agli altri un file che raggiunge solo attraverso un terzo dispositivo
-    /// (§4.7). Separato da `insieme.gestoNonDisponibile`, che dice solo «questo
-    /// non si può fare»: qui la frase dice perché, e cosa fare.
+    /// Chi ospita non offre mai agli altri un file che raggiunge solo
+    /// attraverso un terzo dispositivo (§4.7): un brano di un membro lo offre il
+    /// membro stesso, quando chi ospita glielo chiede. Separato da
+    /// `insieme.gestoNonDisponibile`, che dice solo «questo non si può fare»:
+    /// qui la frase dice perché, e cosa fare.
     InsiemeBraniAltrui = "insieme.braniAltrui", Insieme, Info, Never, None;
+    /// Chi ospita voleva chiedere dei brani al membro della sessione sul cui
+    /// dispositivo stanno, e quel dispositivo ha una versione che la richiesta
+    /// non la capisce: lo dice il collegamento, che non gli vede dichiarare
+    /// `insieme-offerte`. Si risponde subito invece di aspettare per niente.
+    InsiemeBraniVersione = "insieme.braniVersione", Insieme, Info, Never, None;
+    /// Chi ospita ha chiesto dei brani al membro sul cui dispositivo stanno, e
+    /// la risposta non è arrivata in tempo: una rete lenta, il dispositivo
+    /// addormentato, o una versione di prima che il collegamento non ha potuto
+    /// riconoscere perché è spento. Riprovare può bastare.
+    InsiemeBraniSenzaRisposta = "insieme.braniSenzaRisposta", Insieme, Info, Always, None;
     /// Un gesto di chi segue che chi ospita non gli ha concesso: chi è entrato
     /// per ascoltare non comanda, e chi comanda non tocca la coda.
     ///
@@ -876,6 +900,12 @@ catalogo! {
     /// L'altro ha risposto qualcosa che non si capisce: un'altra versione, o
     /// un messaggio rotto.
     LontanoProtocollo = "lontano.protocollo", Lontano, Warning, Never, None;
+    /// L'altro dispositivo sta ascoltando insieme: Connect non lo comanda
+    /// finché la sessione non finisce. Viaggia: è la risposta di chi è in
+    /// sessione a una domanda di Connect. Prima viaggiava
+    /// `insieme.gestoNonDisponibile`, che non è di questo dominio e arrivava
+    /// come `lontano.protocollo` — «aggiorna Rymembra», a torto.
+    LontanoInSessione = "lontano.inSessione", Lontano, Info, Never, None;
     /// Il brano sta su un altro dispositivo: qui non se ne può toccare il file
     /// (riscrivere i tag, spostarlo, eliminarlo, mostrarlo nella cartella),
     /// né togliere la riga dalla libreria. Non viaggia: lo dice questo
@@ -1212,6 +1242,9 @@ impl ErrorCode {
             Self::CloudOtherAccount { account, .. } if !account.trim().is_empty() => {
                 vec![("ottenuto", account.trim().to_owned())]
             }
+            // Due numeri fissi di Rymembra, non dati dell'utente.
+            Self::LibraryTooManyPins { massimo } => vec![("massimo", massimo.to_string())],
+            Self::LibraryCoverTooLarge { limite_mib } => vec![("limite", limite_mib.to_string())],
             _ => Vec::new(),
         }
     }

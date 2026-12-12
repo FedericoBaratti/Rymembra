@@ -46,9 +46,10 @@ import { Menu } from "../Menu";
 import { ControlliFinestra } from "../parti/BarraTitolo";
 import { PannelloEq } from "../parti/Equalizzatore";
 import { Fascia } from "../parti/Fascia";
+import { AvvisiFermi } from "../parti/RigaAvviso";
 import { Icona, Simboli } from "../parti/Icone";
 import { Intestazione } from "../parti/Intestazione";
-import { PilaToast } from "../parti/PilaToast";
+import { PilaToast, SchedaScansione } from "../parti/PilaToast";
 import { creaArchivioPosizione } from "../posizione";
 import { Presenze, Volo } from "../presenza";
 import { Primo } from "../Primo";
@@ -555,13 +556,17 @@ const Mondo = memo(function Mondo({
 }) {
   const scorrevole = useRef<HTMLDivElement>(null);
   const sopra = new Set(scena.sovrapposizioni);
+  // Ferma: nello Studio la notizia finta resta finché la si guarda, fuori
+  // dalla riga degli avvisi della finestra vera.
   const fascia = sopra.has("notifica") ? (
-    <Fascia
-      notizia={t("studio.canvas.sampleNotice")}
-      onChiudiNotizia={niente}
-      messaggio={null}
-      onChiudiErrore={niente}
-    />
+    <AvvisiFermi value={true}>
+      <Fascia
+        notizia={{ testo: t("studio.canvas.sampleNotice"), id: 0 }}
+        onChiudiNotizia={niente}
+        messaggio={null}
+        onChiudiErrore={niente}
+      />
+    </AvvisiFermi>
   ) : null;
   const { intestazione, corpo } = pagina(scena, contesto, scorrevole);
 
@@ -592,11 +597,13 @@ const Mondo = memo(function Mondo({
       />
       <ControlliFinestra ingrandita={false} />
       {sopra.has("notifica") && (
-        <PilaToast
-          scansione={{ fatti: 412, totale: 1464 }}
-          onApriScansione={niente}
-          onAnnullaScansione={niente}
-        />
+        <PilaToast>
+          <SchedaScansione
+            scansione={{ fatti: 412, totale: 1464 }}
+            onApriScansione={niente}
+            onAnnullaScansione={niente}
+          />
+        </PilaToast>
       )}
       {sopra.has("menu") && (
         <Menu

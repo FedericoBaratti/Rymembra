@@ -20,6 +20,7 @@ import type { ReactNode } from "react";
 
 import { t } from "../lingue";
 import { Icona, type NomeIcona } from "./Icone";
+import { SegnoAttivita, descriviAttivita, useAttivita } from "./Attivita";
 
 export function BarraAlta({
   titolo,
@@ -30,6 +31,7 @@ export function BarraAlta({
   sotto,
   grande = false,
   ritirato = false,
+  inizio,
 }: {
   titolo: string;
   /** La parola piccola sopra il titolo, solo nelle barre grandi. */
@@ -55,6 +57,11 @@ export function BarraAlta({
    * fa il foglio: vedi «il titolo che si ritira» in `telefono-pagine.css`.
    */
   ritirato?: boolean | undefined;
+  /**
+   * Il tasto a sinistra del titolo, dove non c'è la freccia: nelle tre pagine
+   * di partenza è il segno di Rymembra che apre il pannello (`TastoPannello`).
+   */
+  inizio?: ReactNode;
 }) {
   return (
     <header
@@ -66,6 +73,7 @@ export function BarraAlta({
         {indietro !== undefined && (
           <TastoBarra icona="i-chev-l" etichetta={t("common.back")} onClick={indietro} />
         )}
+        {indietro === undefined && inizio}
         <div className="titoli-barra">
           {grande && occhiello !== undefined && (
             <span className="occhiello-barra">{occhiello}</span>
@@ -114,3 +122,31 @@ export function TastoBarra({
   );
 }
 
+/**
+ * Il segno di Rymembra in alto a sinistra delle pagine di partenza: apre il
+ * pannello laterale (`PannelloLaterale.tsx`). Porta il segno di Attività, che
+ * nel pannello sta in cima: l'anellino finché un lavoro lungo è in corso, il
+ * punto per un avviso da vedere o un aggiornamento. Prima c'era solo il punto
+ * delle importazioni.
+ */
+export function TastoPannello({
+  onApri,
+  onErrore,
+}: {
+  onApri: () => void;
+  onErrore: (e: unknown) => void;
+}) {
+  const attivita = useAttivita(onErrore);
+  return (
+    <button
+      type="button"
+      className="tasto-barra tasto-pannello"
+      aria-label={descriviAttivita(t("panel.open"), attivita)}
+      aria-haspopup="dialog"
+      onClick={onApri}
+    >
+      <Icona nome="i-mark" dim={24} />
+      <SegnoAttivita stato={attivita} />
+    </button>
+  );
+}

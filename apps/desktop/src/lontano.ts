@@ -1,6 +1,6 @@
 /**
- * Il collegamento via internet nella finestra: lo stato del pannello, il QR da
- * disegnare, e la domanda «usare i dati mobili?».
+ * Il collegamento via internet nella finestra: lo stato del pannello e il QR da
+ * disegnare.
  *
  * # Un archivio, come «Ascolta insieme»
  *
@@ -149,13 +149,6 @@ export function linkDaMostrare(
 export function serveAccendere(stato: StatoLontano | null): boolean {
   return stato?.attivo !== true;
 }
-
-/**
- * Un gesto su un brano dell'altro che sui dati mobili aspetta un sì: la
- * finestrella «Usare i dati mobili?» lo rifà dopo la risposta. `null` se non
- * c'è niente da chiedere.
- */
-export const archivioDatiMobili = creaArchivio<(() => Promise<void>) | null>(null);
 
 /**
  * Il percorso SVG dei moduli scuri di un QR: un quadratino `1×1` per modulo,
@@ -421,40 +414,6 @@ export function frasiDelDimentica(
     frasi.push({ chiave: "devices.mirror.forget.listens", valori: { n: anteprima.ascoltiPersi } });
   }
   return frasi;
-}
-
-/** Il codice di un errore che dice «sei sui dati mobili, e serve un sì». */
-export const RETE_A_CONSUMO = "lontano.reteAConsumo";
-
-/** L'errore è «sui dati mobili, chiedi»: il gesto aspetta una risposta. */
-export function chiedeIDatiMobili(errore: unknown, stato: StatoLontano | null): boolean {
-  return (
-    typeof errore === "object" &&
-    errore !== null &&
-    (errore as Partial<ErroreIpc>).code === RETE_A_CONSUMO &&
-    stato?.datiMobili === "chiedi"
-  );
-}
-
-/**
- * Fa un gesto su un brano dell'altro. Se sui dati mobili serve un sì e
- * l'impostazione è «Chiedi», non lo dice come errore: lo mette da parte, e la
- * finestrella lo chiede (`LontanoInApp`). Con «No» l'errore passa, e dice
- * perché.
- */
-export async function gestoLontano(
-  fai: () => Promise<void>,
-  onErrore: (errore: unknown) => void,
-): Promise<void> {
-  try {
-    await fai();
-  } catch (errore) {
-    if (chiedeIDatiMobili(errore, archivioLontano.leggi())) {
-      archivioDatiMobili.scrivi(() => fai);
-      return;
-    }
-    onErrore(errore);
-  }
 }
 
 /**
@@ -927,80 +886,12 @@ export function rileggereDopo(
 }
 
 /**
- * Fa un gesto che apre dei brani di un altro dispositivo, e se sui dati mobili
- * serve un sì lo mette da parte: la finestrella «Usare i dati mobili?» lo rifà
- * dopo la risposta (`LontanoInApp`).
- *
- * Come [`gestoLontano`], ma gli altri errori **salgono**: chi suona una lista
- * dalla libreria (`suonaDa`) li lascia a chi l'ha chiamata, che li dice con la
- * sua fascia. Con «No» sui dati mobili l'errore sale e dice perché.
- *
- * `rifai` è quel che si fa dopo il sì, e di serie è lo stesso gesto. Non lo è
- * per i gesti che spostano la coda prima di aprire il brano — «avanti»,
- * «indietro» — né per «play/pausa» dopo un fallimento: il brano non si è aperto
- * ma la coda è già dove si voleva, e il motore è fermo (`avvio_fallito`). Rifarli
- * saltava un altro brano, o metteva in pausa; lì si rifà `riprendi`, che apre
- * quello raggiunto.
- */
-export async function conIlSiDeiDatiMobili(
-  fai: () => Promise<void>,
-  rifai: () => Promise<void> = fai,
-): Promise<void> {
-  try {
-    await fai();
-  } catch (errore) {
-    if (!chiedeIDatiMobili(errore, archivioLontano.leggi())) throw errore;
-    archivioDatiMobili.scrivi(() => rifai);
-  }
-}
-
-/**
- * La chiave della frase di un errore, scelta per chi la legge.
- *
- * Il nucleo manda un codice solo, `lontano.reteAConsumo`, per «sei sui dati
- * mobili e non si può»: con «Solo Wi-Fi» la frase dice proprio quello, ma con
- * «Chiedi» sarebbe una bugia — l'impostazione non è «Solo Wi-Fi» — e chi la legge
- * non ha nessuna domanda a cui rispondere. Con «Chiedi» l'errore arriva da un
- * gesto che la finestra non può chiedere (la notifica, i tasti, l'auto, il
- * brano dopo), e la frase dice di aprire Rymembra e riprovare da lì (S11-4).
- *
- * `stato` è quello del pannello; di serie quello di adesso.
- */
-export function chiaveDelTestoErrore(
-  chiave: string,
-  stato: StatoLontano | null = archivioLontano.leggi(),
-): string {
-  return chiaveSecondoIDatiMobili(chiave, stato?.datiMobili);
-}
-
-/**
- * La regola di [`chiaveDelTestoErrore`], dato solo quel che sceglie la frase:
- * l'impostazione «Dati mobili» di chi legge.
- *
- * A parte perché una fascia già aperta la rilegge a ogni cambio dell'impostazione
- * (`guastoAdesso`): nata con «Chiedi», diceva «premi play e ti chiederà» anche
- * dopo che la finestrella era stata chiusa con «Solo Wi-Fi», e la scelta ormai era
- * «no» (AVD-2).
- */
-export function chiaveSecondoIDatiMobili(
-  chiave: string,
-  datiMobili: DatiMobili | null | undefined,
-): string {
-  if (chiave === "errors.lontano.reteAConsumo" && datiMobili === "chiedi") {
-    return "errors.lontano.reteAConsumo.chiedi";
-  }
-  return chiave;
-}
-
-/**
  * La fascia «sei sui dati mobili e non si può» non descrive più niente: chi legge
- * ha risposto «Sì» (la finestrella «Usare i dati mobili?», o le impostazioni).
+ * ha acceso «Download con rete mobile» nelle Impostazioni, e la scelta è «Sì».
  *
- * Con «Sì» nessuna delle due frasi dice il vero — «Solo Wi-Fi è attivo» e «premi
- * play e ti chiederà» —, e la regola di [`chiaveSecondoIDatiMobili`] sceglierebbe la
- * prima, falsa. Quindi la fascia si ritira, e fino a quel momento resta con la frase
- * con cui era nata (`guastoAdesso`). Con «Chiedi» e «Solo Wi-Fi» dice ancora il
- * vero, ciascuna la sua.
+ * La frase dice che l'interruttore è spento, e con «Sì» non è più vero: la fascia
+ * si ritira, e fino a quel momento resta con la frase con cui era nata
+ * (`guastoAdesso`). Con «No» dice ancora il vero.
  */
 export function fasciaDaRitirarePerDatiMobili(
   codice: string | null | undefined,
@@ -1010,10 +901,9 @@ export function fasciaDaRitirarePerDatiMobili(
 }
 
 /**
- * La chiave del motivo di un brano saltato (`riproduzione:saltato`), con
- * l'impostazione «Dati mobili» di chi legge: la regola di
- * [`chiaveSecondoIDatiMobili`]. `null` quando il motivo non vale più: con «Sì» i
- * dati mobili non fermano niente, e l'avviso dice solo che il brano è stato saltato
+ * La chiave del motivo di un brano saltato (`riproduzione:saltato`): quella del
+ * codice, `errors.<codice>`. `null` quando il motivo non vale più: con «Sì» i dati
+ * mobili non fermano niente, e l'avviso dice solo che il brano è stato saltato
  * ([`fasciaDaRitirarePerDatiMobili`]).
  */
 export function chiaveDelMotivoDelSalto(
@@ -1021,5 +911,5 @@ export function chiaveDelMotivoDelSalto(
   datiMobili: DatiMobili | null | undefined,
 ): string | null {
   if (fasciaDaRitirarePerDatiMobili(codice, datiMobili)) return null;
-  return chiaveSecondoIDatiMobili(`errors.${codice}`, datiMobili);
+  return `errors.${codice}`;
 }

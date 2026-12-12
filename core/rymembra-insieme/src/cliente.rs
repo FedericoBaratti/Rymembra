@@ -21,6 +21,16 @@
 //! Fino alla revisione del 26 ottobre li faceva lui, e un annullo arrivato
 //! durante la stretta aspettava la fine della stretta.
 //!
+//! # Il rimpiazzo
+//!
+//! Buttata una connessione per un annullo, se ne apre subito un'altra **in
+//! sottofondo** ([`Vivaio::rimpiazza`]). Chi ha annullato sta quasi sempre per
+//! chiedere di nuovo — un salto è un annullo e poi una lettura dal punto
+//! nuovo — e trova libera l'altra connessione; ma al salto dopo l'avrebbe
+//! trovata occupata o buttata, e avrebbe pagato lui il collegamento e la
+//! stretta prima del primo byte. Via internet sono diversi giri di andata e
+//! ritorno, a ogni spostamento del cursore.
+//!
 //! # La riconnessione
 //!
 //! Una connessione che cade prima della risposta (l'host l'ha chiusa per il
@@ -32,7 +42,7 @@
 //! lettura. Non si richiede dopo un silenzio intero senza risposta: un host
 //! che non risponde da quindici secondi non risponderà nei quindici dopo.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -53,9 +63,17 @@ use crate::trasporto::{Trasporto, Uso};
 /// Quante connessioni di lettura verso lo stesso host. Vedi il `//!`.
 pub(crate) const CONNESSIONI_DI_LETTURA: usize = 2;
 
-/// La bandiera alzata?
-fn annullato(annullo: Option<&AtomicBool>) -> bool {
-    annullo.is_some_and(|a| a.load(Ordering::SeqCst))
+/// Chi ha chiesto una lettura ha smesso di volerla?
+///
+/// Una domanda e non una bandiera: chi legge per il lettore ne ha due da
+/// guardare insieme — quella della sessione che finisce e quella del salto che
+/// rende inutile il blocco in arrivo — e una bandiera sola portava fin qui
+/// soltanto la prima. Un salto aspettava così la fine del blocco in volo.
+pub(crate) type Annullo<'a> = &'a dyn Fn() -> bool;
+
+/// La lettura è annullata?
+fn annullato(annullo: Annullo<'_>) -> bool {
+    annullo()
 }
 
 /// Le connessioni di lettura verso un host.
@@ -63,6 +81,15 @@ pub(crate) struct Vivaio {
     rete: Arc<Condiviso>,
     ospite: Dove,
     pari: ChiavePubblica,
+    /// In un `Arc` perché il filo che apre un rimpiazzo ci consegna la
+    /// connessione quando il vivaio non lo sta aspettando: vedi
+    /// [`Vivaio::rimpiazza`].
+    banco: Arc<Banco>,
+}
+
+/// Lo stato del vivaio e chi ne aspetta i cambi.
+#[derive(Default)]
+struct Banco {
     stato: Mutex<StatoVivaio>,
     cambiato: Condvar,
 }
@@ -73,6 +100,8 @@ pub(crate) struct Vivaio {
 struct StatoVivaio {
     libere: Vec<Arc<Collegamento>>,
     quante: usize,
+    /// Il vivaio non c'è più: un rimpiazzo che arriva adesso si chiude.
+    chiuso: bool,
 }
 
 impl std::fmt::Debug for Vivaio {
@@ -101,8 +130,7 @@ impl Vivaio {
             rete,
             ospite,
             pari,
-            stato: Mutex::new(StatoVivaio::default()),
-            cambiato: Condvar::new(),
+            banco: Arc::new(Banco::default()),
         }
     }
 
@@ -117,7 +145,7 @@ impl Vivaio {
         &self,
         gettone: &Gettone,
         chiesto: Chiesto,
-        annullo: Option<&AtomicBool>,
+        annullo: Annullo<'_>,
     ) -> Result<Risposta, AppError> {
         for tentativo in 0..2 {
             let collegamento = self.prendi(annullo)?;
@@ -128,6 +156,7 @@ impl Vivaio {
                 }
                 Andata::Annullata => {
                     self.butta(&collegamento);
+                    self.rimpiazza();
                     return Err(annullata());
                 }
                 Andata::Caduta if tentativo == 0 => self.butta(&collegamento),
@@ -142,8 +171,8 @@ impl Vivaio {
 
     /// Una connessione libera, o una nuova se ce n'è posto, o aspetta che se
     /// ne liberi una.
-    fn prendi(&self, annullo: Option<&AtomicBool>) -> Result<Arc<Collegamento>, AppError> {
-        let mut stato = chiave(&self.stato);
+    fn prendi(&self, annullo: Annullo<'_>) -> Result<Arc<Collegamento>, AppError> {
+        let mut stato = chiave(&self.banco.stato);
         loop {
             if annullato(annullo) {
                 return Err(annullata());
@@ -166,15 +195,16 @@ impl Vivaio {
                 return match self.apri(annullo) {
                     Ok(collegamento) => Ok(collegamento),
                     Err(err) => {
-                        let mut stato = chiave(&self.stato);
+                        let mut stato = chiave(&self.banco.stato);
                         stato.quante = stato.quante.saturating_sub(1);
                         drop(stato);
-                        self.cambiato.notify_one();
+                        self.banco.cambiato.notify_one();
                         Err(err)
                     }
                 };
             }
             stato = self
+                .banco
                 .cambiato
                 .wait_timeout(stato, RESPIRO_LETTURA)
                 .map_or_else(|e| e.into_inner().0, |(s, _)| s);
@@ -188,7 +218,7 @@ impl Vivaio {
     /// [`RESPIRO_LETTURA`]: vedi «L'annullo». Un annullo torna subito; il
     /// filo finisce per conto suo, e la connessione che apre dopo, che non
     /// aspetta più nessuno, la taglia.
-    fn apri(&self, annullo: Option<&AtomicBool>) -> Result<Arc<Collegamento>, AppError> {
+    fn apri(&self, annullo: Annullo<'_>) -> Result<Arc<Collegamento>, AppError> {
         let recapito = Arc::new(Recapito::default());
         let per_il_filo = Arc::clone(&recapito);
         let (ospite, pari) = (self.ospite.clone(), self.pari);
@@ -236,23 +266,64 @@ impl Vivaio {
 
     /// Rende una connessione che ha finito il suo lavoro.
     fn rendi(&self, collegamento: Arc<Collegamento>) {
-        let mut stato = chiave(&self.stato);
+        let mut stato = chiave(&self.banco.stato);
         if collegamento.chiusa() {
             stato.quante = stato.quante.saturating_sub(1);
         } else {
             stato.libere.push(collegamento);
         }
         drop(stato);
-        self.cambiato.notify_one();
+        self.banco.cambiato.notify_one();
     }
 
     /// Butta una connessione: vedi «L'annullo».
     fn butta(&self, collegamento: &Collegamento) {
         collegamento.chiudi(None, Modo::Taglio);
-        let mut stato = chiave(&self.stato);
+        let mut stato = chiave(&self.banco.stato);
         stato.quante = stato.quante.saturating_sub(1);
         drop(stato);
-        self.cambiato.notify_one();
+        self.banco.cambiato.notify_one();
+    }
+
+    /// Apre in sottofondo una connessione al posto di quella appena buttata,
+    /// se c'è posto: vedi «Il rimpiazzo». Chi chiama non la aspetta.
+    ///
+    /// Il posto si prende prima di aprire, come in [`Vivaio::prendi`]: così
+    /// due rimpiazzi insieme non ne aprono una di troppo. Se l'apertura non
+    /// riesce il posto si rende, e nessuno lo viene a sapere — la prossima
+    /// lettura apre la sua, e il perché lo dirà lei.
+    fn rimpiazza(&self) {
+        {
+            let mut stato = chiave(&self.banco.stato);
+            if stato.chiuso || stato.quante >= CONNESSIONI_DI_LETTURA {
+                return;
+            }
+            stato.quante = stato.quante.saturating_add(1);
+        }
+        let banco = Arc::clone(&self.banco);
+        let (ospite, pari) = (self.ospite.clone(), self.pari);
+        let per_il_filo = Arc::clone(&banco);
+        let partito = self.rete.filo("apre", move |rete| {
+            let esito = apri_qui(&rete, ospite, pari);
+            let mut stato = chiave(&per_il_filo.stato);
+            match esito {
+                Ok(collegamento) if !stato.chiuso => stato.libere.push(collegamento),
+                Ok(collegamento) => {
+                    // Il vivaio se n'è andato mentre si apriva: non serve più.
+                    stato.quante = stato.quante.saturating_sub(1);
+                    drop(stato);
+                    collegamento.chiudi(None, Modo::Taglio);
+                    return;
+                }
+                Err(_) => stato.quante = stato.quante.saturating_sub(1),
+            }
+            drop(stato);
+            per_il_filo.cambiato.notify_one();
+        });
+        if !partito {
+            let mut stato = chiave(&banco.stato);
+            stato.quante = stato.quante.saturating_sub(1);
+        }
     }
 
     /// Una richiesta su una connessione, fino alla risposta.
@@ -261,17 +332,22 @@ impl Vivaio {
         collegamento: &Collegamento,
         gettone: &Gettone,
         chiesto: Chiesto,
-        annullo: Option<&AtomicBool>,
+        annullo: Annullo<'_>,
     ) -> Andata {
         let lettura = self.rete.prossima_lettura.fetch_add(1, Ordering::Relaxed);
         let (dai, prendi) = sync_channel(1);
         chiave(&collegamento.attese).insert(lettura, dai);
         let parola = match chiesto {
-            Chiesto::Byte { da, quanti } => Trasporto::Leggi {
+            Chiesto::Byte {
+                da,
+                quanti,
+                leggera,
+            } => Trasporto::Leggi {
                 lettura,
                 gettone: *gettone,
                 da,
                 quanti,
+                leggera,
             },
             Chiesto::Copertina => Trasporto::Copertina {
                 lettura,
@@ -380,7 +456,12 @@ impl Drop for Vivaio {
     /// L'ultimo `LettoreRemoto` che se ne va chiude le sue connessioni:
     /// tenerle aperte vorrebbe dire due posti occupati sull'host per niente.
     fn drop(&mut self) {
-        let libere = std::mem::take(&mut chiave(&self.stato).libere);
+        let libere = {
+            let mut stato = chiave(&self.banco.stato);
+            // Un rimpiazzo ancora in apertura si chiude da sé quando arriva.
+            stato.chiuso = true;
+            std::mem::take(&mut stato.libere)
+        };
         for collegamento in libere {
             collegamento.chiudi(None, Modo::Cortese);
         }
@@ -393,20 +474,32 @@ impl Drop for Vivaio {
 /// così una risposta più corta di quella chiesta vuol dire sempre «fine del
 /// file», come promette `LettoreRemoto::pezzo`, e mai «l'host ne manda al più
 /// due mega».
+///
+/// Il terzo valore dice se i byte sono della copia leggera. Due finestre della
+/// stessa lettura, una della copia e una del file, sono `insieme.fileCambiato`:
+/// cucite insieme non sarebbero né l'una né l'altro.
 pub(crate) fn a_finestre(
     da: u64,
     quanti: u64,
     mut una: impl FnMut(u64, u64) -> Result<Risposta, AppError>,
-) -> Result<(Vec<u8>, u64), AppError> {
+) -> Result<(Vec<u8>, u64, bool), AppError> {
     let mut fuori: Vec<u8> = Vec::new();
     let mut posto = da;
     let mut resta = quanti;
+    let mut di_prima: Option<bool> = None;
     loop {
         let passo = resta.min(LETTURA_MASSIMA);
-        let (byte, totale) = match una(posto, passo)? {
-            Risposta::Byte { totale, byte } => (byte, totale),
+        let (byte, totale, leggera) = match una(posto, passo)? {
+            Risposta::Byte {
+                totale,
+                byte,
+                leggera,
+            } => (byte, totale, leggera),
             Risposta::Rifiutata(codice) => return Err(errore(codice)),
         };
+        if *di_prima.get_or_insert(leggera) != leggera {
+            return Err(errore(ErrorCodeKind::InsiemeFileCambiato));
+        }
         let letti = u64::try_from(byte.len()).unwrap_or(u64::MAX);
         if letti > passo {
             // Più di quel che si è chiesto: chi risponde non sa contare, e i
@@ -421,7 +514,7 @@ pub(crate) fn a_finestre(
         resta = resta.saturating_sub(letti);
         posto = posto.saturating_add(letti);
         if letti < passo || resta == 0 {
-            return Ok((fuori, totale));
+            return Ok((fuori, totale, leggera));
         }
     }
 }
@@ -432,7 +525,7 @@ pub(crate) fn qui(
     rete: &Arc<Condiviso>,
     gettone: &Gettone,
     chiesto: Chiesto,
-    annullo: Option<&AtomicBool>,
+    annullo: Annullo<'_>,
 ) -> Result<Risposta, AppError> {
     if annullato(annullo) {
         return Err(annullata());
@@ -468,12 +561,13 @@ mod prove {
     #[test]
     fn a_finestre_spezza_e_ricompone_nell_ordine() {
         let mut chiamate = Vec::new();
-        let (letti, totale) = a_finestre(7, 2 * M + 5, |da, quanti| {
+        let (letti, totale, _) = a_finestre(7, 2 * M + 5, |da, quanti| {
             chiamate.push((da, quanti));
             let segno = u8::try_from(chiamate.len()).expect("sta");
             Ok(Risposta::Byte {
                 totale: 99 * M,
                 byte: byte(quanti, segno),
+                leggera: false,
             })
         })
         .expect("tre finestre");
@@ -492,12 +586,13 @@ mod prove {
     #[test]
     fn una_risposta_corta_e_la_fine_del_file() {
         let mut chiamate = Vec::new();
-        let (letti, totale) = a_finestre(0, 3 * M, |da, quanti| {
+        let (letti, totale, _) = a_finestre(0, 3 * M, |da, quanti| {
             chiamate.push((da, quanti));
             let quanti = if da == 0 { quanti } else { 10 };
             Ok(Risposta::Byte {
                 totale: M + 10,
                 byte: byte(quanti, 1),
+                leggera: false,
             })
         })
         .expect("fine del file");
@@ -516,10 +611,35 @@ mod prove {
             Ok(Risposta::Byte {
                 totale: 1_000,
                 byte: byte(quanti + 1, 1),
+                leggera: false,
             })
         })
         .expect_err("uno di troppo");
         assert_eq!(err.code().kind().code(), "insieme.protocollo");
+    }
+
+    #[test]
+    fn la_copia_leggera_passa_e_non_si_cuce_col_file() {
+        let (_, _, leggera) = a_finestre(0, 2 * M, |_, quanti| {
+            Ok(Risposta::Byte {
+                totale: 9 * M,
+                byte: byte(quanti, 1),
+                leggera: true,
+            })
+        })
+        .expect("tutta copia");
+        assert!(leggera);
+        // La copia sparita fra una finestra e l'altra: chi ospita manda il
+        // file, e i suoi byte non vanno dopo quelli della copia.
+        let err = a_finestre(0, 2 * M, |da, quanti| {
+            Ok(Risposta::Byte {
+                totale: 9 * M,
+                byte: byte(quanti, 1),
+                leggera: da == 0,
+            })
+        })
+        .expect_err("metà e metà");
+        assert_eq!(err.code().kind().code(), "insieme.fileCambiato");
     }
 
     #[test]
@@ -529,6 +649,7 @@ mod prove {
                 Ok(Risposta::Byte {
                     totale: 2 * M,
                     byte: byte(quanti, 1),
+                    leggera: false,
                 })
             } else {
                 Ok(Risposta::Rifiutata(ErrorCodeKind::InsiemeFileCambiato))

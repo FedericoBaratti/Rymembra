@@ -48,6 +48,7 @@ use rymembra_domain::eredita;
 use rymembra_domain::errors::{AppError, ErrorCode};
 
 use crate::contatore::Contatore;
+use crate::raccolta::{self, CAPACITA_RACCOLTA, CartellaDiPlaylist};
 use crate::registro::{Interruttore, Momento, Registro, Scelta, Voto, fondi_istanti, fondi_mappa};
 use crate::sequenza::Sequenza;
 
@@ -95,7 +96,10 @@ const LUNGHEZZA_MASSIMA_CAPACITA: usize = 64;
 /// I segni che questa versione scrive nel proprio documento.
 #[must_use]
 pub fn capacita_di_questa_versione() -> BTreeSet<String> {
-    BTreeSet::from([CAPACITA_VOCI_ASSENTI.to_owned()])
+    BTreeSet::from([
+        CAPACITA_VOCI_ASSENTI.to_owned(),
+        CAPACITA_RACCOLTA.to_owned(),
+    ])
 }
 
 /// Il nome del servizio nei codici d'errore.
@@ -238,6 +242,52 @@ pub struct PlaylistSincronizzata {
     /// regole, ed è per questo che resta vera anche sui brani che l'altro non ha.
     #[serde(default, skip_serializing_if = "Sequenza::e_vuota")]
     pub sequenza: Sequenza,
+    /// La cartella di playlist in cui sta, per chiave (vedi
+    /// [`Contenuto::cartelle_playlist`]). `None` è la radice della libreria.
+    ///
+    /// Dalla 3.3.1: una 3.3.0 non la scrive e non la legge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartella: Option<String>,
+    /// L'impronta della copertina scelta per questa playlist, se ne ha una
+    /// propria. I byte stanno in [`Contenuto::copertine`].
+    ///
+    /// Dalla 3.3.1, come `cartella`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copertina: Option<String>,
+    /// Viene da un documento che non conosce `cartella` e `copertina` — una
+    /// 3.3.0, che non dichiara [`CAPACITA_RACCOLTA`] —: i suoi due `None` non
+    /// dicono «alla radice, senza copertina», dicono «non lo so». Non viaggia:
+    /// lo mette chi legge il documento ([`interpreta`]), e lo guarda la fusione
+    /// ([`Registro::fondi`]).
+    #[serde(skip)]
+    pub senza_raccolta: bool,
+}
+
+impl PlaylistSincronizzata {
+    /// La testata, nell'ordine in cui decide una parità: vedi [`Registro::fondi`].
+    #[expect(
+        clippy::type_complexity,
+        reason = "una tupla da confrontare, che non esce di qui"
+    )]
+    fn testata(
+        &self,
+    ) -> (
+        &String,
+        &Option<String>,
+        bool,
+        &Option<String>,
+        &Option<String>,
+        &Option<String>,
+    ) {
+        (
+            &self.nome,
+            &self.descrizione,
+            self.smart,
+            &self.regole,
+            &self.cartella,
+            &self.copertina,
+        )
+    }
 }
 
 impl Registro for PlaylistSincronizzata {
@@ -250,19 +300,36 @@ impl Registro for PlaylistSincronizzata {
             (0, altra) | (altra, 0) => altra,
             (mia, altra) => mia.min(altra),
         };
-        let mut vincitore = match self.at.cmp(&altro.at) {
-            std::cmp::Ordering::Greater => self.clone(),
-            std::cmp::Ordering::Less => altro.clone(),
+        let vince_questa = match self.at.cmp(&altro.at) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
             // A parità esatta serve una regola qualsiasi purché sia la stessa su
-            // tutti i dispositivi: l'ordine di due nomi non dipende da chi guarda.
-            std::cmp::Ordering::Equal => {
-                if self.nome >= altro.nome {
-                    self.clone()
-                } else {
-                    altro.clone()
-                }
-            }
+            // tutti i dispositivi: l'ordine di due testate non dipende da chi
+            // guarda. Si confronta la testata intera, non il solo nome: due
+            // testate con lo stesso nome davano la vittoria a chi stava a
+            // sinistra, cioè all'ordine dei documenti.
+            //
+            // E `None` viene prima di `Some`, quindi fra due testate uguali
+            // tranne cartella e copertina vince quella che le ha. Serve: una
+            // 3.3.0 ripubblica la playlist fusa **con la stessa data** e senza
+            // quei due campi, e la sua eco non deve toglierli dappertutto.
+            std::cmp::Ordering::Equal => self.testata() >= altro.testata(),
         };
+        let (mut vincitore, perdente) = if vince_questa {
+            (self.clone(), altro)
+        } else {
+            (altro.clone(), self)
+        };
+        // Una 3.3.0 che tocca la playlist dopo — un brano aggiunto, la
+        // descrizione — vince sul nome e sul resto, ma di cartella e copertina
+        // non sa niente: le prende da chi le sa. Prima la sua testata senza
+        // quei due campi vinceva intera, e la playlist usciva dalla sua
+        // cartella e perdeva la copertina su ogni dispositivo.
+        if vincitore.senza_raccolta && !perdente.senza_raccolta {
+            vincitore.cartella.clone_from(&perdente.cartella);
+            vincitore.copertina.clone_from(&perdente.copertina);
+            vincitore.senza_raccolta = false;
+        }
         vincitore.sequenza = sequenza;
         vincitore.creata_at = creata_at;
         vincitore
@@ -341,6 +408,20 @@ pub struct Contenuto {
     /// altri lo trova qui.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub capacita: BTreeSet<String>,
+    /// Le cartelle di playlist: chiave → nome, data, se è stata tolta.
+    ///
+    /// Dalla 3.3.1, con i due campi sotto: vedi [`crate::raccolta`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cartelle_playlist: BTreeMap<String, CartellaDiPlaylist>,
+    /// Le voci fissate in cima alla libreria: `tipo:chiave` → fissata o no, e
+    /// quando (vedi [`raccolta::chiave_fissato`]). Uno «sfissa» resta come
+    /// voce spenta, perché viaggi.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fissati: BTreeMap<String, Interruttore>,
+    /// Le copertine proprie delle playlist: impronta → JPEG ridotto, in
+    /// esadecimale. Solo quelle che le playlist di questo documento usano.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copertine: BTreeMap<String, String>,
 }
 
 impl Registro for Contenuto {
@@ -371,6 +452,9 @@ impl Registro for Contenuto {
                 (None, None) => None,
             },
             capacita: self.capacita.union(&altro.capacita).cloned().collect(),
+            cartelle_playlist: fondi_mappa(&self.cartelle_playlist, &altro.cartelle_playlist),
+            fissati: fondi_mappa(&self.fissati, &altro.fissati),
+            copertine: unisci_testi(&self.copertine, &altro.copertine),
         }
     }
 }
@@ -581,6 +665,14 @@ pub fn interpreta(compresso: &[u8]) -> Result<Documento, AppError> {
             .with_cause("il documento non ha un contenuto leggibile"));
     };
 
+    let capacita = segni(contenuto.get("capacita"));
+    let mut playlist: BTreeMap<String, PlaylistSincronizzata> = mappa(contenuto.get("playlist"));
+    if !capacita.contains(CAPACITA_RACCOLTA) {
+        for una in playlist.values_mut() {
+            una.senza_raccolta = true;
+        }
+    }
+
     Ok(Documento {
         version: u32::try_from(version).unwrap_or(VERSIONE),
         device: radice
@@ -599,7 +691,7 @@ pub fn interpreta(compresso: &[u8]) -> Result<Documento, AppError> {
             voti: mappa(contenuto.get("voti")),
             preferiti: mappa(contenuto.get("preferiti")),
             posizioni: mappa(contenuto.get("posizioni")),
-            playlist: mappa(contenuto.get("playlist")),
+            playlist,
             lapidi: Lapidi {
                 brani: istanti(contenuto.pointer("/lapidi/brani")),
                 playlist: istanti(contenuto.pointer("/lapidi/playlist")),
@@ -610,7 +702,10 @@ pub fn interpreta(compresso: &[u8]) -> Result<Documento, AppError> {
             skin_attiva: contenuto
                 .get("skin_attiva")
                 .and_then(|valore| serde_json::from_value(valore.clone()).ok()),
-            capacita: segni(contenuto.get("capacita")),
+            capacita,
+            cartelle_playlist: raccolta::cartelle(contenuto.get("cartelle_playlist")),
+            fissati: raccolta::fissati(contenuto.get("fissati")),
+            copertine: raccolta::copertine(contenuto.get("copertine")),
         },
     })
 }
@@ -1112,5 +1207,139 @@ mod prove {
             "le chiavi devono uscire ordinate, o l'impronta cambia da sola: {testo}"
         );
         assert_eq!(prima, impronta(&contenuto).expect("impronta"));
+    }
+
+    /// Una playlist con la data `at`, nella cartella e con la copertina dette.
+    fn playlist_in(
+        at: i64,
+        cartella: Option<&str>,
+        copertina: Option<&str>,
+    ) -> PlaylistSincronizzata {
+        PlaylistSincronizzata {
+            nome: "Estate".to_owned(),
+            at,
+            cartella: cartella.map(ToOwned::to_owned),
+            copertina: copertina.map(ToOwned::to_owned),
+            ..PlaylistSincronizzata::default()
+        }
+    }
+
+    #[test]
+    fn cartelle_fissati_e_copertine_fanno_il_giro() {
+        let impronta_copertina = "c".repeat(64);
+        // Una 3.3.1 dichiara `raccolta-1`: senza, chi legge segnerebbe le sue
+        // playlist come «di una 3.3.0» (`senza_raccolta`).
+        let mut contenuto = Contenuto {
+            capacita: capacita_di_questa_versione(),
+            ..Contenuto::default()
+        };
+        contenuto.playlist.insert(
+            "estate".to_owned(),
+            playlist_in(5, Some("k1"), Some(&impronta_copertina)),
+        );
+        contenuto.cartelle_playlist.insert(
+            "k1".to_owned(),
+            CartellaDiPlaylist {
+                nome: "Viaggi".to_owned(),
+                at: 3,
+                tolta: false,
+            },
+        );
+        contenuto.fissati.insert(
+            raccolta::chiave_fissato("playlist", "estate"),
+            Interruttore { on: true, at: 4 },
+        );
+        contenuto.copertine.insert(
+            impronta_copertina,
+            raccolta::in_esadecimale(&[0xff, 0xd8, 0xff]),
+        );
+        let documento = Documento::nuovo("telefono", contenuto.clone(), 9);
+        let letto = interpreta(&serializza(&documento).expect("serializza")).expect("interpreta");
+        assert_eq!(letto.content, contenuto);
+    }
+
+    #[test]
+    fn un_documento_della_330_senza_i_campi_nuovi_si_legge() {
+        let testo = serde_json::json!({
+            "version": 1,
+            "device": "vecchio",
+            "generatedAt": 1,
+            "content": {
+                "playlist": { "estate": { "nome": "Estate", "at": 5 } },
+                "capacita": ["voci-assenti-1"],
+            },
+        });
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(testo.to_string().as_bytes()).expect("scrive");
+        let letto = interpreta(&gz.finish().expect("chiude")).expect("interpreta");
+        let estate = letto
+            .content
+            .playlist
+            .get("estate")
+            .expect("la playlist c'è");
+        assert_eq!(estate.cartella, None);
+        assert_eq!(estate.copertina, None);
+        // Senza `raccolta-1` i due `None` vogliono dire «non lo so».
+        assert!(estate.senza_raccolta);
+        assert!(letto.content.cartelle_playlist.is_empty());
+        assert!(letto.content.fissati.is_empty());
+        assert!(letto.content.copertine.is_empty());
+    }
+
+    /// Una 3.3.0 ripubblica la playlist fusa con la stessa data e senza
+    /// cartella né copertina: la sua eco non deve toglierle, in nessun ordine.
+    #[test]
+    fn l_eco_di_una_330_non_toglie_cartella_e_copertina() {
+        let impronta_copertina = "d".repeat(64);
+        let nuova = playlist_in(7, Some("k1"), Some(&impronta_copertina));
+        let eco = playlist_in(7, None, None);
+        assert_eq!(nuova.fondi(&eco), nuova);
+        assert_eq!(eco.fondi(&nuova), nuova);
+        // Toccata dopo da una 3.3.1, la testata senza cartella vince: è una
+        // scelta.
+        let tolta_dopo = playlist_in(8, None, None);
+        assert_eq!(nuova.fondi(&tolta_dopo).cartella, None);
+        assert_eq!(tolta_dopo.fondi(&nuova).cartella, None);
+        // Toccata dopo da una 3.3.0 — un brano aggiunto, la descrizione —
+        // vince il resto, ma cartella e copertina restano quelle di chi le sa.
+        let mut della_330 = playlist_in(8, None, None);
+        della_330.descrizione = Some("aggiunto un brano".to_owned());
+        della_330.senza_raccolta = true;
+        for fusa in [nuova.fondi(&della_330), della_330.fondi(&nuova)] {
+            assert_eq!(fusa.descrizione.as_deref(), Some("aggiunto un brano"));
+            assert_eq!(fusa.cartella.as_deref(), Some("k1"));
+            assert_eq!(fusa.copertina.as_deref(), Some(impronta_copertina.as_str()));
+            assert!(!fusa.senza_raccolta);
+        }
+    }
+
+    #[test]
+    fn a_parita_la_testata_non_dipende_dall_ordine() {
+        let mut una = playlist_in(7, None, None);
+        una.descrizione = Some("a".to_owned());
+        let mut altra = playlist_in(7, None, None);
+        altra.descrizione = Some("b".to_owned());
+        assert_eq!(una.fondi(&altra), altra.fondi(&una));
+    }
+
+    /// «Brani preferiti» nasce fissato con la data zero su ogni dispositivo
+    /// appena migrato: uno «sfissa» vero, fatto altrove, vince sempre.
+    #[test]
+    fn il_fissato_di_serie_perde_contro_uno_sfissa_vero() {
+        let chiave = raccolta::chiave_fissato("preferiti", "");
+        let mut di_serie = Contenuto::default();
+        di_serie
+            .fissati
+            .insert(chiave.clone(), Interruttore { on: true, at: 0 });
+        let mut sfissato = Contenuto::default();
+        sfissato
+            .fissati
+            .insert(chiave.clone(), Interruttore { on: false, at: 42 });
+        for fuso in [di_serie.fondi(&sfissato), sfissato.fondi(&di_serie)] {
+            assert_eq!(
+                fuso.fissati.get(&chiave),
+                Some(&Interruttore { on: false, at: 42 })
+            );
+        }
     }
 }

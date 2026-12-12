@@ -88,8 +88,28 @@ pub const CHIAVE_ATTIVO: &str = "lontano.attivo";
 /// Il relay proprio, se ce n'è uno; assente, quelli pubblici di n0.
 pub const CHIAVE_RELAY: &str = "lontano.relay";
 
-/// I brani degli altri dispositivi sui dati mobili: vedi [`DatiMobili`].
+/// «Download con rete mobile»: vedi [`DatiMobili`].
 pub const CHIAVE_DATI_MOBILI: &str = "lontano.dati_mobili";
+
+/// L'interruttore «Qualità originale anche sulle linee lente». Spento di serie:
+/// un brano lossless di un altro dispositivo che passa da un relay o dai dati
+/// mobili si chiede al proprietario in versione leggera (Opus a 160 kbit/s),
+/// che passa dove il FLAC si ferma. Acceso, si chiede sempre l'originale.
+///
+/// Lo decide chi **ascolta**, quindi vale su ogni piattaforma. Sta sotto
+/// `lontano.*`, fuori dal profilo e dal backup: è un fatto delle linee di
+/// questa macchina, come `player.tampone_rete`.
+pub const CHIAVE_SEMPRE_ORIGINALE: &str = "lontano.sempre_originale";
+
+/// «Qualità in streaming» (dalla 3.3.1): i livelli dei brani degli altri
+/// dispositivi, uno per il Wi-Fi e uno per i dati mobili, come su Spotify.
+/// Prende il posto di [`CHIAVE_SEMPRE_ORIGINALE`], che si legge ancora quando
+/// questa manca e si scrive ancora per una 3.3.0 tornata indietro: vedi
+/// [`scegli_qualita`].
+///
+/// Sotto `lontano.*`, fuori dal profilo e dal backup, per la stessa ragione:
+/// è un fatto delle linee di questa macchina.
+pub const CHIAVE_QUALITA: &str = "lontano.qualita";
 
 /// L'interruttore «Resta attiva in sottofondo» del telefono: il servizio in
 /// primo piano che tiene il nodo acceso anche con l'app chiusa.
@@ -130,20 +150,107 @@ pub const CHIAVE_LASCIATI: &str = "lontano.lasciati";
 /// Il relay più lungo che si accetta: un indirizzo, non un testo.
 pub const MASSIMO_RELAY: usize = 300;
 
-/// Che fare dei brani di un altro dispositivo quando si è sui dati mobili
-/// («Solo Wi-Fi»). Vale per l'ascolto, gli scaricamenti e le sessioni via
-/// internet; la presenza e gli elenchi passano sempre, perché pesano poco.
+/// «Download con rete mobile»: gli scaricamenti dagli altri dispositivi
+/// usano anche i dati mobili, o aspettano il Wi-Fi.
+///
+/// # Come Spotify, dalla 3.3.1
+///
+/// Fino alla 3.3.0 era «Chiedi / Sì / Solo Wi-Fi» e valeva per tutto:
+/// l'ascolto, gli scaricamenti, le sessioni via internet. Dalla 3.3.1 ascoltare
+/// sui dati mobili non chiede più niente — la musica arriva in versione
+/// leggera, se non si è acceso «Qualità originale anche sulle linee lente» — e
+/// la scelta resta solo per gli scaricamenti, spenta di serie.
+///
+/// La chiave è la stessa e si legge in un altro modo, senza migrazione: [`Si`]
+/// vuol dire acceso — chi aveva detto sì ai dati mobili li aveva detti anche
+/// per scaricare —, [`Chiedi`] e [`No`] spento. [`impostazioni`] li converte
+/// leggendo, e [`Chiedi`] non esce dal nucleo. Si scrive solo `si` o `no`, che
+/// una 3.3.0 tornata indietro rilegge come «Sì» e «Solo Wi-Fi».
+///
+/// [`Si`]: DatiMobili::Si
+/// [`Chiedi`]: DatiMobili::Chiedi
+/// [`No`]: DatiMobili::No
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DatiMobili {
-    /// Lo si chiede, una volta: la risposta diventa [`DatiMobili::Si`] o
-    /// [`DatiMobili::No`].
+    /// Il valore di serie delle versioni di prima: vale spento.
     #[default]
     Chiedi,
-    /// Si usano.
+    /// Acceso: si scarica anche sui dati mobili.
     Si,
-    /// Si aspetta il Wi-Fi.
+    /// Spento: gli scaricamenti aspettano il Wi-Fi.
     No,
+}
+
+impl DatiMobili {
+    /// Si scarica anche sui dati mobili.
+    #[must_use]
+    pub const fn scarica_con_rete_mobile(self) -> bool {
+        matches!(self, Self::Si)
+    }
+}
+
+/// Un livello di qualità in streaming per i brani degli altri dispositivi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Livello {
+    /// Lo sceglie la linea, all'apertura del brano: l'originale in diretta,
+    /// la copia a 160 kbit/s di un file pesante attraverso il relay o sui
+    /// dati mobili. È quel che faceva la 3.3.0.
+    #[default]
+    Automatica,
+    /// Una copia a 64 kbit/s.
+    Bassa,
+    /// Una copia a 96 kbit/s.
+    Normale,
+    /// Una copia a 160 kbit/s.
+    Alta,
+    /// Una copia a 256 kbit/s.
+    Altissima,
+    /// Il file com'è, su ogni linea.
+    Originale,
+}
+
+impl Livello {
+    /// I kbit/s della copia di un livello fisso; `None` per
+    /// [`Livello::Automatica`] e [`Livello::Originale`]. Sono i livelli di
+    /// `rymembra_play::leggera::BITRATI_KBPS`, che chi fa la copia conosce.
+    #[must_use]
+    pub const fn kbps(self) -> Option<u32> {
+        match self {
+            Self::Bassa => Some(64),
+            Self::Normale => Some(96),
+            Self::Alta => Some(160),
+            Self::Altissima => Some(256),
+            Self::Automatica | Self::Originale => None,
+        }
+    }
+}
+
+/// «Qualità in streaming»: il livello sul Wi-Fi (o sul cavo) e quello sui
+/// dati mobili. Vedi [`CHIAVE_QUALITA`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Qualita {
+    /// Su una rete libera.
+    pub wifi: Livello,
+    /// Su una rete a consumo.
+    pub mobile: Livello,
+}
+
+impl Qualita {
+    /// L'originale su ogni linea: quel che voleva dire «Qualità originale
+    /// anche sulle linee lente» accesa.
+    pub const SEMPRE_ORIGINALE: Self = Self {
+        wifi: Livello::Originale,
+        mobile: Livello::Originale,
+    };
+
+    /// Il livello che vale su questa rete.
+    #[must_use]
+    pub const fn per(self, a_consumo: bool) -> Livello {
+        if a_consumo { self.mobile } else { self.wifi }
+    }
 }
 
 /// Le impostazioni del collegamento via internet.
@@ -153,8 +260,11 @@ pub struct Impostazioni {
     pub attivo: bool,
     /// Il relay proprio (`https://…`), se ce n'è uno.
     pub relay: Option<String>,
-    /// «Solo Wi-Fi».
+    /// «Download con rete mobile»: solo [`DatiMobili::Si`] o
+    /// [`DatiMobili::No`], mai [`DatiMobili::Chiedi`].
     pub dati_mobili: DatiMobili,
+    /// «Qualità in streaming»: vedi [`Qualita`].
+    pub qualita: Qualita,
     /// «Resta attiva in sottofondo» (solo sul telefono): il nodo non va più a
     /// dormire. Spento di serie, e **indipendente** da `attivo`: non
     /// accende la porta verso internet, che è un sì a parte.
@@ -177,10 +287,37 @@ pub fn impostazioni(connection: &Connection) -> Result<Impostazioni, AppError> {
         .unwrap_or(false);
     let relay = crate::settings::read(connection, CHIAVE_RELAY)?
         .and_then(|grezzo| relay_valido(&grezzo).ok());
-    let dati_mobili = crate::settings::read_json::<DatiMobili>(connection, CHIAVE_DATI_MOBILI)
+    // Il valore delle versioni di prima si converte qui, leggendo: «Chiedi»
+    // non esce dal nucleo. Vedi [`DatiMobili`].
+    let letta = crate::settings::read_json::<DatiMobili>(connection, CHIAVE_DATI_MOBILI)
         .ok()
         .flatten()
         .unwrap_or_default();
+    let dati_mobili = if letta.scarica_con_rete_mobile() {
+        DatiMobili::Si
+    } else {
+        DatiMobili::No
+    };
+    // La scelta della 3.3.0 si converte qui, leggendo: «Qualità originale
+    // anche sulle linee lente» accesa è l'originale su ogni linea, spenta è
+    // «Automatica», che fa quel che faceva lei.
+    let qualita = match crate::settings::read_json::<Qualita>(connection, CHIAVE_QUALITA)
+        .ok()
+        .flatten()
+    {
+        Some(qualita) => qualita,
+        None => {
+            let di_prima = crate::settings::read_json::<bool>(connection, CHIAVE_SEMPRE_ORIGINALE)
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if di_prima {
+                Qualita::SEMPRE_ORIGINALE
+            } else {
+                Qualita::default()
+            }
+        }
+    };
     let sottofondo = crate::settings::read_json::<bool>(connection, CHIAVE_SOTTOFONDO)
         .ok()
         .flatten()
@@ -193,6 +330,7 @@ pub fn impostazioni(connection: &Connection) -> Result<Impostazioni, AppError> {
         attivo,
         relay,
         dati_mobili,
+        qualita,
         sottofondo,
         parti_con_auto,
     })
@@ -261,13 +399,35 @@ pub fn scegli_relay(connection: &Connection, relay: Option<&str>) -> Result<(), 
     }
 }
 
-/// La scelta sui dati mobili.
+/// «Download con rete mobile». Si scrive solo `si` o `no`: vedi
+/// [`DatiMobili`].
 ///
 /// # Errori
 ///
 /// Quelli del database.
 pub fn scegli_dati_mobili(connection: &Connection, scelta: DatiMobili) -> Result<(), AppError> {
+    let scelta = if scelta.scarica_con_rete_mobile() {
+        DatiMobili::Si
+    } else {
+        DatiMobili::No
+    };
     crate::settings::write_json(connection, CHIAVE_DATI_MOBILI, &scelta)
+}
+
+/// «Qualità in streaming». Scrive anche [`CHIAVE_SEMPRE_ORIGINALE`] — accesa
+/// se è l'originale su ogni linea —, perché una 3.3.0 tornata indietro trovi
+/// la cosa più vicina a quel che si è scelto.
+///
+/// # Errori
+///
+/// Quelli del database.
+pub fn scegli_qualita(connection: &Connection, qualita: Qualita) -> Result<(), AppError> {
+    crate::settings::write_json(connection, CHIAVE_QUALITA, &qualita)?;
+    crate::settings::write_json(
+        connection,
+        CHIAVE_SEMPRE_ORIGINALE,
+        &(qualita == Qualita::SEMPRE_ORIGINALE),
+    )
 }
 
 /// Di quante righe la persona ha detto «Lasciali», per dispositivo
@@ -1061,7 +1221,14 @@ mod prove {
     fn le_impostazioni_hanno_un_valore_di_serie_e_il_relay_si_controlla() {
         let db = open_in_memory().unwrap();
         let c = &db.connection;
-        assert_eq!(impostazioni(c).unwrap(), Impostazioni::default());
+        assert_eq!(
+            impostazioni(c).unwrap(),
+            Impostazioni {
+                dati_mobili: DatiMobili::No,
+                ..Impostazioni::default()
+            },
+            "«Download con rete mobile» è spento di serie"
+        );
         attiva(c, true).unwrap();
         scegli_dati_mobili(c, DatiMobili::No).unwrap();
         scegli_relay(c, Some(" https://relay.example.org/ ")).unwrap();
@@ -1087,8 +1254,43 @@ mod prove {
         crate::settings::write(c, CHIAVE_DATI_MOBILI, "forse").unwrap();
         crate::settings::write(c, CHIAVE_ATTIVO, "{").unwrap();
         let rotte = impostazioni(c).unwrap();
-        assert_eq!(rotte.dati_mobili, DatiMobili::Chiedi);
+        assert_eq!(
+            rotte.dati_mobili,
+            DatiMobili::No,
+            "un valore rotto vale spento"
+        );
         assert!(!rotte.attivo);
+    }
+
+    /// Dalla 3.3.1 «Chiedi / Sì / Solo Wi-Fi» diventa «Download con rete
+    /// mobile», senza migrazione: «Sì» resta acceso, «Chiedi» e «Solo Wi-Fi»
+    /// valgono spento, e si scrive solo `si` o `no` — che una 3.3.0 rilegge.
+    #[test]
+    fn la_scelta_di_prima_sui_dati_mobili_si_converte_leggendo() {
+        let db = open_in_memory().unwrap();
+        let c = &db.connection;
+        for (scritto, letto) in [
+            ("\"si\"", DatiMobili::Si),
+            ("\"no\"", DatiMobili::No),
+            ("\"chiedi\"", DatiMobili::No),
+        ] {
+            crate::settings::write(c, CHIAVE_DATI_MOBILI, scritto).unwrap();
+            assert_eq!(impostazioni(c).unwrap().dati_mobili, letto, "{scritto}");
+        }
+        for (scelta, scritto) in [
+            (DatiMobili::Si, "\"si\""),
+            (DatiMobili::No, "\"no\""),
+            (DatiMobili::Chiedi, "\"no\""),
+        ] {
+            scegli_dati_mobili(c, scelta).unwrap();
+            assert_eq!(
+                crate::settings::read(c, CHIAVE_DATI_MOBILI)
+                    .unwrap()
+                    .as_deref(),
+                Some(scritto),
+                "{scelta:?}"
+            );
+        }
     }
 
     #[test]
@@ -1112,6 +1314,57 @@ mod prove {
         // in primo piano non si accende per un'impostazione che non si legge.
         crate::settings::write(c, CHIAVE_SOTTOFONDO, "{").unwrap();
         assert!(!impostazioni(c).unwrap().sottofondo);
+    }
+
+    #[test]
+    fn la_qualita_e_automatica_di_serie_e_quella_di_prima_si_converte_leggendo() {
+        let db = open_in_memory().unwrap();
+        let c = &db.connection;
+        assert_eq!(
+            impostazioni(c).unwrap().qualita,
+            Qualita::default(),
+            "«Automatica» di serie: quel che faceva la 3.3.0"
+        );
+        // Una 3.3.0 con «Qualità originale anche sulle linee lente» accesa.
+        crate::settings::write_json(c, CHIAVE_SEMPRE_ORIGINALE, &true).unwrap();
+        assert_eq!(impostazioni(c).unwrap().qualita, Qualita::SEMPRE_ORIGINALE);
+        // La scelta nuova vince, e lascia a una 3.3.0 la cosa più vicina.
+        let scelta = Qualita {
+            wifi: Livello::Originale,
+            mobile: Livello::Normale,
+        };
+        scegli_qualita(c, scelta).unwrap();
+        let lette = impostazioni(c).unwrap();
+        assert_eq!(lette.qualita, scelta);
+        assert_eq!(lette.qualita.per(false), Livello::Originale);
+        assert_eq!(lette.qualita.per(true), Livello::Normale);
+        assert_eq!(
+            crate::settings::read(c, CHIAVE_SEMPRE_ORIGINALE)
+                .unwrap()
+                .as_deref(),
+            Some("false")
+        );
+        scegli_qualita(c, Qualita::SEMPRE_ORIGINALE).unwrap();
+        assert_eq!(
+            crate::settings::read(c, CHIAVE_SEMPRE_ORIGINALE)
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+        assert!(!lette.attivo, "non tocca «Raggiungibile da internet»");
+        // Un valore illeggibile vale quella di prima, e poi quella di serie.
+        crate::settings::write(c, CHIAVE_QUALITA, "{\"wifi\":\"perfetta\"}").unwrap();
+        assert_eq!(impostazioni(c).unwrap().qualita, Qualita::SEMPRE_ORIGINALE);
+        crate::settings::write(c, CHIAVE_SEMPRE_ORIGINALE, "{").unwrap();
+        assert_eq!(impostazioni(c).unwrap().qualita, Qualita::default());
+        // Fatti di questa macchina: sotto `lontano.`, che il profilo lascia qui.
+        assert!(CHIAVE_QUALITA.starts_with("lontano."));
+        assert!(CHIAVE_SEMPRE_ORIGINALE.starts_with("lontano."));
+        // I kbit/s dei livelli fissi sono quelli che chi fa la copia conosce.
+        assert_eq!(Livello::Bassa.kbps(), Some(64));
+        assert_eq!(Livello::Altissima.kbps(), Some(256));
+        assert_eq!(Livello::Automatica.kbps(), None);
+        assert_eq!(Livello::Originale.kbps(), None);
     }
 
     #[test]

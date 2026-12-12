@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use crate::nucleo::Nucleo;
 use rymembra_domain::errors::{AppError, ErrorCode, ErrorCodeKind};
 use rymembra_insieme::messaggi::{
-    Ambito, AncoraSulFilo, Azione, Diritti, Dove, MASSIMO_AGGIUNTE, Messaggio, VoceSulFilo,
+    Ambito, AncoraSulFilo, Azione, Diritti, Dove, MASSIMO_AGGIUNTE, Messaggio, SorgenteSulFilo,
+    VoceSulFilo,
 };
 use rymembra_insieme::{ChiavePubblica, Gettone, IdConnessione};
 
@@ -56,27 +57,38 @@ impl Filo {
             .collect();
         // Il ruolo prima: vedi il `//!` di `filo`.
         self.ruolo(Ruolo::Host);
-        if let Err(err) = ponte::entra_come_host(&self.app) {
-            self.ruolo(Ruolo::Fuori);
-            accesa.rete.smetti_di_ospitare();
-            self.errore.get_or_insert(err);
-            return;
-        }
+        let fuori = match ponte::entra_come_host(&self.app) {
+            Ok(fuori) => fuori,
+            Err(err) => {
+                self.ruolo(Ruolo::Fuori);
+                accesa.rete.smetti_di_ospitare();
+                self.errore.get_or_insert(err);
+                return;
+            }
+        };
         // Le voci dei membri (fase 2) si leggono senza rete: i loro gettoni
         // sono inoltrati, e `lettore_locale` li chiede alla connessione di
         // servizio del membro che li possiede.
         let lettore = accesa.rete.lettore_locale();
-        self.dal_filo = Some(DalFilo::nuovo(lettore, self.posta.clone()));
+        // Chi ospita legge le voci dei membri senza rete (`lettore_locale`):
+        // della copia non c'è bisogno.
+        self.dal_filo = Some(DalFilo::nuovo(lettore, self.posta.clone(), false));
         nota!("[insieme] si ospita");
         self.sessione = self.sessione.wrapping_add(1);
         self.sessione_viva.store(self.sessione, Ordering::Release);
         self.preparazione.svuota();
         self.servite.svuota();
+        self.offerte.svuota();
         self.versione = 0;
         self.uid_dei_membri = 0;
         self.impronta_stato = None;
         self.nutri(Evento::Ospitato { porta });
         self.campanello();
+        // I brani della coda che stanno solo su un altro dispositivo: chi li ha
+        // non è ancora entrato, e restano fuori. Lo si dice, col loro numero.
+        if fuori > 0 {
+            self.avvisa(fasi::AVVISO_RESTANO_FUORI, Some(fuori.to_string()));
+        }
     }
 
     /// Il lettore di chi ospita è cambiato: voci nuove da descrivere, gettoni
@@ -100,6 +112,9 @@ impl Filo {
         // perché i loro byte non sono di questo PC.
         let altrui: HashSet<u64> = self.servite.altrui().map(|(uid, _)| uid).collect();
         tenere.extend(istantanea.coda.iter().filter(|uid| altrui.contains(uid)));
+        // E quelle appena accolte, che non sono ancora in coda: chi le ha
+        // chieste ce le mette fra un attimo. Vedi `accogli_le_voci`.
+        tenere.extend(self.offerte.da_tenere(&istantanea.coda, ora()));
         // Le voci di questo PC ancora da preparare si chiedono al loro filo,
         // in blocco e nell'ordine in cui serviranno: qui non si aspetta mai il
         // disco. Vedi `preparazione`.
@@ -149,6 +164,7 @@ impl Filo {
         // la pulizia ha la stessa finestra della loro, e non ne apre una sua.
         self.dimentica_le_copertine(&tolte);
         self.proprietari_di_chi_ospita(&istantanea);
+        self.prepara_le_copie(&istantanea);
         self.corrente = istantanea.corrente;
         // La calibrazione si legge dal lettore: la chiude anche un «prossimo»
         // o una voce scelta, e una copia tenuta qui resterebbe accesa sui clic
@@ -162,6 +178,33 @@ impl Filo {
         self.fotografa_host();
         self.manda_stato(&istantanea, false);
         self.manda_ancora();
+    }
+
+    /// Con qualcuno via internet, comincia le copie leggere della voce che
+    /// suona e di quella dopo, se sono file di questo PC: chi segue le
+    /// chiederà al posto dei file, e le trova pronte. Una volta per riga e per
+    /// sessione. Vedi `crate::lontano::prepara_copia_per_insieme`.
+    pub(super) fn prepara_le_copie(&mut self, istantanea: &ponte::Istantanea) {
+        if !self.membri_via_internet {
+            return;
+        }
+        let Some(corrente) = istantanea.corrente else {
+            return;
+        };
+        let dopo = istantanea
+            .coda
+            .iter()
+            .position(|uid| *uid == corrente)
+            .and_then(|i| istantanea.coda.get(i.saturating_add(1)))
+            .copied();
+        for uid in std::iter::once(corrente).chain(dopo) {
+            if let Some(file) = self.servite.da_copiare(uid)
+                && let Some(brano) = file.brano
+                && self.copie_preparate.insert(brano)
+            {
+                crate::lontano::prepara_copia_per_insieme(&self.app, file);
+            }
+        }
     }
 
     /// Esegue i servizi di una `Servite`: quella di chi ospita, o quella delle
@@ -227,7 +270,7 @@ impl Filo {
     }
 
     /// La chiave del membro con quel numero, dalla sua connessione.
-    fn chiave_del_membro(&self, membro: u32) -> Option<ChiavePubblica> {
+    pub(super) fn chiave_del_membro(&self, membro: u32) -> Option<ChiavePubblica> {
         let Fase::Ospita(o) = &self.s.fase else {
             return None;
         };
@@ -472,6 +515,12 @@ impl Filo {
     /// `Aggiungi` di un membro: le voci si rinumerano e si registrano coi loro
     /// gettoni inoltrati al membro. Metterle in coda, e farne partire la prima,
     /// tocca all'esecutore: è il lavoro che apre.
+    ///
+    /// I brani della libreria di questo PC che il membro nomina per id
+    /// (`SorgenteSulFilo::DiChiOspita`) non hanno gettoni da inoltrare:
+    /// restano al loro posto come [`DaAccodare::DiQui`], e diventano voci
+    /// nell'esecutore, che legge il database e sa se il membro li può
+    /// chiedere (vedi `ponte::voci_per_un_membro`).
     fn aggiungi_del_membro(
         &mut self,
         membro: u32,
@@ -480,13 +529,80 @@ impl Filo {
         suona: bool,
     ) -> Result<Lavoro, String> {
         let rifiutato = || ErrorCodeKind::InsiemeRifiutato.code().to_owned();
-        let (Some(chiave), Some(_)) = (self.chiave_del_membro(membro), &self.dal_filo) else {
+        let Some(chiave) = self.chiave_del_membro(membro) else {
             return Err(rifiutato());
         };
+        // Al loro posto: i brani di qui per riga, le voci del membro per il
+        // loro posto fra le sue.
+        let mut posti = Vec::with_capacity(voci.len());
+        let mut sue = Vec::with_capacity(voci.len());
+        for v in voci.into_iter().take(MASSIMO_AGGIUNTE) {
+            if let SorgenteSulFilo::DiChiOspita { riga } = v.sorgente {
+                posti.push(Err(riga));
+            } else {
+                posti.push(Ok(sue.len()));
+                sue.push(v);
+            }
+        }
+        let uids = self
+            .accogli_le_voci(membro, chiave, sue)
+            .ok_or_else(rifiutato)?;
+        let ordine = posti
+            .into_iter()
+            .filter_map(|posto| match posto {
+                Err(riga) => Some(DaAccodare::DiQui(riga)),
+                Ok(sua) => uids.get(sua).map(|uid| DaAccodare::DelMembro(*uid, 0)),
+            })
+            .collect();
+        let voci = con_le_maniglie(ordine, |uid| {
+            let dal = self.dal_filo.as_ref()?;
+            dal.registrate.get(&uid).and_then(|(_, m)| *m)
+        });
+        if voci.is_empty() {
+            self.togli_l_aggiunta(&uids, &HashSet::new());
+            return Err(rifiutato());
+        }
+        let di_qui = voci
+            .iter()
+            .filter(|v| matches!(v, DaAccodare::DiQui(_)))
+            .count();
+        nota!(
+            "[insieme] il membro {membro} aggiunge {} voci, {di_qui} della libreria di qui",
+            voci.len()
+        );
+        // La prima a suonare è la prima che va in coda: `esito_dell_aggiunta`
+        // la fa partire solo se è entrata.
+        Ok(Lavoro::Accoda {
+            voci,
+            dopo: dove == Dove::Dopo,
+            suona,
+            chiave,
+        })
+    }
+
+    /// Le voci proprie di un membro entrano nella sessione: rinumerate, servite
+    /// coi loro gettoni inoltrati alla connessione di servizio del membro, e
+    /// registrate nel lettore. Restituisce i loro `uid` nuovi, nell'ordine;
+    /// `None` se l'aggiunta intera si rifiuta — un gettone già in uso, o la
+    /// sessione che non c'è più —, e allora non resta niente di lei.
+    ///
+    /// Le voci non vanno in coda qui: ce le mette chi le ha chieste — l'esecutore
+    /// per un `Aggiungi` del membro, il comando che aspettava per una
+    /// `RichiestaBrani` di chi ospita. Fino ad allora il campanello le tiene,
+    /// per [`super::ATTESA_IN_CODA_MS`]: senza, una voce accolta un attimo
+    /// prima di un cambio del lettore se ne andava coi suoi gettoni, e la coda
+    /// riceveva una maniglia che nessuno serviva più.
+    pub(super) fn accogli_le_voci(
+        &mut self,
+        membro: u32,
+        chiave: ChiavePubblica,
+        voci: Vec<VoceSulFilo>,
+    ) -> Option<Vec<u64>> {
+        self.dal_filo.as_ref()?;
         let mut nuove = Vec::with_capacity(voci.len());
         let mut servizi = Vec::new();
         let mut altrui = false;
-        for mut v in voci.into_iter().take(MASSIMO_AGGIUNTE) {
+        for mut v in voci {
             // Gli `uid` li sceglie l'host: quelli del membro valgono solo per
             // lui, e due membri sceglierebbero gli stessi. `di` lo mette
             // l'host: un membro non può dire che una voce è di un altro.
@@ -521,34 +637,11 @@ impl Filo {
         if altrui || !respinti.is_empty() {
             nota!("[insieme] aggiunta del membro {membro} rifiutata: gettone già in uso");
             self.togli_l_aggiunta(&uids, &respinti);
-            return Err(rifiutato());
+            return None;
         }
         self.registra_dal_filo(nuove);
-        let registrate: Vec<(u64, i64)> = self
-            .dal_filo
-            .as_ref()
-            .map(|dal| {
-                uids.iter()
-                    .filter_map(|uid| {
-                        let maniglia = dal.registrate.get(uid).and_then(|(_, m)| *m)?;
-                        Some((*uid, maniglia))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if registrate.is_empty() {
-            self.togli_l_aggiunta(&uids, &HashSet::new());
-            return Err(rifiutato());
-        }
-        nota!("[insieme] il membro {membro} aggiunge {} voci", uids.len());
-        // La prima a suonare è la prima che va in coda: `esito_dell_aggiunta`
-        // la fa partire solo se è entrata.
-        let prima = registrate.first().map(|(uid, _)| *uid);
-        Ok(Lavoro::Accoda {
-            voci: registrate,
-            dopo: dove == Dove::Dopo,
-            suona: prima.filter(|_| suona),
-        })
+        self.offerte.accolte(&uids, ora());
+        Some(uids)
     }
 
     /// Un'aggiunta rifiutata a metà: le voci già contate si dimenticano, e i
@@ -623,6 +716,8 @@ impl Filo {
     /// Un membro non c'è più: le sue voci escono dalla coda, e i suoi gettoni
     /// inoltrati si dimenticano.
     pub(super) fn membro_uscito(&mut self, membro: u32) {
+        // Chi aspettava i suoi brani non li avrà: lo sa subito.
+        self.offerte.membro_uscito(membro);
         let uids = self.servite.di_membro(membro);
         if uids.is_empty() {
             return;
@@ -786,15 +881,28 @@ pub(super) fn prossima_da_preparare(
 pub(super) enum Lavoro {
     /// Un gesto di un membro (non `Aggiungi`).
     Azione(Azione),
-    /// Le voci di un `Aggiungi`, già registrate, in coda — `uid` e maniglia,
-    /// nell'ordine — e la prima a suonare, se il membro l'ha chiesto.
+    /// Le voci di un `Aggiungi` in coda, nell'ordine, e se la prima che
+    /// entra deve suonare. `chiave` è quella del membro, provata dalla
+    /// stretta: serve ai brani di qui ([`DaAccodare::DiQui`]).
     Accoda {
-        voci: Vec<(u64, i64)>,
+        voci: Vec<DaAccodare>,
         dopo: bool,
-        suona: Option<u64>,
+        suona: bool,
+        chiave: ChiavePubblica,
     },
     /// Le voci di un membro uscito, fuori dalla coda.
     Togli(Vec<u64>),
+}
+
+/// Una voce di un `Aggiungi` di un membro, al suo posto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DaAccodare {
+    /// Una voce del membro, già registrata: `uid` e maniglia.
+    DelMembro(u64, i64),
+    /// Un brano della libreria di questo PC, per id: diventa una voce
+    /// nell'esecutore, se il membro lo può chiedere (vedi
+    /// `ponte::voci_per_un_membro`).
+    DiQui(i64),
 }
 
 impl Lavoro {
@@ -947,16 +1055,53 @@ fn esegui(app: &Nucleo, lavoro: Lavoro) -> (Option<String>, Vec<u64>) {
     let codice_di = |err: &AppError| codice_sul_filo(err.code().kind().code());
     match lavoro {
         Lavoro::Azione(azione) => (fai(app, &azione), Vec::new()),
-        Lavoro::Accoda { voci, dopo, suona } => {
-            let maniglie: Vec<i64> = voci.iter().map(|(_, maniglia)| *maniglia).collect();
+        Lavoro::Accoda {
+            voci,
+            dopo,
+            suona,
+            chiave,
+        } => {
+            let del_membro = || -> Vec<u64> {
+                voci.iter()
+                    .filter_map(|v| match v {
+                        DaAccodare::DelMembro(uid, _) => Some(*uid),
+                        DaAccodare::DiQui(_) => None,
+                    })
+                    .collect()
+            };
+            let risolte = match risolvi(&voci, |righe| {
+                ponte::voci_per_un_membro(app, righe, &chiave.in_testo())
+            }) {
+                Ok(risolte) if !risolte.is_empty() => risolte,
+                // I brani di qui non c'erano (più), o non erano da condividere,
+                // e del membro non ce n'erano.
+                Ok(_) => {
+                    return (
+                        Some(ErrorCodeKind::InsiemeRifiutato.code().to_owned()),
+                        del_membro(),
+                    );
+                }
+                Err(err) => return (Some(codice_di(&err)), del_membro()),
+            };
+            let coppie: Vec<(u64, i64)> = risolte.iter().map(|(uid, m, _)| (*uid, *m)).collect();
+            let maniglie: Vec<i64> = coppie.iter().map(|(_, maniglia)| *maniglia).collect();
             let (entrate, esito) = ponte::accoda_maniglie(app, &maniglie, dopo);
-            esito_dell_aggiunta(
-                &voci,
+            let prima = coppie.first().map(|(uid, _)| *uid).filter(|_| suona);
+            let (codice, fuori) = esito_dell_aggiunta(
+                &coppie,
                 entrate,
                 esito.map_err(|err| codice_di(&err)),
-                suona,
+                prima,
                 |uid| fai(app, &Azione::Vai { uid }),
-            )
+            );
+            // Alla sessione tornano solo le voci del membro rimaste fuori, che
+            // hanno i loro inoltri da revocare: quelle di qui le ha già
+            // dimenticate `accoda_maniglie`.
+            let fuori = fuori
+                .into_iter()
+                .filter(|uid| risolte.iter().any(|(u, _, del)| u == uid && *del))
+                .collect();
+            (codice, fuori)
         }
         Lavoro::Togli(uids) => (
             ponte::togli_voci(app, &uids)
@@ -965,6 +1110,57 @@ fn esegui(app: &Nucleo, lavoro: Lavoro) -> (Option<String>, Vec<u64>) {
             Vec::new(),
         ),
     }
+}
+
+/// Le voci del membro di un `Aggiungi` con la maniglia che il registro ha
+/// dato loro, al loro posto; quelle che il registro non ha preso si saltano. I
+/// brani di qui restano come sono: diventano voci nell'esecutore. Un'aggiunta
+/// fatta solo di brani di qui non è vuota.
+pub(super) fn con_le_maniglie(
+    ordine: Vec<DaAccodare>,
+    maniglia: impl Fn(u64) -> Option<i64>,
+) -> Vec<DaAccodare> {
+    ordine
+        .into_iter()
+        .filter_map(|pezzo| match pezzo {
+            DaAccodare::DelMembro(uid, _) => Some(DaAccodare::DelMembro(uid, maniglia(uid)?)),
+            di_qui @ DaAccodare::DiQui(_) => Some(di_qui),
+        })
+        .collect()
+}
+
+/// Le voci di un `Aggiungi` con le loro maniglie, nell'ordine, e accanto se
+/// sono del membro: i brani di qui diventano voci con `apri` (tutti in una
+/// volta, al loro posto), e quelli che non entrano si saltano.
+///
+/// # Errori
+///
+/// Quelli di `apri`: per un membro che non può chiedere i brani di qui,
+/// `insieme.braniAltrui`.
+pub(super) fn risolvi(
+    voci: &[DaAccodare],
+    apri: impl FnOnce(&[i64]) -> Result<Vec<Option<(u64, i64)>>, AppError>,
+) -> Result<Vec<(u64, i64, bool)>, AppError> {
+    let righe: Vec<i64> = voci
+        .iter()
+        .filter_map(|v| match v {
+            DaAccodare::DiQui(riga) => Some(*riga),
+            DaAccodare::DelMembro(..) => None,
+        })
+        .collect();
+    let mut aperte = if righe.is_empty() {
+        Vec::new()
+    } else {
+        apri(&righe)?
+    }
+    .into_iter();
+    Ok(voci
+        .iter()
+        .filter_map(|v| match v {
+            DaAccodare::DelMembro(uid, maniglia) => Some((*uid, *maniglia, true)),
+            DaAccodare::DiQui(_) => aperte.next().flatten().map(|(uid, m)| (uid, m, false)),
+        })
+        .collect())
 }
 
 /// Com'è finito l'`Aggiungi` di un membro, sapendo quante delle sue `voci`

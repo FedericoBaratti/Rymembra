@@ -50,7 +50,7 @@ use rymembra_domain::nuvola::{Cambio, Servizio, TagNoti, VoceRemota, interessa};
 use rymembra_domain::tempo::istante_ms;
 use rymembra_net::flusso::Sorgente;
 use rymembra_net::http::{
-    Cancello, Corpo, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, origine, percento,
+    Cancello, Consegna, Corpo, Metodo, Pezzo, Rete, Richiesta, Rimandi, Risposta, origine, percento,
 };
 use serde_json::Value;
 
@@ -644,27 +644,35 @@ impl DaOneDrive {
         da: u64,
         quanti: u64,
         avanti: &dyn Fn() -> bool,
+        consegna: &mut Consegna<'_>,
     ) -> Result<Pezzo, AppError> {
         match bersaglio {
-            Bersaglio::Firmato(url) => self.flusso.intervallo_con(url, da, quanti, avanti, &[]),
+            Bersaglio::Firmato(url) => {
+                self.flusso
+                    .intervallo_verso(url, da, quanti, avanti, &[], None, consegna)
+            }
             Bersaglio::Graph => {
                 let permesso = self.graph.accesso.permesso()?;
-                let esito = self.flusso.intervallo_con(
+                let esito = self.flusso.intervallo_verso(
                     &self.contenuto,
                     da,
                     quanti,
                     avanti,
                     &[("authorization", &permesso.intestazione())],
+                    None,
+                    consegna,
                 );
                 match esito {
                     Err(err) if stato_http(&err) == Some(401) => {
                         let nuovo = self.graph.accesso.rifiutato(&permesso)?;
-                        self.flusso.intervallo_con(
+                        self.flusso.intervallo_verso(
                             &self.contenuto,
                             da,
                             quanti,
                             avanti,
                             &[("authorization", &nuovo.intestazione())],
+                            None,
+                            consegna,
                         )
                     }
                     altro => altro,
@@ -682,6 +690,7 @@ impl DaOneDrive {
         quanti: u64,
         avanti: &dyn Fn() -> bool,
         firmati: &mut Vec<String>,
+        consegna: &mut Consegna<'_>,
     ) -> Result<Pezzo, AppError> {
         let ricordato = self
             .bersaglio
@@ -695,13 +704,13 @@ impl DaOneDrive {
         if let Bersaglio::Firmato(url) = &bersaglio {
             firmati.push(url.clone());
         }
-        match self.leggi(&bersaglio, da, quanti, avanti) {
+        match self.leggi(&bersaglio, da, quanti, avanti, consegna) {
             Err(err) if matches!(bersaglio, Bersaglio::Firmato(_)) && firma_scaduta(&err) => {
                 let nuovo = self.risolvi()?;
                 if let Bersaglio::Firmato(url) = &nuovo {
                     firmati.push(url.clone());
                 }
-                self.leggi(&nuovo, da, quanti, avanti)
+                self.leggi(&nuovo, da, quanti, avanti, consegna)
             }
             altro => altro,
         }
@@ -752,8 +761,33 @@ impl Sorgente for DaOneDrive {
         quanti: u64,
         avanti: &dyn Fn() -> bool,
     ) -> Result<Pezzo, AppError> {
+        self.leggi_verso(da, quanti, avanti, &mut Consegna::raccolta())
+    }
+
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        self.leggi_verso(da, quanti, avanti, &mut Consegna::a_tratti(arriva))
+            .map(|pezzo| pezzo.totale)
+    }
+}
+
+impl DaOneDrive {
+    /// Il corpo di [`Sorgente::pezzo_finche`] e di [`Sorgente::pezzo_a_tratti`]:
+    /// le stesse regole, coi byte raccolti o consegnati mentre arrivano.
+    fn leggi_verso(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        consegna: &mut Consegna<'_>,
+    ) -> Result<Pezzo, AppError> {
         let mut firmati = Vec::new();
-        match self.tenta(da, quanti, avanti, &mut firmati) {
+        match self.tenta(da, quanti, avanti, &mut firmati, consegna) {
             // L'indirizzo a cui si è arrivati resta qui: è firmato, e a chi
             // legge non serve.
             Ok(pezzo) => Ok(Pezzo {

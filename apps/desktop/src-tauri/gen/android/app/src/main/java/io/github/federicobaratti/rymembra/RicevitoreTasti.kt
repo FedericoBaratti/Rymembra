@@ -35,5 +35,14 @@ import androidx.media3.session.MediaButtonReceiver
 @OptIn(UnstableApi::class)
 class RicevitoreTasti : MediaButtonReceiver() {
   override fun shouldStartForegroundService(context: Context, intent: Intent): Boolean =
-    Nucleo.pronto && Presenza.voluto(context)
+    puoPartireDaFuori(context)
+
+  companion object {
+    /**
+     * Si può far partire la musica da fuori dell'app — un tasto play, il widget,
+     * il riquadro delle Impostazioni rapide — senza che Android la chiuda: il
+     * nucleo c'è, e il sottofondo tiene il processo. Una regola sola per tutti.
+     */
+    fun puoPartireDaFuori(contesto: Context): Boolean = Nucleo.pronto && Presenza.voluto(contesto)
+  }
 }

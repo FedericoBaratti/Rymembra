@@ -134,6 +134,35 @@ export function esitoStrisciata({
 }
 
 /**
+ * Quanti pixel dal bordo sinistro dello schermo appartengono al gesto Indietro
+ * di Android: una strisciata che parte lì non è della riga.
+ */
+export const BORDO_DI_SISTEMA = 24;
+
+/**
+ * Una strisciata verso destra su una riga: «in coda» su un brano, «fissa» su
+ * una voce della Libreria. Vale oltre un quarto della larghezza, o con un colpo
+ * verso destra; mai se è partita dal bordo sinistro, dove il dito è del gesto
+ * Indietro del sistema.
+ */
+export function esitoVersoDestra({
+  dx,
+  vx,
+  larghezza,
+  partenzaX,
+}: {
+  dx: number;
+  vx: number;
+  larghezza: number;
+  /** Dove il dito ha toccato lo schermo, in pixel dal bordo sinistro. */
+  partenzaX: number;
+}): boolean {
+  if (partenzaX < BORDO_DI_SISTEMA || dx <= 0) return false;
+  const colpo = vx >= VELOCITA_COLPO;
+  return colpo || dx > larghezza / 4;
+}
+
+/**
  * Lo spostamento contro un bordo che non cede.
  *
  * Un foglio tirato verso l'alto non ha dove andare, ma un foglio che non si

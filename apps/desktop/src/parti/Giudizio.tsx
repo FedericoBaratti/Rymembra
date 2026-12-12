@@ -92,6 +92,8 @@ export const Giudizio = memo(function Giudizio({
           // lo stato «checked» delle skin. Lo stesso per il muto qui sotto.
           aria-pressed={brano.liked}
           aria-label={t("track.favorite")}
+          // Pieno apre «Salvato in» (`App`, `salvaBrano`).
+          aria-haspopup={brano.liked ? "dialog" : undefined}
           onClick={() => onPreferito(brano)}
         >
           <Icona

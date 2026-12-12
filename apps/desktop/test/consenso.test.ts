@@ -73,7 +73,8 @@ test("i dialoghi di «Ascolta insieme» sono consensi", () => {
   // «Mostra il codice» (02-14), nelle due vesti: sopra la pagina e dentro il
   // pannello.
   const attesa = insieme.slice(insieme.indexOf("function InAttesa"), insieme.indexOf("function AvvisoDiPassaggio"));
-  assert.equal([...attesa.matchAll(/data-consenso=""/g)].length, 4);
+  // Nella riga degli avvisi l'attributo passa da `dati` di `RigaAvviso`.
+  assert.equal([...attesa.matchAll(/data-consenso=""|"data-consenso": ""/g)].length, 4);
   // E la porta che si apre a chi sta sulla stessa rete.
   const firewall = insieme.slice(insieme.indexOf('t("together.firewall.title")'), insieme.indexOf("ospitaDopoIlFirewall(onErrore)"));
   assert.match(firewall, /consenso: true/);

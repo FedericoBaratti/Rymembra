@@ -13,9 +13,14 @@
 //! # L'ascolto
 //!
 //! Una riga di un altro dispositivo si apre in rete con [`DaLontano`], una
-//! sorgente a blocchi come quella d'«Ascolta insieme» sotto la stessa finestra
-//! scorrevole dei cataloghi (`apri_in_rete`, usato da `specchio::apri_riga`).
-//! Niente cache dei brani: si è scelto così, e un brano riascoltato si richiede.
+//! sorgente a blocchi come quella d'«Ascolta insieme» sotto lo stesso lettore
+//! dei cataloghi (`apri_in_rete`, usato da `specchio::apri_riga`) — ma con la
+//! politica larga: il file è di chi ascolta, e davanti al cursore se ne tiene
+//! in memoria quanto serve a non sentire la linea (`riproduzione::tampone`).
+//! I byte di un blocco si consegnano mentre arrivano ([`Pezzi::pezzo_a_tratti`]).
+//! Fino alla 3.3.0 niente cache **su disco** dei brani, e un brano
+//! riascoltato si richiedeva. Dalla 3.3.1, sul telefono, i byte passano dalla
+//! cache dei brani (`super::cache`), come su Spotify.
 //!
 //! # Gli ascolti
 //!
@@ -25,21 +30,21 @@
 //! quando l'altro risponde. La chiave di ogni ascolto rende innocuo un invio
 //! ripetuto.
 //!
-//! # «Solo Wi-Fi»
+//! # I dati mobili, come Spotify
 //!
-//! Su una rete a consumo — i dati mobili del telefono — un brano dell'altro
-//! si apre solo con «Usa i dati mobili» acceso. Con «Chiedi», il comando
-//! risponde `lontano.reteAConsumo` e la finestra chiede; la risposta diventa
-//! l'impostazione. Ma la finestra chiede solo ai gesti che parte da lei
-//! ([`ConLaPagina`]): dove nessuno può rispondere — un tasto, la notifica,
-//! Android Auto, il brano dopo, l'autoplay — «Chiedi» vale «No»: le righe solo
-//! remote si saltano, e la musica non si ferma (S11-3). Gli elenchi e le
-//! copertine passano sempre: pesano poco, e
-//! senza non si saprebbe cosa scegliere (le copertine si chiedono in
-//! `specchio::copertina_di_una_riga`). Su Windows la rete non è mai a
-//! consumo. La stessa regola vale per «Ascolta insieme» via internet
-//! (`lontano::insieme::dati_permessi`): entrare, accettare, invitare e
-//! ammettere su una connessione del collegamento.
+//! Dalla 3.3.1 ascoltare sui dati mobili non chiede niente: un brano
+//! dell'altro si apre su ogni rete, e su una a consumo arriva al livello di
+//! «Qualità in streaming sui dati mobili» (vedi [`kbps_da_chiedere`]).
+//! Così anche «Ascolta insieme» via internet. Fino alla 3.3.0 c'era «Chiedi /
+//! Sì / Solo Wi-Fi», con la finestrella «Usare i dati mobili?» e le righe
+//! saltate dove nessuno poteva rispondere: la ripresa da sola dopo un buco di
+//! rete, che non ha nessuno a cui chiedere, sui dati mobili non sarebbe mai
+//! ripartita.
+//!
+//! Resta una scelta sola, «Download con rete mobile», spenta di serie: gli
+//! scaricamenti aspettano il Wi-Fi ([`scaricamenti_permessi`]). Vedi
+//! `rymembra_app::dispositivi::DatiMobili`. Su Windows la rete non è mai a
+//! consumo.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,13 +52,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::nucleo::{ComeNucleo, Nucleo};
-use rymembra_app::dispositivi::{self, DatiMobili};
+use rymembra_app::dispositivi::{self, Livello};
 use rymembra_domain::errors::{AppError, ErrorCode};
 use rymembra_lontano::protocollo::MASSIMO_PEZZO;
 use rymembra_lontano::{Domanda, Risposta};
 use rymembra_net::flusso::Sorgente;
 use rymembra_net::http::Pezzo;
 
+use super::cache::{CacheLontana, Servita};
 use super::comune;
 use super::filo::{ATTESA_LIBRERIA, Comune, Posta, in_libreria, prendi};
 use crate::nota;
@@ -67,6 +73,13 @@ const BLOCCO: u64 = 256 * 1024;
 /// mebibyte può chiedere qualche secondo; oltre, la rete non c'è.
 const ATTESA_BLOCCO: Duration = Duration::from_secs(20);
 
+/// Quanto si aspetta fra un tratto e l'altro di una lettura a tratti, prima
+/// di dire che l'altro non risponde. Gli stessi venti secondi di un blocco:
+/// lì coprivano il blocco intero, qui il silenzio — una lettura da due
+/// mebibyte su una linea lenta dura più di venti secondi senza che la rete
+/// manchi, ma venti secondi senza un byte sono una rete che non c'è.
+const SILENZIO: Duration = ATTESA_BLOCCO;
+
 /// Quanto si aspetta l'altro per un ascolto.
 const ATTESA_ASCOLTO: Duration = Duration::from_secs(10);
 
@@ -74,8 +87,91 @@ const ATTESA_ASCOLTO: Duration = Duration::from_secs(10);
 
 /// Chi legge i pezzi di un brano dell'altro: il nodo; nelle prove, un file in
 /// memoria. Restituisce i byte, la dimensione del file e la sua versione.
-pub(super) trait Pezzi: Send + Sync + std::fmt::Debug + 'static {
-    fn pezzo(&self, brano: i64, da: u64, quanti: u64) -> Result<(Vec<u8>, u64, String), AppError>;
+///
+/// `avanti` risponde `false` quando il pezzo non serve più: chi lo sa fare
+/// lascia la richiesta **anche se è già partita**, e risponde
+/// `internal.aborted`. Guardarlo solo fra un blocco e l'altro voleva dire che
+/// un salto aspettava la fine del blocco in volo — fino a venti secondi, su
+/// una rete lenta — prima di poter chiedere il punto nuovo.
+pub(crate) trait Pezzi: Send + Sync + std::fmt::Debug + 'static {
+    fn pezzo(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64, String), AppError>;
+
+    /// Lo stesso pezzo, coi byte consegnati **mentre arrivano**: `testa`
+    /// riceve prima di ogni byte la dimensione del file e la sua versione — e
+    /// può fermare tutto, se il file è cambiato —, `arriva` i byte in ordine.
+    /// Torna quanti ne sono arrivati.
+    ///
+    /// Di serie li consegna tutti insieme, come [`Pezzi::pezzo`]: così fanno
+    /// le finte delle prove. Il nodo li consegna davvero a tratti
+    /// (`Nodo::leggi_a_tratti`).
+    fn pezzo_a_tratti(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        testa: &mut dyn FnMut(u64, &str) -> Result<(), AppError>,
+        arriva: &mut dyn FnMut(&[u8]),
+    ) -> Result<u64, AppError> {
+        let (byte, totale, versione) = self.pezzo(brano, da, quanti, avanti)?;
+        testa(totale, &versione)?;
+        arriva(&byte);
+        Ok(u64::try_from(byte.len()).unwrap_or(u64::MAX))
+    }
+
+    /// [`Pezzi::pezzo`], chiedendo la versione leggera del brano a `kbps`
+    /// kbit/s se c'è (vedi [`kbps_da_chiedere`]). L'ultimo valore dice se i
+    /// byte sono della versione leggera: chi risponde può non averla, e manda
+    /// l'originale.
+    ///
+    /// Di serie la versione leggera non si sa chiedere e arriva l'originale:
+    /// così fanno le finte delle prove, e le sorgenti che non parlano col nodo.
+    fn pezzo_con_qualita(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        kbps: Option<u32>,
+        avanti: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64, String, bool), AppError> {
+        let _ = kbps;
+        let (byte, totale, versione) = self.pezzo(brano, da, quanti, avanti)?;
+        Ok((byte, totale, versione, false))
+    }
+
+    /// [`Pezzi::pezzo_a_tratti`], chiedendo la versione leggera se `kbps`:
+    /// `testa` riceve anche se lo è. Di serie, l'originale, come
+    /// [`Pezzi::pezzo_con_qualita`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "gli argomenti di `pezzo_a_tratti` e la qualità chiesta"
+    )]
+    fn pezzo_a_tratti_con_qualita(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        kbps: Option<u32>,
+        avanti: &dyn Fn() -> bool,
+        testa: &mut dyn FnMut(u64, &str, bool) -> Result<(), AppError>,
+        arriva: &mut dyn FnMut(&[u8]),
+    ) -> Result<u64, AppError> {
+        let _ = kbps;
+        self.pezzo_a_tratti(
+            brano,
+            da,
+            quanti,
+            avanti,
+            &mut |totale, versione| testa(totale, versione, false),
+            arriva,
+        )
+    }
 }
 
 /// Il nodo, preso a ogni blocco e lasciato subito: spento «Raggiungibile da
@@ -93,7 +189,46 @@ impl std::fmt::Debug for ViaNodo {
 }
 
 impl Pezzi for ViaNodo {
-    fn pezzo(&self, brano: i64, da: u64, quanti: u64) -> Result<(Vec<u8>, u64, String), AppError> {
+    fn pezzo(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64, String), AppError> {
+        let (byte, totale, versione, _) =
+            self.pezzo_con_qualita(brano, da, quanti, None, avanti)?;
+        Ok((byte, totale, versione))
+    }
+
+    fn pezzo_a_tratti(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        testa: &mut dyn FnMut(u64, &str) -> Result<(), AppError>,
+        arriva: &mut dyn FnMut(&[u8]),
+    ) -> Result<u64, AppError> {
+        self.pezzo_a_tratti_con_qualita(
+            brano,
+            da,
+            quanti,
+            None,
+            avanti,
+            &mut |totale, versione, _| testa(totale, versione),
+            arriva,
+        )
+    }
+
+    fn pezzo_con_qualita(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        kbps: Option<u32>,
+        avanti: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64, String, bool), AppError> {
         // Il cancello anche da questa parte, a ogni blocco: dopo «Dimentica»
         // il brano di quel dispositivo che stava suonando gli chiedeva ancora
         // i pezzi, e `connessione()` gliene riapriva una (reperto R01-5).
@@ -104,19 +239,59 @@ impl Pezzi for ViaNodo {
             .comune
             .nodo()
             .ok_or_else(|| AppError::new(ErrorCode::LontanoSpento))?;
-        match nodo.chiedi(
+        match nodo.chiedi_finche(
             &self.chiave,
-            Domanda::Leggi { brano, da, quanti },
+            Domanda::Leggi {
+                brano,
+                da,
+                quanti,
+                leggera: kbps.is_some(),
+                kbps,
+            },
             ATTESA_BLOCCO,
+            avanti,
         )? {
             Risposta::Byte {
                 byte,
                 totale,
                 versione,
-            } => Ok((byte, totale, versione)),
+                leggera,
+            } => Ok((byte, totale, versione, leggera)),
             _ => Err(AppError::new(ErrorCode::LontanoProtocollo)
                 .with_cause("a una lettura non si risponde con dei byte")),
         }
+    }
+
+    fn pezzo_a_tratti_con_qualita(
+        &self,
+        brano: i64,
+        da: u64,
+        quanti: u64,
+        kbps: Option<u32>,
+        avanti: &dyn Fn() -> bool,
+        testa: &mut dyn FnMut(u64, &str, bool) -> Result<(), AppError>,
+        arriva: &mut dyn FnMut(&[u8]),
+    ) -> Result<u64, AppError> {
+        // Lo stesso cancello di `pezzo`, per la stessa ragione (R01-5).
+        if !self.comune.associato(&self.chiave) {
+            return Err(AppError::new(ErrorCode::LontanoNonAssociato));
+        }
+        let nodo = self
+            .comune
+            .nodo()
+            .ok_or_else(|| AppError::new(ErrorCode::LontanoSpento))?;
+        nodo.leggi_a_tratti(
+            &self.chiave,
+            brano,
+            da,
+            quanti,
+            kbps.is_some(),
+            kbps,
+            SILENZIO,
+            avanti,
+            testa,
+            arriva,
+        )
     }
 }
 
@@ -166,26 +341,188 @@ impl std::fmt::Debug for InVolo {
     }
 }
 
+/// La cache di una voce e la sua chiave (solo il telefono): vedi
+/// `super::cache`. La prima risposta si ricorda prima che i suoi byte arrivino
+/// alla cache, e una risposta di un altro file butta la copia.
+#[derive(Debug, Clone)]
+struct Ricordo {
+    cache: Arc<CacheLontana>,
+    chiave: rymembra_cloud::musica::cache::Chiave,
+}
+
+impl Ricordo {
+    fn ricorda(&self, fissata: &Fissata) {
+        self.cache.ricorda(
+            &self.chiave,
+            Servita {
+                versione: fissata.versione.clone(),
+                leggera: fissata.leggera,
+                kbps: fissata.kbps,
+            },
+        );
+    }
+
+    fn dimentica(&self) {
+        self.cache.dimentica(&self.chiave);
+    }
+}
+
+/// La cache di un'apertura: la chiave della voce, scelta alla prima apertura
+/// (`della_voce`), e la voce fissata a quel che aveva servito i byte che ci
+/// sono già, perché un file diverso non ci si cucia.
+fn ricordo_per_aprire(
+    cache: &Arc<CacheLontana>,
+    della_voce: &Mutex<Option<rymembra_cloud::musica::cache::Chiave>>,
+    fissata: &Mutex<Option<Fissata>>,
+    dispositivo: &str,
+    brano: i64,
+    kbps: Option<u32>,
+    versione: &str,
+) -> Ricordo {
+    let chiave = prendi(della_voce)
+        .get_or_insert_with(|| {
+            let (scelta, completa) = cache.chiave_per_aprire(dispositivo, brano, kbps, versione);
+            nota!(
+                "[lontano] cache dei brani: {}",
+                if completa {
+                    "copia completa"
+                } else if cache.servita(&scelta).is_some() {
+                    "copia a metà"
+                } else {
+                    "niente"
+                }
+            );
+            scelta
+        })
+        .clone();
+    let mut ora = prendi(fissata);
+    if ora.is_none()
+        && let Some(servita) = cache.servita(&chiave)
+    {
+        *ora = Some(Fissata {
+            versione: servita.versione,
+            leggera: servita.leggera,
+            kbps: servita.kbps,
+        });
+    }
+    drop(ora);
+    Ricordo {
+        cache: Arc::clone(cache),
+        chiave,
+    }
+}
+
+/// La sorgente di una voce, dalla cache se c'è.
+fn con_la_cache(ricordo: Option<Ricordo>, sorgente: Box<dyn Sorgente>) -> Box<dyn Sorgente> {
+    match ricordo {
+        Some(ricordo) => ricordo.cache.con(ricordo.chiave, sorgente),
+        None => sorgente,
+    }
+}
+
+/// Quel che la prima risposta fissa per tutte le letture di una voce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fissata {
+    /// La versione del file: vedi [`DaLontano::fissata`].
+    versione: String,
+    /// I byte sono della versione leggera: vedi [`kbps_da_chiedere`].
+    leggera: bool,
+    /// A quanti kbit/s la si era chiesta, se è leggera: si continua a
+    /// chiederla così. Il bitrate vero lo dice la versione, che lo porta.
+    kbps: Option<u32>,
+}
+
+impl Fissata {
+    /// La testa di una risposta, contro quel che è già fissato: la prima la
+    /// fissa, le altre devono dire la stessa cosa. Un file cambiato — o una
+    /// qualità diversa, che è un altro file — non si cuce con quello di prima.
+    ///
+    /// `chiesti` dice se questa domanda voleva la versione leggera: la prima
+    /// risposta a una domanda così scrive nel diario che cosa è arrivato. Qui
+    /// e non in chi legge, perché le strade di lettura sono due (`pezzo` e
+    /// `pezzo_a_tratti`) e la prima testa può arrivare dall'una o dall'altra:
+    /// la riga stava solo nella seconda, e un giro in macchina con la prima ha
+    /// lasciato il diario muto proprio sulla domanda che serviva.
+    fn controlla(
+        fissata: &Mutex<Option<Self>>,
+        versione: &str,
+        leggera: bool,
+        chiesti: Option<u32>,
+        ricordo: Option<&Ricordo>,
+    ) -> Result<(), AppError> {
+        let mut fissata = prendi(fissata);
+        match fissata.as_ref() {
+            Some(prima) if prima.versione != versione || prima.leggera != leggera => {
+                // I byte in cache sono dell'altro file: non si cuciono.
+                if let Some(ricordo) = ricordo {
+                    ricordo.dimentica();
+                }
+                Err(AppError::new(ErrorCode::LontanoFileCambiato))
+            }
+            Some(_) => Ok(()),
+            None => {
+                let nuova = Self {
+                    versione: versione.to_owned(),
+                    leggera,
+                    kbps: chiesti.filter(|_| leggera),
+                };
+                // Prima che i byte arrivino alla cache: vedi `super::cache`.
+                if let Some(ricordo) = ricordo {
+                    ricordo.ricorda(&nuova);
+                }
+                *fissata = Some(nuova);
+                if let Some(kbps) = chiesti {
+                    nota!(
+                        "[lontano] versione leggera chiesta a {kbps} kbit/s: {}",
+                        if leggera {
+                            "arriva"
+                        } else {
+                            "arriva l'originale"
+                        }
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Si chiede la versione leggera, e a quanti kbit/s? Quel che è fissato,
+    /// se lo è; se no, quel che si vorrebbe.
+    fn da_chiedere(fissata: &Mutex<Option<Self>>, vorrebbe: Option<u32>) -> Option<u32> {
+        prendi(fissata)
+            .as_ref()
+            .map_or(vorrebbe, |fissata| fissata.kbps)
+    }
+}
+
 /// I byte di un brano dell'altro, come [`Sorgente`]: vedi il `//!`.
 #[derive(Debug)]
 struct DaLontano<P: Pezzi = ViaNodo> {
     pezzi: P,
     brano: i64,
-    /// La versione del file, fissata dalla prima risposta e comune a tutte le
-    /// aperture della stessa voce: un file cambiato nel frattempo non si cuce
-    /// con quello di prima.
+    /// La versione del file e la sua qualità, fissate dalla prima risposta e
+    /// comuni a tutte le aperture della stessa voce: un file cambiato nel
+    /// frattempo non si cuce con quello di prima, e nemmeno la versione
+    /// leggera con l'originale.
     ///
-    /// Non quella dell'elenco (`BranoRemoto::versione`): viene dal database
-    /// dell'altro, che può essere indietro rispetto al disco — dopo «Rileggi
-    /// tutti i tag» (`date_modified = -1`), o con un file ritoccato da fuori
-    /// dopo l'ultima scansione — e ogni lettura sarebbe `fileCambiato`.
-    versione: Arc<Mutex<Option<String>>>,
+    /// Non la versione dell'elenco (`BranoRemoto::versione`): viene dal
+    /// database dell'altro, che può essere indietro rispetto al disco — dopo
+    /// «Rileggi tutti i tag» (`date_modified = -1`), o con un file ritoccato da
+    /// fuori dopo l'ultima scansione — e ogni lettura sarebbe `fileCambiato`.
+    fissata: Arc<Mutex<Option<Fissata>>>,
+    /// Questa apertura vorrebbe la versione leggera a tanti kbit/s: vedi
+    /// [`kbps_da_chiedere`]. Conta solo finché la prima risposta non ha
+    /// fissato niente.
+    kbps: Option<u32>,
+    /// La cache di questa voce, sul telefono.
+    ricordo: Option<Ricordo>,
     _in_volo: Option<InVolo>,
 }
 
 impl<P: Pezzi> DaLontano<P> {
     /// Come `crate::insieme::flusso::DaPari::leggi`: a blocchi, chiedendo
-    /// `avanti()` fra l'uno e l'altro. Gli errori passano senza causa: il
+    /// `avanti()` fra l'uno e l'altro e passandolo a chi legge, che lascia
+    /// anche il blocco già partito. Gli errori passano senza causa: il
     /// lettore li scrive nel diario, e una causa di rete può dire un indirizzo.
     fn leggi(&self, da: u64, quanti: u64, avanti: &dyn Fn() -> bool) -> Result<Pezzo, AppError> {
         let capienza = usize::try_from(quanti.min(MASSIMO_PEZZO)).unwrap_or(0);
@@ -199,20 +536,18 @@ impl<P: Pezzi> DaLontano<P> {
                 }));
             }
             let chiesti = quanti.saturating_sub(letti).min(BLOCCO);
-            let (mut blocco, dimensione, versione) = self
+            let kbps = Fissata::da_chiedere(&self.fissata, self.kbps);
+            let (mut blocco, dimensione, versione, arrivata_leggera) = self
                 .pezzi
-                .pezzo(self.brano, da.saturating_add(letti), chiesti)
+                .pezzo_con_qualita(self.brano, da.saturating_add(letti), chiesti, kbps, avanti)
                 .map_err(|err| AppError::new(err.code().clone()))?;
-            {
-                let mut fissata = prendi(&self.versione);
-                match fissata.as_deref() {
-                    Some(prima) if prima != versione => {
-                        return Err(AppError::new(ErrorCode::LontanoFileCambiato));
-                    }
-                    Some(_) => {}
-                    None => *fissata = Some(versione),
-                }
-            }
+            Fissata::controlla(
+                &self.fissata,
+                &versione,
+                arrivata_leggera,
+                kbps,
+                self.ricordo.as_ref(),
+            )?;
             totale = Some(dimensione);
             // Mai più di quanto chiesto: l'altro non decide quanto si
             // alloca qui.
@@ -238,6 +573,71 @@ impl<P: Pezzi> Sorgente for DaLontano<P> {
         self.leggi(da, quanti, &|| true)
     }
 
+    /// I byte consegnati mentre arrivano: una lettura sola per `quanti` byte
+    /// — o più d'una, se superano [`MASSIMO_PEZZO`] — invece di un blocco alla
+    /// volta. La versione si controlla sulla testa di ogni lettura, prima che
+    /// arrivi un byte: un file cambiato non consegna niente del file nuovo.
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        let mut totale = None;
+        let mut letti = 0_u64;
+        while letti < quanti {
+            if !avanti() {
+                return Err(AppError::new(ErrorCode::InternalAborted {
+                    what: Some("lettura in rete".to_owned()),
+                }));
+            }
+            let chiesti = quanti.saturating_sub(letti).min(MASSIMO_PEZZO);
+            let mut di_questa = 0_u64;
+            // In una cella: la scrive chi riceve la testa, la legge chi
+            // riceve i byte.
+            let dimensione = std::cell::Cell::new(0_u64);
+            let kbps = Fissata::da_chiedere(&self.fissata, self.kbps);
+            let esito = self.pezzi.pezzo_a_tratti_con_qualita(
+                self.brano,
+                da.saturating_add(letti),
+                chiesti,
+                kbps,
+                avanti,
+                &mut |quanto_e_lungo, versione, arrivata_leggera| {
+                    Fissata::controlla(
+                        &self.fissata,
+                        versione,
+                        arrivata_leggera,
+                        kbps,
+                        self.ricordo.as_ref(),
+                    )?;
+                    dimensione.set(quanto_e_lungo);
+                    Ok(())
+                },
+                &mut |byte| {
+                    // Mai più di quanto chiesto: l'altro non decide quanto si
+                    // consegna qui.
+                    let posto =
+                        usize::try_from(chiesti.saturating_sub(di_questa)).unwrap_or(usize::MAX);
+                    let buoni = byte.get(..byte.len().min(posto)).unwrap_or(&[]);
+                    di_questa = di_questa.saturating_add(u64::try_from(buoni.len()).unwrap_or(0));
+                    arriva(buoni, Some(dimensione.get()));
+                },
+            );
+            // Senza causa, come in `leggi`: una causa di rete può dire un
+            // indirizzo.
+            esito.map_err(|err| AppError::new(err.code().clone()))?;
+            totale = Some(dimensione.get());
+            letti = letti.saturating_add(di_questa);
+            // Meno di quanti chiesti è la fine del file.
+            if di_questa < chiesti {
+                break;
+            }
+        }
+        Ok(totale)
+    }
+
     fn pezzo_finche(
         &self,
         da: u64,
@@ -246,6 +646,23 @@ impl<P: Pezzi> Sorgente for DaLontano<P> {
     ) -> Result<Pezzo, AppError> {
         self.leggi(da, quanti, avanti)
     }
+}
+
+/// La sorgente di una riga di un altro dispositivo, sopra dei pezzi qualunque.
+///
+/// Per il banco di prova dello streaming (`riproduzione/banco.rs`), che ci
+/// mette sotto una linea finta: quel che si misura dev'essere [`DaLontano`]
+/// vero, col suo modo di chiedere i blocchi, e non una sua imitazione.
+#[cfg(test)]
+pub(crate) fn sorgente_di_prova(pezzi: impl Pezzi, brano: i64) -> Box<dyn Sorgente> {
+    Box::new(DaLontano {
+        pezzi,
+        brano,
+        fissata: Arc::new(Mutex::new(None)),
+        kbps: None,
+        ricordo: None,
+        _in_volo: None,
+    })
 }
 
 // ── «Solo Wi-Fi» ────────────────────────────────────────────────────────────
@@ -266,59 +683,35 @@ pub(crate) const fn rete_a_consumo() -> bool {
     false
 }
 
-/// Un brano dell'altro si può aprire su questa rete: vedi il `//!`.
-pub(super) fn dati_permessi(comune: &Comune) -> Result<(), AppError> {
-    if !rete_a_consumo() {
+/// Uno scaricamento dall'altro si può fare su questa rete: sui dati mobili
+/// solo con «Download con rete mobile» acceso. Vedi il `//!`.
+pub(super) fn scaricamenti_permessi(comune: &Comune) -> Result<(), AppError> {
+    if !rete_a_consumo()
+        || prendi(&comune.vetrina)
+            .dati_mobili
+            .scarica_con_rete_mobile()
+    {
         return Ok(());
     }
-    match prendi(&comune.vetrina).dati_mobili {
-        DatiMobili::Si => Ok(()),
-        DatiMobili::Chiedi | DatiMobili::No => Err(AppError::new(ErrorCode::LontanoReteAConsumo)),
-    }
+    Err(AppError::new(ErrorCode::LontanoReteAConsumo))
 }
 
 /// La rete di adesso, per scegliere quale copia di un brano si suona: vedi
 /// `rymembra_app::specchio::scelta::scegli_con_la_rete`.
-///
-/// «Chiedi» è una domanda, e una domanda vuole qualcuno che risponda: vedi
-/// [`ConLaPagina`]. Dove non c'è nessuno vale «No».
-pub(super) fn rete_di_adesso(comune: &Comune) -> rymembra_app::specchio::scelta::Rete {
-    rete_per(
-        rete_a_consumo(),
-        prendi(&comune.vetrina).dati_mobili,
-        la_pagina_puo_chiedere(),
-    )
+pub(super) fn rete_di_adesso() -> rymembra_app::specchio::scelta::Rete {
+    rete_per(rete_a_consumo())
 }
 
-/// La rete di adesso per chi **sceglie da solo** — l'autoplay, la radio, le
-/// playlist intelligenti, Android Auto —: lì una domanda non ha mai nessuno
-/// che risponda, qualunque sia il gesto che l'ha fatto partire.
-pub(super) fn rete_per_chi_sceglie_da_solo(
-    comune: &Comune,
-) -> rymembra_app::specchio::scelta::Rete {
-    rete_per(rete_a_consumo(), prendi(&comune.vetrina).dati_mobili, false)
-}
-
-/// La regola di [`rete_di_adesso`], senza il posto da cui vengono i tre dati.
-///
-/// Con «Chiedi» sui dati mobili la finestra mostra «Usare i dati mobili?» e la
-/// risposta diventa l'impostazione — ma solo da un gesto che parte dalla
-/// finestra. Un tasto, la notifica, Android Auto, il brano che segue, l'autoplay
-/// non hanno nessuno a cui chiedere: lì «Chiedi» vale «No», e le copie in rete
-/// si saltano invece di fermare la musica (S11-3).
-pub(super) fn rete_per(
-    a_consumo: bool,
-    scelta: DatiMobili,
-    puo_chiedere: bool,
-) -> rymembra_app::specchio::scelta::Rete {
+/// La regola di [`rete_di_adesso`]: sui dati mobili si ascolta sempre, e la
+/// scelta della copia sa che la linea è a consumo — è lì che sceglie la
+/// versione leggera. Vedi il `//!`.
+pub(super) const fn rete_per(a_consumo: bool) -> rymembra_app::specchio::scelta::Rete {
     use rymembra_app::specchio::scelta::Rete;
-    if !a_consumo {
-        return Rete::Libera;
+    if a_consumo {
+        Rete::AConsumo
+    } else {
+        Rete::Libera
     }
-    if matches!(scelta, DatiMobili::Chiedi) && !puo_chiedere {
-        return Rete::AConsumo(DatiMobili::No);
-    }
-    Rete::AConsumo(scelta)
 }
 
 thread_local! {
@@ -327,17 +720,18 @@ thread_local! {
 }
 
 /// Il filo di chi la tiene sta eseguendo un comando che **la finestra** ha
-/// chiesto, e che la finestra sa far diventare una domanda («Usare i dati
-/// mobili?»): `suona`, `radio`, `riprendi`, `alterna`, `prossimo`, `precedente`,
-/// `coda_vai`, cioè quelli che passano da `conIlSiDeiDatiMobili` in `ipc.ts`.
+/// chiesto, e a cui la finestra sa dire che un brano non si apre: `suona`,
+/// `radio`, `riprendi`, `alterna`, `prossimo`, `precedente`, `coda_vai`. Lì un
+/// brano che non si apre torna come errore, e non si salta
+/// (`riproduzione::si_passa_oltre`).
 ///
 /// È un'etichetta sul filo e non un parametro, perché fra il comando e la scelta
 /// della copia di un brano ci sono sei funzioni — il gesto sulla coda, la
 /// partenza, l'apertura — che non hanno altra ragione di sapere da dove si è
 /// partiti. La apre il comando e la chiude la sua fine, anche con un panico;
 /// ogni altro filo — tasti, notifica, Android Auto, il preparatore del brano
-/// dopo, il filo che riprova a fine brano — non la porta, e per loro «Chiedi»
-/// vale «No».
+/// dopo, il filo che riprova a fine brano — non la porta, e per loro il brano
+/// che non si apre si salta.
 #[derive(Debug)]
 pub(crate) struct ConLaPagina {
     prima: bool,
@@ -358,7 +752,7 @@ impl Drop for ConLaPagina {
     }
 }
 
-/// Su questo filo la finestra può rispondere a «Usare i dati mobili?».
+/// Su questo filo c'è la finestra, che sa dire che un brano non si apre.
 pub(crate) fn la_pagina_puo_chiedere() -> bool {
     DALLA_PAGINA.with(std::cell::Cell::get)
 }
@@ -383,28 +777,226 @@ fn e_una_chiave(chiave: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+// ── la versione leggera ─────────────────────────────────────────────────────
+
+/// Sopra quanti kbit/s un brano merita la versione leggera.
+///
+/// Quattrocento: un MP3 a 320 passa già da un relay, e un Opus a 160 ne
+/// risparmierebbe la metà al prezzo di una seconda compressione. Un FLAC da CD
+/// sta fra settecento e mille, e uno ad alta risoluzione molto sopra.
+const PESANTE_KBPS: i64 = 400;
+
+/// Le estensioni di un file senza perdita: pesanti anche senza un bitrate
+/// nel catalogo.
+const SENZA_PERDITA: [&str; 7] = ["flac", "wav", "aiff", "aif", "ape", "wv", "alac"];
+
+/// Quanto pesa il file di un brano dell'altro, per scegliere la qualità da
+/// chiedere: i dati della riga, senza aprire niente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PesoDelFile {
+    /// Il bitrate del catalogo, se c'è.
+    kbps: Option<i64>,
+    /// L'estensione è di un formato senza perdita.
+    senza_perdita: bool,
+    /// Un pezzo d'immagine CD: si suona come pezzo dell'immagine intera, e la
+    /// versione leggera è di un brano solo. Mai leggero.
+    d_immagine: bool,
+}
+
+impl PesoDelFile {
+    /// Il peso di un file dalla sua estensione, dal bitrate del catalogo e
+    /// dall'essere un pezzo d'immagine CD.
+    pub(crate) fn di(estensione: &str, kbps: Option<i64>, d_immagine: bool) -> Self {
+        Self {
+            kbps,
+            senza_perdita: SENZA_PERDITA
+                .iter()
+                .any(|senza| estensione.eq_ignore_ascii_case(senza)),
+            d_immagine,
+        }
+    }
+
+    /// Pesante per una linea lenta, per il livello «Automatica»: senza
+    /// perdita, o sopra [`PESANTE_KBPS`].
+    pub(crate) const fn pesante(self) -> bool {
+        if self.d_immagine {
+            return false;
+        }
+        match self.kbps {
+            Some(kbps) => kbps > PESANTE_KBPS,
+            None => self.senza_perdita,
+        }
+    }
+
+    /// Più pesante di una copia a `kbps`, con un quarto di margine: un MP3 a
+    /// 192 kbit/s non si ricodifica a 160, che toglierebbe qualità per
+    /// risparmiare poco.
+    pub(crate) fn supera(self, kbps: u32) -> bool {
+        if self.d_immagine {
+            return false;
+        }
+        // del_file > kbps × 5/4, senza dividere.
+        let soglia = i64::from(kbps).saturating_mul(5);
+        self.kbps.map_or(self.senza_perdita, |del_file| {
+            del_file.saturating_mul(4) > soglia
+        })
+    }
+}
+
+/// Il bitrate che «Automatica» chiede su una linea lenta: quello della 3.3.0.
+const KBPS_AUTOMATICA: u32 = 160;
+
+/// Si chiede all'altro una versione leggera del brano — un Ogg Opus che fa lui,
+/// al posto del file —, e a quanti kbit/s? `None` è l'originale.
+///
+/// # Il difetto che chiude
+///
+/// Un relay pubblico porta circa un megabit al secondo in tutto, e un FLAC da
+/// CD ne chiede altrettanto: nel diario del 1° dicembre, in macchina, la
+/// musica si fermava di continuo. Fra due case dietro al NAT del gestore il
+/// relay è l'unica strada, e lì un FLAC non passerà mai.
+///
+/// # La regola, coi livelli di Spotify (3.3.1)
+///
+/// Vale il livello scelto per la rete di adesso (`dispositivi::Qualita`):
+/// - «Originale»: il file, sempre;
+/// - «Automatica», di serie: la copia a [`KBPS_AUTOMATICA`] di un file pesante
+///   quando l'altro è il relay o si è sui dati mobili, se no il file — quel che
+///   faceva la 3.3.0;
+/// - un livello fisso: la copia a quei kbit/s, se il file pesa di più
+///   ([`PesoDelFile::supera`]).
+///
+/// È chi ascolta a decidere, all'apertura: la strada si sa adesso, e un salto
+/// o un «Riprova» riaprono con la decisione di allora (vedi [`Fissata`]). Chi
+/// non sa fare la versione leggera — un dispositivo di prima — manda
+/// l'originale, e chi la sa fare solo a 160 — una 3.3.0 — manda quella: le
+/// loro teste lo dicono.
+pub(crate) fn kbps_da_chiedere(
+    file: PesoDelFile,
+    livello: Livello,
+    via_relay: bool,
+    a_consumo: bool,
+) -> Option<u32> {
+    match livello {
+        Livello::Originale => None,
+        Livello::Automatica => {
+            (file.pesante() && (via_relay || a_consumo)).then_some(KBPS_AUTOMATICA)
+        }
+        fisso => fisso.kbps().filter(|&kbps| file.supera(kbps)),
+    }
+}
+
+/// Il nome di un livello nel diario.
+const fn nome_del_livello(livello: Livello) -> &'static str {
+    match livello {
+        Livello::Automatica => "automatica",
+        Livello::Bassa => "bassa",
+        Livello::Normale => "normale",
+        Livello::Alta => "alta",
+        Livello::Altissima => "altissima",
+        Livello::Originale => "originale",
+    }
+}
+
+/// La riga di diario della decisione di [`kbps_da_chiedere`], coi suoi
+/// motivi: numeri, sì e no, niente del brano.
+fn riga_della_decisione(
+    file: PesoDelFile,
+    livello: Livello,
+    via_relay: bool,
+    a_consumo: bool,
+) -> String {
+    let si_no = |vero: bool| if vero { "sì" } else { "no" };
+    let chiesta = kbps_da_chiedere(file, livello, via_relay, a_consumo)
+        .map_or_else(|| "l'originale".to_owned(), |kbps| format!("{kbps} kbit/s"));
+    format!(
+        "[lontano] qualità: si chiede {chiesta} livello={} pesante={} relay={} consumo={}",
+        nome_del_livello(livello),
+        si_no(file.pesante()),
+        si_no(via_relay),
+        si_no(a_consumo),
+    )
+}
+
 /// Come si aprono i byte di un brano di un altro dispositivo: la sorgente a
 /// blocchi sul nodo, dopo aver guardato «Solo Wi-Fi». Per le voci di Sfoglia e
 /// per le righe della libreria unica (`lontano://`), che si aprono allo
 /// stesso modo.
-pub(super) fn apri_in_rete(comune: &Arc<Comune>, dispositivo: &str, brano: i64) -> ApriInRete {
+///
+/// `file` dice quanto pesa il brano, per la qualità da chiedere: vedi
+/// [`kbps_da_chiedere`]. Con `cache` (il telefono), i byte passano dalla cache
+/// dei brani, con la chiave della versione dell'elenco `versione`: vedi
+/// `super::cache`.
+pub(super) fn apri_in_rete(
+    comune: &Arc<Comune>,
+    dispositivo: &str,
+    brano: i64,
+    file: PesoDelFile,
+    versione: &str,
+    cache: Option<Arc<CacheLontana>>,
+) -> ApriInRete {
     let per_aprire = Arc::clone(comune);
     let chiave = dispositivo.to_owned();
-    // Fissata alla prima apertura: vedi `DaLontano::versione`.
-    let versione = Arc::new(Mutex::new(None::<String>));
+    let versione = versione.to_owned();
+    // Fissata alla prima apertura: vedi `DaLontano::fissata`.
+    let fissata = Arc::new(Mutex::new(None::<Fissata>));
+    // La chiave della cache, scelta alla prima apertura: le altre aperture
+    // della voce leggono e scrivono la stessa copia.
+    let della_voce = Arc::new(Mutex::new(None::<rymembra_cloud::musica::cache::Chiave>));
     Arc::new(move || {
-        // Si guarda adesso e non solo al gesto: la coda può arrivare a questo
-        // brano dopo che il Wi-Fi se n'è andato.
-        dati_permessi(&per_aprire)?;
-        Ok(Box::new(DaLontano {
+        let via_relay = per_aprire
+            .nodo()
+            .and_then(|nodo| nodo.via(&chiave))
+            .is_some_and(|(via, _)| via == rymembra_lontano::Via::Relay);
+        let a_consumo = rete_a_consumo();
+        let livello = prendi(&per_aprire.vetrina).qualita.per(a_consumo);
+        let kbps = kbps_da_chiedere(file, livello, via_relay, a_consumo);
+        let ricordo = cache.as_ref().map(|cache| {
+            ricordo_per_aprire(
+                cache,
+                &della_voce,
+                &fissata,
+                &chiave,
+                brano,
+                kbps,
+                &versione,
+            )
+        });
+        // Finché nessuna risposta ha fissato la qualità, la decisione di questa
+        // apertura è quella che conta: nel diario, coi suoi quattro motivi.
+        // Senza, il giro in macchina del 2 dicembre — un FLAC a 1,8 Mbit/s sui
+        // dati mobili, attraverso il relay — non ha detto né se il telefono
+        // avesse chiesto la versione leggera né perché no.
+        if prendi(&fissata).is_none() {
+            nota!(
+                "{}",
+                riga_della_decisione(file, livello, via_relay, a_consumo)
+            );
+        }
+        // Per il diario: la strada verso quel dispositivo, adesso e mentre il
+        // brano suona. Una domanda senza nome — chi la fa non sa né la chiave
+        // né l'indirizzo, e nel diario finisce solo «diretta» o «relay».
+        let (per_la_strada, della_strada) = (Arc::clone(&per_aprire), chiave.clone());
+        crate::riproduzione::misure::annota_la_strada(Arc::new(move || {
+            let (via, rtt) = per_la_strada.nodo()?.via(&della_strada)?;
+            let nome = match via {
+                rymembra_lontano::Via::Diretta => "diretta",
+                rymembra_lontano::Via::Relay => "relay",
+            };
+            Some((nome, u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX)))
+        }));
+        let sorgente: Box<dyn Sorgente> = Box::new(DaLontano {
             pezzi: ViaNodo {
                 comune: Arc::clone(&per_aprire),
                 chiave: chiave.clone(),
             },
             brano,
-            versione: Arc::clone(&versione),
+            fissata: Arc::clone(&fissata),
+            kbps,
+            ricordo: ricordo.clone(),
             _in_volo: Some(InVolo::nuovo(Arc::clone(&per_aprire))),
-        }) as Box<dyn Sorgente>)
+        });
+        Ok(con_la_cache(ricordo, sorgente))
     })
 }
 
@@ -718,6 +1310,7 @@ mod prove {
             _brano: i64,
             da: u64,
             quanti: u64,
+            _avanti: &dyn Fn() -> bool,
         ) -> Result<(Vec<u8>, u64, String), AppError> {
             self.richieste.lock().unwrap().push((da, quanti));
             let inizio = usize::try_from(da).unwrap().min(self.byte.len());
@@ -736,9 +1329,119 @@ mod prove {
         DaLontano {
             pezzi: Arc::clone(finto),
             brano: 7,
-            versione: Arc::new(Mutex::new(Some("v1".to_owned()))),
+            fissata: Arc::new(Mutex::new(Some(Fissata {
+                versione: "v1".to_owned(),
+                leggera: false,
+                kbps: None,
+            }))),
+            kbps: None,
+            ricordo: None,
             _in_volo: None,
         }
+    }
+
+    /// Un altro dispositivo che non consegna mai: aspetta finché chi chiede
+    /// non smette di volere il pezzo, come fa il nodo con una domanda in volo.
+    #[derive(Debug, Default)]
+    struct Muto {
+        lasciate: AtomicUsize,
+    }
+
+    impl Pezzi for Arc<Muto> {
+        fn pezzo(
+            &self,
+            _brano: i64,
+            _da: u64,
+            _quanti: u64,
+            avanti: &dyn Fn() -> bool,
+        ) -> Result<(Vec<u8>, u64, String), AppError> {
+            let fine = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < fine {
+                if !avanti() {
+                    self.lasciate.fetch_add(1, Ordering::Relaxed);
+                    return Err(AppError::new(ErrorCode::InternalAborted { what: None }));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(AppError::new(ErrorCode::LontanoIrraggiungibile))
+        }
+    }
+
+    /// Il difetto: `avanti()` si guardava solo fra un blocco e l'altro, e un
+    /// salto chiesto mentre un blocco arrivava a goccia aspettava quel blocco
+    /// — fino a venti secondi — prima di poter chiedere il punto nuovo.
+    #[test]
+    fn un_salto_lascia_anche_il_blocco_in_volo() {
+        let muto = Arc::new(Muto::default());
+        let sorgente = DaLontano {
+            pezzi: Arc::clone(&muto),
+            brano: 7,
+            fissata: Arc::new(Mutex::new(None)),
+            kbps: None,
+            ricordo: None,
+            _in_volo: None,
+        };
+        let inizio = std::time::Instant::now();
+        let esito = sorgente.pezzo_finche(0, 2 * BLOCCO, &|| {
+            inizio.elapsed() < Duration::from_millis(60)
+        });
+        let passato = inizio.elapsed();
+        assert_eq!(
+            esito.unwrap_err().code().kind().code(),
+            "internal.aborted",
+            "un annullo, non un guasto di rete"
+        );
+        assert!(
+            passato < Duration::from_millis(500),
+            "il blocco in volo è stato lasciato dopo {passato:?}"
+        );
+        assert_eq!(muto.lasciate.load(Ordering::Relaxed), 1);
+    }
+
+    /// A tratti arrivano gli stessi byte, la versione si fissa e si controlla
+    /// come per i blocchi, e un file cambiato non consegna niente di sé.
+    #[test]
+    fn a_tratti_arrivano_gli_stessi_byte_e_la_versione_si_controlla() {
+        let finto = Arc::new(Finto::di(700_000));
+        let sorgente = DaLontano {
+            pezzi: Arc::clone(&finto),
+            brano: 7,
+            fissata: Arc::new(Mutex::new(None)),
+            kbps: None,
+            ricordo: None,
+            _in_volo: None,
+        };
+        let mut byte = Vec::new();
+        let totale = sorgente
+            .pezzo_a_tratti(100, 600_000, &|| true, &mut |tratto, totale| {
+                assert_eq!(totale, Some(700_000));
+                byte.extend_from_slice(tratto);
+            })
+            .unwrap();
+        assert_eq!(totale, Some(700_000));
+        assert_eq!(byte, finto.byte[100..600_100]);
+        assert_eq!(
+            finto.richieste.lock().unwrap().as_slice(),
+            &[(100, 600_000)],
+            "una lettura sola, non un blocco alla volta"
+        );
+        // In fondo al file ne arrivano meno, e non è un guasto.
+        let mut coda = Vec::new();
+        sorgente
+            .pezzo_a_tratti(699_000, 5_000, &|| true, &mut |tratto, _| {
+                coda.extend_from_slice(tratto);
+            })
+            .unwrap();
+        assert_eq!(coda.len(), 1_000);
+
+        // Il file cambia: la lettura dopo lo dice, e non consegna un byte.
+        *finto.versione.lock().unwrap() = "v2".to_owned();
+        let mut dopo = 0_usize;
+        let err = sorgente
+            .pezzo_a_tratti(0, 1_000, &|| true, &mut |tratto, _| dopo += tratto.len())
+            .unwrap_err();
+        assert_eq!(err.code().kind().code(), "lontano.fileCambiato");
+        assert_eq!(dopo, 0, "del file nuovo non è arrivato niente");
     }
 
     /// Una lettura grande va a blocchi, e torna intera.
@@ -797,11 +1500,20 @@ mod prove {
         let apri = || DaLontano {
             pezzi: Arc::clone(&finto),
             brano: 7,
-            versione: Arc::clone(&fissata),
+            fissata: Arc::clone(&fissata),
+            kbps: None,
+            ricordo: None,
             _in_volo: None,
         };
         assert_eq!(apri().pezzo(0, 100).unwrap().byte.len(), 100);
-        assert_eq!(fissata.lock().unwrap().as_deref(), Some("v9"));
+        assert_eq!(
+            fissata
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|fissata| fissata.versione.as_str()),
+            Some("v9")
+        );
         // Un'altra apertura della stessa voce, dopo un salto: stessa versione.
         assert_eq!(apri().pezzo(500, 100).unwrap().byte.len(), 100);
         // Il file cambia sotto: non si cuce.
@@ -835,7 +1547,8 @@ mod prove {
             chiave,
         };
         assert_eq!(
-            voce.pezzo(1, 0, 1024).map_err(|err| err.code().kind()),
+            voce.pezzo(1, 0, 1024, &|| true)
+                .map_err(|err| err.code().kind()),
             Err(rymembra_domain::errors::ErrorCodeKind::LontanoNonAssociato)
         );
     }
@@ -991,37 +1704,13 @@ mod prove {
         assert!(!si_ripulisce(true, &fatta));
     }
 
-    /// S11-3: «Chiedi» è una domanda, e senza nessuno che risponda vale «No».
-    /// Con «Sì» e con «No» niente cambia, e su una rete libera non c'è niente
-    /// da chiedere.
+    /// Dalla 3.3.1, come su Spotify: sui dati mobili si ascolta sempre, e la
+    /// scelta della copia sa solo che la linea è a consumo.
     #[test]
-    fn chiedi_senza_nessuno_che_risponda_vale_no() {
+    fn sui_dati_mobili_si_ascolta_sempre() {
         use rymembra_app::specchio::scelta::Rete;
-        assert_eq!(
-            rete_per(true, DatiMobili::Chiedi, false),
-            Rete::AConsumo(DatiMobili::No),
-            "un tasto, la notifica o Android Auto non possono rispondere"
-        );
-        assert_eq!(
-            rete_per(true, DatiMobili::Chiedi, true),
-            Rete::AConsumo(DatiMobili::Chiedi),
-            "dalla finestra la domanda si può fare"
-        );
-        for puo_chiedere in [false, true] {
-            assert_eq!(
-                rete_per(true, DatiMobili::No, puo_chiedere),
-                Rete::AConsumo(DatiMobili::No)
-            );
-            assert_eq!(
-                rete_per(true, DatiMobili::Si, puo_chiedere),
-                Rete::AConsumo(DatiMobili::Si)
-            );
-            assert_eq!(
-                rete_per(false, DatiMobili::Chiedi, puo_chiedere),
-                Rete::Libera,
-                "su una rete libera non si chiede niente"
-            );
-        }
+        assert_eq!(rete_per(true), Rete::AConsumo);
+        assert_eq!(rete_per(false), Rete::Libera);
     }
 
     /// L'etichetta «lo sta chiedendo la finestra» sta sul filo di chi la apre, si
@@ -1083,5 +1772,327 @@ mod prove {
             corpo.contains("sorvegliato("),
             "un giro che cade ferma i dispositivi dopo di lui"
         );
+    }
+    // ── la versione leggera ──
+
+    #[test]
+    fn pesante_e_un_file_senza_perdita_o_sopra_i_quattrocento() {
+        let pesante =
+            |estensione, kbps, d_immagine| PesoDelFile::di(estensione, kbps, d_immagine).pesante();
+        assert!(pesante("flac", None, false));
+        assert!(pesante("FLAC", None, false));
+        assert!(pesante("mp3", Some(900), false));
+        assert!(pesante("flac", Some(1000), false));
+        assert!(!pesante("mp3", Some(320), false));
+        assert!(!pesante("mp3", None, false));
+        assert!(!pesante("m4a", None, false));
+        // Il bitrate del catalogo vince sull'estensione.
+        assert!(!pesante("flac", Some(380), false));
+        // Un pezzo d'immagine CD si suona dall'immagine: mai leggero.
+        assert!(!pesante("flac", Some(1000), true));
+    }
+
+    #[test]
+    fn automatica_chiede_la_leggera_solo_su_una_linea_lenta_come_la_3_3_0() {
+        let flac = PesoDelFile::di("flac", Some(900), false);
+        let mp3 = PesoDelFile::di("mp3", Some(320), false);
+        let auto = Livello::Automatica;
+        assert_eq!(kbps_da_chiedere(flac, auto, true, false), Some(160));
+        assert_eq!(kbps_da_chiedere(flac, auto, false, true), Some(160));
+        assert_eq!(kbps_da_chiedere(flac, auto, false, false), None);
+        assert_eq!(kbps_da_chiedere(mp3, auto, true, true), None);
+        // «Originale» è il file su ogni linea: la «sempre originale» di prima.
+        assert_eq!(kbps_da_chiedere(flac, Livello::Originale, true, true), None);
+    }
+
+    #[test]
+    fn un_livello_fisso_chiede_la_sua_copia_se_il_file_pesa_di_piu() {
+        let flac = PesoDelFile::di("flac", None, false);
+        let mp3_320 = PesoDelFile::di("mp3", Some(320), false);
+        let mp3_192 = PesoDelFile::di("mp3", Some(192), false);
+        let mp3_senza = PesoDelFile::di("mp3", None, false);
+        let cd = PesoDelFile::di("flac", Some(1000), true);
+        // Anche in diretta sul Wi-Fi: il livello è una scelta, non la linea.
+        assert_eq!(
+            kbps_da_chiedere(flac, Livello::Bassa, false, false),
+            Some(64)
+        );
+        assert_eq!(
+            kbps_da_chiedere(mp3_320, Livello::Normale, false, false),
+            Some(96)
+        );
+        assert_eq!(
+            kbps_da_chiedere(flac, Livello::Altissima, false, false),
+            Some(256)
+        );
+        // Un MP3 a 320 è già vicino a 256: ricodificarlo toglierebbe qualità
+        // per risparmiare un quinto.
+        assert_eq!(
+            kbps_da_chiedere(mp3_320, Livello::Altissima, true, true),
+            None
+        );
+        // Un quarto di margine: un MP3 a 192 non diventa un Opus a 160.
+        assert_eq!(kbps_da_chiedere(mp3_192, Livello::Alta, true, true), None);
+        assert_eq!(
+            kbps_da_chiedere(mp3_192, Livello::Normale, true, true),
+            Some(96)
+        );
+        // Senza il bitrate di un formato con perdita non si sa: il file.
+        assert_eq!(
+            kbps_da_chiedere(mp3_senza, Livello::Bassa, true, true),
+            None
+        );
+        assert_eq!(kbps_da_chiedere(cd, Livello::Bassa, true, true), None);
+    }
+
+    #[test]
+    fn la_riga_della_decisione_dice_livello_e_motivi_e_niente_altro() {
+        let flac = PesoDelFile::di("flac", None, false);
+        assert_eq!(
+            riga_della_decisione(flac, Livello::Automatica, false, true),
+            "[lontano] qualità: si chiede 160 kbit/s livello=automatica pesante=sì relay=no \
+             consumo=sì"
+        );
+        assert_eq!(
+            riga_della_decisione(flac, Livello::Originale, true, true),
+            "[lontano] qualità: si chiede l'originale livello=originale pesante=sì relay=sì \
+             consumo=sì"
+        );
+    }
+
+    /// Un altro dispositivo che sa fare la versione leggera, o no.
+    #[derive(Debug)]
+    struct ConLeggera {
+        sa_farla: AtomicBool,
+        chieste: Mutex<Vec<Option<u32>>>,
+    }
+
+    impl Pezzi for Arc<ConLeggera> {
+        fn pezzo(
+            &self,
+            brano: i64,
+            da: u64,
+            quanti: u64,
+            avanti: &dyn Fn() -> bool,
+        ) -> Result<(Vec<u8>, u64, String), AppError> {
+            let (byte, totale, versione, _) =
+                self.pezzo_con_qualita(brano, da, quanti, None, avanti)?;
+            Ok((byte, totale, versione))
+        }
+
+        fn pezzo_con_qualita(
+            &self,
+            _: i64,
+            da: u64,
+            quanti: u64,
+            kbps: Option<u32>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(Vec<u8>, u64, String, bool), AppError> {
+            self.chieste.lock().unwrap().push(kbps);
+            // Come il server: il bitrate sta nella versione della copia.
+            let (totale, versione) = match kbps.filter(|_| self.sa_farla.load(Ordering::Relaxed)) {
+                Some(kbps) => (400, format!("leggera-opus{kbps}k-v1")),
+                None => (1000, "v1".to_owned()),
+            };
+            let leggera = totale == 400;
+            let fine = da.saturating_add(quanti).min(totale);
+            let byte = vec![7; usize::try_from(fine.saturating_sub(da)).unwrap()];
+            Ok((byte, totale, versione, leggera))
+        }
+    }
+
+    fn con_leggera(sa_farla: bool) -> Arc<ConLeggera> {
+        Arc::new(ConLeggera {
+            sa_farla: AtomicBool::new(sa_farla),
+            chieste: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn la_qualita_della_prima_risposta_vale_per_tutta_la_voce() {
+        let altro = con_leggera(true);
+        let fissata = Arc::new(Mutex::new(None));
+        let apri = |kbps| DaLontano {
+            pezzi: Arc::clone(&altro),
+            brano: 7,
+            fissata: Arc::clone(&fissata),
+            kbps,
+            ricordo: None,
+            _in_volo: None,
+        };
+        let pezzo = apri(Some(96)).pezzo(0, 100).unwrap();
+        assert_eq!(pezzo.totale, Some(400));
+        // Riaperta dopo un salto, con la strada diventata diretta o il livello
+        // cambiato: si chiede ancora la stessa copia, perché la voce l'ha già.
+        assert_eq!(apri(None).pezzo(100, 100).unwrap().totale, Some(400));
+        assert_eq!(apri(Some(256)).pezzo(150, 50).unwrap().totale, Some(400));
+        assert_eq!(
+            altro.chieste.lock().unwrap().as_slice(),
+            &[Some(96), Some(96), Some(96)]
+        );
+        // Se a metà l'altro manda l'originale, è un altro file: non si cuce.
+        altro.sa_farla.store(false, Ordering::Relaxed);
+        assert_eq!(
+            apri(Some(96)).pezzo(200, 100).unwrap_err().code().kind(),
+            rymembra_domain::errors::ErrorCodeKind::LontanoFileCambiato
+        );
+    }
+
+    /// Una voce nuova sullo stesso brano, con la cache: come la apre
+    /// `apri_in_rete`.
+    fn apri_con_la_cache(
+        altro: &Arc<ConLeggera>,
+        cache: &Arc<CacheLontana>,
+        kbps: Option<u32>,
+        versione: &str,
+    ) -> Box<dyn Sorgente> {
+        let (della_voce, fissata) = (Mutex::new(None), Arc::new(Mutex::new(None)));
+        let ricordo = ricordo_per_aprire(cache, &della_voce, &fissata, "pc", 7, kbps, versione);
+        let sorgente = Box::new(DaLontano {
+            pezzi: Arc::clone(altro),
+            brano: 7,
+            fissata,
+            kbps,
+            ricordo: Some(ricordo.clone()),
+            _in_volo: None,
+        });
+        con_la_cache(Some(ricordo), sorgente)
+    }
+
+    #[test]
+    fn un_brano_sentito_risuona_dalla_cache_senza_chiedere_niente() {
+        let cartella = tempfile::tempdir().unwrap();
+        let cache = CacheLontana::apri(cartella.path(), || None).unwrap();
+        let altro = con_leggera(true);
+        let prima = apri_con_la_cache(&altro, &cache, Some(96), "1000-42");
+        assert_eq!(prima.pezzo(0, 1000).unwrap().byte.len(), 400);
+        let chieste = altro.chieste.lock().unwrap().len();
+        // Riaperto sul Wi-Fi, dove si vorrebbe l'originale: c'è la copia
+        // completa a 96, e suona quella, senza la rete.
+        let dopo = apri_con_la_cache(&altro, &cache, None, "1000-42");
+        let pezzo = dopo.pezzo(0, 1000).unwrap();
+        assert_eq!((pezzo.byte.len(), pezzo.totale), (400, Some(400)));
+        assert_eq!(
+            altro.chieste.lock().unwrap().len(),
+            chieste,
+            "niente alla rete"
+        );
+    }
+
+    /// Un dispositivo che non risponde: ogni domanda è un guasto.
+    #[derive(Debug)]
+    struct Spento;
+
+    impl Pezzi for Arc<Spento> {
+        fn pezzo(
+            &self,
+            _: i64,
+            _: u64,
+            _: u64,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(Vec<u8>, u64, String), AppError> {
+            Err(AppError::new(ErrorCode::LontanoIrraggiungibile))
+        }
+    }
+
+    #[test]
+    fn una_copia_completa_suona_col_dispositivo_spento_letta_come_la_legge_il_lettore() {
+        use rymembra_net::flusso::FlussoHttp;
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let cartella = tempfile::tempdir().unwrap();
+        let cache = CacheLontana::apri(cartella.path(), || None).unwrap();
+        let altro = con_leggera(true);
+        // Il primo ascolto, intero, letto come lo legge il lettore.
+        let mut primo =
+            FlussoHttp::da(apri_con_la_cache(&altro, &cache, Some(96), "1000-42")).unwrap();
+        let mut sentiti = Vec::new();
+        primo.read_to_end(&mut sentiti).unwrap();
+        // Il finto, letto a tratti, manda l'originale: quel che conta è che la
+        // seconda volta torni lo stesso.
+        let lunghezza = u64::try_from(sentiti.len()).unwrap();
+        assert!(lunghezza > 0);
+        drop(primo);
+        // L'ultima scrittura arriva un attimo dopo l'ultimo byte: vedi la prova
+        // `un_flusso_dalla_cache_suona_due_volte…` della cache del cloud.
+        let mut attesa = 0;
+        while !cache.completa("pc", 7, "1000-42") && attesa < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            attesa += 1;
+        }
+        assert!(cache.completa("pc", 7, "1000-42"));
+        // Poi il dispositivo non risponde più, e sul Wi-Fi si vorrebbe
+        // l'originale: suona la copia completa, ogni volta, senza una domanda.
+        let spento = Arc::new(Spento);
+        for _ in 0..20 {
+            let (della_voce, fissata) = (Mutex::new(None), Arc::new(Mutex::new(None)));
+            let ricordo =
+                ricordo_per_aprire(&cache, &della_voce, &fissata, "pc", 7, None, "1000-42");
+            let sorgente = con_la_cache(
+                Some(ricordo.clone()),
+                Box::new(DaLontano {
+                    pezzi: Arc::clone(&spento),
+                    brano: 7,
+                    fissata,
+                    kbps: None,
+                    ricordo: Some(ricordo),
+                    _in_volo: None,
+                }),
+            );
+            let mut flusso = FlussoHttp::da(sorgente).unwrap();
+            assert_eq!(flusso.lunghezza(), Some(lunghezza));
+            let mut letti = Vec::new();
+            flusso.read_to_end(&mut letti).unwrap();
+            assert_eq!(letti, sentiti);
+            assert_eq!(flusso.seek(SeekFrom::End(-10)).unwrap(), lunghezza - 10);
+            let mut coda = Vec::new();
+            flusso.read_to_end(&mut coda).unwrap();
+            assert_eq!(coda.len(), 10);
+        }
+    }
+
+    #[test]
+    fn una_copia_a_meta_di_un_file_cambiato_non_si_cuce() {
+        let cartella = tempfile::tempdir().unwrap();
+        let cache = CacheLontana::apri(cartella.path(), || None).unwrap();
+        let altro = con_leggera(true);
+        // La prima volta si ferma a metà: la testa della copia a 96.
+        let prima = apri_con_la_cache(&altro, &cache, Some(96), "1000-42");
+        assert_eq!(prima.pezzo(0, 100).unwrap().byte.len(), 100);
+        drop(prima);
+        // Intanto l'altro non sa più fare la leggera (una copia non pronta):
+        // la voce nuova parte fissata alla leggera, e l'originale che arriva è
+        // un altro file. La copia a metà se ne va, e la riapertura va alla rete.
+        altro.sa_farla.store(false, Ordering::Relaxed);
+        let dopo = apri_con_la_cache(&altro, &cache, Some(96), "1000-42");
+        assert_eq!(
+            dopo.pezzo(100, 100).unwrap_err().code().kind(),
+            rymembra_domain::errors::ErrorCodeKind::LontanoFileCambiato
+        );
+        drop(dopo);
+        assert!(!cache.completa("pc", 7, "1000-42"));
+        let ancora = apri_con_la_cache(&altro, &cache, Some(96), "1000-42");
+        let pezzo = ancora.pezzo(0, 2000).unwrap();
+        assert_eq!(pezzo.totale, Some(1000), "l'originale, intero");
+        assert_eq!(pezzo.byte.len(), 1000);
+    }
+
+    #[test]
+    fn chi_non_sa_fare_la_leggera_manda_l_originale_e_la_voce_lo_tiene() {
+        let altro = con_leggera(false);
+        let fissata = Arc::new(Mutex::new(None));
+        let apri = |kbps| DaLontano {
+            pezzi: Arc::clone(&altro),
+            brano: 7,
+            fissata: Arc::clone(&fissata),
+            kbps,
+            ricordo: None,
+            _in_volo: None,
+        };
+        assert_eq!(apri(Some(160)).pezzo(0, 100).unwrap().totale, Some(1000));
+        // Fissato l'originale, non lo si chiede più leggero: se l'altro
+        // finisse la versione leggera adesso, la voce non cambierebbe file.
+        altro.sa_farla.store(true, Ordering::Relaxed);
+        assert_eq!(apri(Some(160)).pezzo(100, 100).unwrap().totale, Some(1000));
+        assert_eq!(altro.chieste.lock().unwrap().as_slice(), &[Some(160), None]);
     }
 }

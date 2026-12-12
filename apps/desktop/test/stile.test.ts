@@ -791,16 +791,13 @@ test("le stelle e il triangolo dell'albero sono bersagli da 24 pixel", () => {
   assert.ok(lato >= 24, `triangolo da ${lato} px`);
 });
 
-test("chi galleggia in cima alla pagina riserva il suo spazio al fuoco (R14b-4)", () => {
-  // Gli avvisi aderenti (`.aderenti-pagina`) stanno in cima allo scorrevole
-  // della pagina: senza `scroll-padding-top` il salto a una riga lontana
-  // (`scorriA`, che lo legge dal foglio) la metteva sotto di loro.
-  const cima = regole(senzaCommenti(FOGLIO)).filter((r) =>
-    r.selettori.some((s) => s.startsWith(".posto-content .dentro:has(> .aderenti-pagina > :not(.solo-lettori)")),
-  );
-  assert.equal(cima.length, 3, "una riserva per uno, due e tre avvisi");
-  assert.match(cima[0]?.dichiarazioni ?? "", /scroll-padding-top:\s*var\(--riserva-avviso\)/);
-  assert.match(cima[1]?.dichiarazioni ?? "", /scroll-padding-top:\s*calc\(var\(--riserva-avviso\) \* 2\)/);
+test("niente galleggia più in cima alla pagina: gli avvisi stanno nella riga in basso (R14b-4)", () => {
+  // Gli avvisi aderenti (`.aderenti-pagina`) stavano in cima allo scorrevole
+  // della pagina, e chiedevano una riserva al fuoco perché il salto a una riga
+  // lontana non finisse sotto di loro. Adesso stanno tutti nella riga in basso,
+  // fuori dallo scorrevole: niente da riservare. `scorriA` continua a leggere
+  // la riserva dal foglio, per le intestazioni aderenti degli elenchi.
+  assert.doesNotMatch(senzaCommenti(FOGLIO), /aderenti-pagina|--riserva-avviso/);
   const virtuale = readFileSync(new URL("../src/virtuale.ts", import.meta.url), "utf8");
   assert.match(virtuale, /getComputedStyle\(scorrevole\)\.scrollPaddingTop/);
 });

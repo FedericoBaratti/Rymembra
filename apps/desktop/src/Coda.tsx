@@ -27,7 +27,8 @@ import type { KeyboardEvent } from "react";
 import { durata, nomeArtista, numero, titoloAlbum } from "./formato";
 import { useFuoco } from "./fuoco";
 import { gestoPermesso, idDiLibreria, proprietarioDellaRiga, righeDaChiedere } from "./insieme";
-import { ipc, type Brano, type StatoRiproduzione } from "./ipc";
+import { ipc, type Brano, type ContestoCoda, type StatoRiproduzione } from "./ipc";
+import { eUnConsigliato, parteDellaRiga, sezioneDellaRiga, type Sezione } from "./partiCoda";
 import { Icona } from "./parti/Icone";
 import { useProprietari } from "./parti/Insieme";
 import { usePresaPerRiordino } from "./riordino";
@@ -50,7 +51,28 @@ import { MOBILE } from "./piattaforma";
  * I comandi della riga su cui un doppio clic non fa partire il brano: la × che
  * toglie e il ⋮ del telefono. Vedi `onDoubleClick` in `RigheCoda`.
  */
-const TASTI_SENZA_PARTENZA = ".tasto, .tasto-altro";
+const TASTI_SENZA_PARTENZA = ".tasto, .tasto-altro, .sezione-coda";
+
+/**
+ * Il titolo di una parte della coda: vedi `partiCoda.ts`. Un contesto senza
+ * nome — un disco senza titolo — dice solo «Prossimi», come una coda senza
+ * contesto.
+ */
+function titoloDellaSezione(sezione: Sezione, contesto: ContestoCoda | null): string {
+  switch (sezione) {
+    case "corrente":
+      return t("queue.section.now");
+    case "inCoda":
+      return t("queue.section.queued");
+    case "autoplay":
+      return t("queue.section.autoplay");
+    case "prossimi":
+      if (contesto?.tipo === "preferiti") return t("queue.section.from.liked");
+      if (contesto === null || contesto.nome === "") return t("queue.section.next");
+      if (contesto.tipo === "radio") return t("queue.section.from.radio", { nome: contesto.nome });
+      return t("queue.section.from", { nome: contesto.nome });
+  }
+}
 
 /**
  * Le righe della coda, per identificativo.
@@ -518,6 +540,10 @@ export function RigheCoda({
            da più PC. Su ogni riga che non è di questo PC; vedi
            `proprietarioDellaRiga`. */
         const diChi = proprietarioDellaRiga(id, proprietari);
+        /* La parte della coda e, sulla prima riga di ogni parte, il suo titolo:
+           vedi `partiCoda.ts`. */
+        const sezione = sezioneDellaRiga(indice, stato.posizioneCoda, stato.parti);
+        const consigliato = eUnConsigliato(indice, stato.parti);
         return (
           <li
             /* L'indice fa parte della chiave: la stessa canzone può stare due
@@ -528,6 +554,7 @@ export function RigheCoda({
             {...statoSuono(inAscolto, stato.inPausa)}
             style={conIndice(indice)}
             data-indice={indice}
+            data-parte={parteDellaRiga(indice, stato.posizioneCoda, stato.parti)}
             /* La posizione nella coda intera: la finestra ne disegna una
                trentina, e senza questi il lettore di schermo diceva «7 di 32»
                su una coda di diciottomila (R13b-6). */
@@ -542,6 +569,8 @@ export function RigheCoda({
             tabIndex={indice === fuoco.fermata ? 0 : -1}
             onFocus={() => fuoco.segna(indice)}
             onPointerDown={(e) => {
+              // Il titolo della parte non è la riga: non la prende.
+              if ((e.target as Element).closest(".sezione-coda")) return;
               if (codaLibera) presa(e, indice);
             }}
             onDoubleClick={(e) => {
@@ -557,7 +586,7 @@ export function RigheCoda({
             onClick={
               MOBILE
                 ? (e) => {
-                    if (codaLibera && !(e.target as Element).closest("button")) {
+                    if (codaLibera && !(e.target as Element).closest("button, .sezione-coda")) {
                       comanda(ipc.codaVai(indice, id));
                     }
                   }
@@ -569,6 +598,11 @@ export function RigheCoda({
                 : undefined
             }
           >
+            {sezione !== null && (
+              <span className="sezione-coda" role="heading" aria-level={3} dir="auto">
+                {titoloDellaSezione(sezione, stato.parti.contesto)}
+              </span>
+            )}
             <span className="presa" aria-hidden="true">
               <Icona nome={inAscolto ? "i-play" : "i-grip"} dim={13} />
             </span>
@@ -604,6 +638,14 @@ export function RigheCoda({
               )}
               {perche !== "" && !compatta && (
                 <span className="perche">{perche}</span>
+              )}
+              {/* Anche nella colonna stretta e sul telefono: un brano che non
+                  hai scelto tu deve dirlo dove lo si vede. */}
+              {consigliato && (
+                <span className="perche consigliato">
+                  <Icona nome="i-shuffle-smart" dim={11} />
+                  {t("queue.proposed")}
+                </span>
               )}
               {/* Una riga sola coi puntini: il `title` porta il nome intero,
                   che è proprio la parte che i puntini tagliano. */}

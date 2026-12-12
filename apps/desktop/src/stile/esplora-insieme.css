@@ -533,12 +533,6 @@
 .attesa-insieme .bottone {
   flex: none;
 }
-/* Gli inviti restano in vista a elenco scorso, come l'«Annulla» della coda e
-   per la stessa ragione: valgono un minuto, e la finestra può tornare dal
-   vassoio con la pagina a metà di un elenco lungo. Aderenti però non da sé:
-   stanno nel contenitore aderente di quell'«Annulla», `.aderenti-pagina`, e
-   lì si impilano invece di coprirsi. */
-
 /* Il segno accanto a quel che suona, in accento: è la sola riga della barra e
    della colonna che parla di **con chi** si sta ascoltando, e il grigio della
    riga dei dati del file la confonderebbe con quelli. */

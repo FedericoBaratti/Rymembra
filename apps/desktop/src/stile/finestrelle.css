@@ -629,6 +629,175 @@
   gap: var(--spazio-2);
 }
 
+/* ── «Salvato in» (`parti/SalvatoIn.tsx`) ────────────────────────────────── */
+/* Le stesse righe della scelta di una playlist, con la spunta in fondo: qui
+   non si sceglie una playlist, si dice in quali sta il brano. Sul telefono le
+   righe crescono al dito (`telefono-fogli.css`). */
+.salvato-in {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-3);
+}
+.scelte-salvato {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 320px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.scelta-salvato {
+  display: flex;
+  align-items: center;
+  gap: var(--spazio-2);
+  padding: 6px var(--spazio-3);
+  border-radius: var(--radius-card);
+  background: var(--color-surface-2);
+  color: var(--color-text-1);
+  cursor: pointer;
+}
+.scelta-salvato:hover {
+  background: var(--accent-soft);
+}
+.copertina-salvato {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--color-surface-1);
+  color: var(--accent);
+}
+.testi-salvato {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+.nome-salvato {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sotto-salvato {
+  color: var(--color-text-3);
+  font-size: 12px;
+}
+.spunta-salvato {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+.nuova-salvato {
+  align-self: flex-start;
+}
+
+/* ── Connect, il foglio «Dispositivi» (`parti/Connect.tsx`) ────────────────
+   La stessa finestrella stretta di «Salvato in» sul computer, e lo stesso
+   contenuto nel foglio del telefono. In cima questo dispositivo, poi gli altri;
+   sotto, quello scelto: cosa suona, i tasti, e i due spostamenti.
+
+   I paragrafi hanno davanti `.connect`: sul computer `.finestrella p` dà a ogni
+   paragrafo il grigio delle spiegazioni, e vinceva su una classe sola —
+   «Questo dispositivo» perdeva l'accento e il brano diventava una nota. */
+.connect {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-3);
+}
+.connect .connect-qui {
+  display: flex;
+  align-items: center;
+  gap: var(--spazio-2);
+  margin: 0;
+  color: var(--accent);
+  font-weight: 600;
+}
+.connect .connect-nessuno {
+  margin: 0;
+  color: var(--color-text-3);
+}
+.connect-elenco {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.connect-voce {
+  display: flex;
+  align-items: center;
+  gap: var(--spazio-2);
+  width: 100%;
+  min-height: 44px;
+  padding: 6px var(--spazio-3);
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--color-surface-2);
+  color: var(--color-text-1);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.connect-voce:hover {
+  background: var(--accent-soft);
+}
+.connect-voce[aria-pressed="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.connect-nome {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.connect-altro {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spazio-2);
+}
+.connect .connect-stato,
+.connect .connect-avviso {
+  margin: 0;
+  color: var(--color-text-3);
+}
+.connect .connect-brano {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  color: var(--color-text-1);
+}
+.connect-titolo,
+.connect-artista {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.connect-artista {
+  color: var(--color-text-3);
+  font-size: 12px;
+}
+.connect-tasti {
+  display: flex;
+  justify-content: center;
+  gap: var(--spazio-3);
+}
+.connect-sposta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spazio-2);
+}
+.connect-sposta .bottone {
+  flex: 1 1 0;
+}
+
 /* ── «Aggiungi una cartella» (`AggiungiCartella.tsx`) ─────────────────────── */
 /* Un'altezza minima: passando da una linguetta all'altra il contenuto cambia —
    un tasto, un modulo, un elenco — e senza, la finestrella si allungherebbe e

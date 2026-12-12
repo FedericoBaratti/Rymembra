@@ -210,9 +210,9 @@ pub fn cestina(percorsi: &[String]) -> Result<bool, Errore> {
 }
 
 /// La cartella della cache dell'app. Il `FileProvider` ne sa mostrare alle
-/// altre app due sottocartelle soltanto: `aggiornamenti` (l'APK, per
-/// l'installatore) e `diario` (la copia da condividere). Vedi
-/// `res/xml/file_paths.xml`.
+/// altre app tre sottocartelle soltanto: `aggiornamenti` (l'APK, per
+/// l'installatore), `diario` (la copia da condividere) e `condivisi` (la copia
+/// di un brano condiviso). Vedi `res/xml/file_paths.xml`.
 ///
 /// # Errori
 ///
@@ -394,9 +394,9 @@ struct Condivisione<'a> {
     titolo: &'a str,
 }
 
-/// Apre il foglio di condivisione di Android su un file della cartella
-/// `diario` della [`cartella_cache`]: posta, messaggi, Drive, «Salva in
-/// File». Non aspetta.
+/// Apre il foglio di condivisione di Android su un file delle cartelle
+/// `diario` o `condivisi` della [`cartella_cache`]: posta, messaggi, Drive,
+/// «Salva in File». Non aspetta.
 ///
 /// # Errori
 ///
@@ -413,6 +413,52 @@ pub fn condividi(percorso: &Path, tipo: &str, titolo: &str) -> Result<(), Errore
             tipo,
             titolo,
         },
+    )
+}
+
+#[derive(Serialize)]
+struct TestoDaCondividere<'a> {
+    testo: &'a str,
+    titolo: &'a str,
+}
+
+/// Una scorciatoia dell'icona oltre a «Cerca», che è fissa nel manifesto: un
+/// contesto ascoltato di recente.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Scorciatoia {
+    /// `playlist` o `artista`: sceglie l'icona.
+    pub tipo: String,
+    /// Quel che la scorciatoia riporta a Rust quando la si tocca: `tipo:chiave`.
+    pub voce: String,
+    /// Il nome da mostrare.
+    pub nome: String,
+}
+
+#[derive(Serialize)]
+struct Scorciatoie<'a> {
+    voci: &'a [Scorciatoia],
+}
+
+/// Rifà le scorciatoie dinamiche dell'icona. Non aspetta.
+///
+/// # Errori
+///
+/// Se il ponte non risponde, o se Android non le accetta (troppe chiamate di
+/// fila con l'app in sottofondo).
+pub fn scorciatoie(voci: &[Scorciatoia]) -> Result<(), Errore> {
+    chiama("sistema.scorciatoie", &Scorciatoie { voci })
+}
+
+/// Apre il foglio di condivisione di Android su un testo: «Titolo – Artista ·
+/// Album» di un brano o di un disco. `titolo` è quello del foglio. Non aspetta.
+///
+/// # Errori
+///
+/// Se il ponte non risponde, o se non c'è un'attività.
+pub fn condividi_testo(testo: &str, titolo: &str) -> Result<(), Errore> {
+    chiama(
+        "sistema.condividiTesto",
+        &TestoDaCondividere { testo, titolo },
     )
 }
 
@@ -754,6 +800,65 @@ pub fn in_uso() -> Result<bool, Errore> {
 /// Se il ponte non risponde.
 pub fn rete_a_consumo() -> Result<bool, Errore> {
     chiama("sistema.reteAConsumo", &())
+}
+
+/// I byte liberi sul disco interno, dove stanno i dati dell'app: per la cache
+/// dei brani degli altri dispositivi, che lascia sempre un gigabyte libero.
+/// Non aspetta niente.
+///
+/// # Errori
+///
+/// Se il ponte non risponde.
+pub fn spazio_libero() -> Result<u64, Errore> {
+    chiama("sistema.spazioLibero", &())
+}
+
+/// Se il telefono è in carica adesso: per il lavoro che nessuno ha chiesto —
+/// le passate dell'analisi sonora —, che sul telefono gira solo col cavo
+/// attaccato. Non aspetta niente.
+///
+/// # Errori
+///
+/// Se il ponte non risponde.
+pub fn in_carica() -> Result<bool, Errore> {
+    chiama("sistema.inCarica", &())
+}
+
+/// Come sta il telefono adesso: per il battito di salute delle build di prova
+/// (`sonda` nell'applicazione). Solo numeri e bandiere.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaluteDelTelefono {
+    /// La carica, in percento, se Android la dice.
+    pub batteria: Option<i32>,
+    /// In carica: il cavo o il caricatore senza fili, e la batteria che si
+    /// carica o è piena. La stessa risposta di [`in_carica`].
+    pub in_carica: bool,
+    /// La temperatura della batteria, in decimi di grado.
+    pub temperatura: Option<i32>,
+    /// Lo stato termico di `PowerManager`, da 0 (nessuno) a 6 (spegnimento),
+    /// da Android 10.
+    pub termico: Option<i32>,
+    /// Lo schermo è acceso.
+    pub schermo: bool,
+    /// Il telefono è nel Doze profondo.
+    pub doze: bool,
+    /// Il risparmio energetico è acceso.
+    pub risparmio: bool,
+    /// La rete di adesso: `wifi`, `dati`, `cavo`, `altro` o `nessuna`.
+    pub rete: String,
+    /// La rete di adesso è a consumo.
+    pub consumo: bool,
+}
+
+/// Come sta il telefono adesso: vedi [`SaluteDelTelefono`]. Non aspetta
+/// niente.
+///
+/// # Errori
+///
+/// Se il ponte non risponde.
+pub fn salute() -> Result<SaluteDelTelefono, Errore> {
+    chiama("sistema.salute", &())
 }
 
 /// L'esito dello scanner del QR di «Collega un dispositivo».

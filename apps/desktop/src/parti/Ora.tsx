@@ -67,6 +67,7 @@ export const Ora = memo(function Ora({
           type="button"
           className="cuore icon-btn heart"
           aria-pressed={brano.liked}
+          aria-haspopup={brano.liked ? "dialog" : undefined}
           aria-label={t("track.favorite")}
           onClick={() => onPreferito(brano)}
         >

@@ -52,6 +52,7 @@ pub mod dispositivi;
 pub mod equalizzatore;
 pub mod impronta;
 pub mod intensita;
+pub mod leggera;
 pub mod motore;
 pub mod sincronia;
 pub mod spettro;
@@ -151,8 +152,29 @@ pub(crate) struct Condiviso {
     /// fotogrammi valgano gli altri due lo dice
     /// [`Condiviso::latenza_fotogrammi`].
     pub fotogrammi: AtomicU64,
-    /// I campioni serviti a vuoto perché l'anello era secco.
+    /// I campioni serviti a vuoto perché l'anello era secco: quelli dei buchi,
+    /// e quelli delle attese di [`Condiviso::affamato`].
     pub vuoti: AtomicU64,
+    /// I fotogrammi consegnati in tutta la vita del motore.
+    ///
+    /// Come [`Condiviso::fotogrammi`], ma non torna mai a zero: quello si
+    /// azzera a ogni svuotamento, cioè a ogni salto e a ogni brano nuovo. La
+    /// differenza fra due letture è la musica suonata nel mezzo, pause e buchi
+    /// esclusi — il `suonato_s` del diario.
+    pub suonati: AtomicU64,
+    /// La sorgente aspetta la rete: l'anello non è pieno perché il brano non
+    /// ha ancora i suoi pacchetti, non perché sia finito.
+    ///
+    /// La scrive il filo della decodifica dopo ogni giro di riempimento, e la
+    /// legge la callback per decidere se fermarsi ad aspettare: vedi
+    /// `uscita::RIFORNIMENTO_MS`. Sempre falsa per un file letto dal filo che
+    /// decodifica.
+    pub affamato: AtomicBool,
+    /// Il filo della decodifica non sta decodificando niente e non ha niente da
+    /// spingere: il brano è finito, e il dopo non c'è ancora o non c'è proprio.
+    /// Chi aspettava di avere abbastanza musica per ripartire smette di
+    /// aspettare e suona la coda che c'è. Vedi `motore::stato_della_fonte`.
+    pub esaurito: AtomicBool,
     /// Quanti canali ha l'uscita, per contare i fotogrammi.
     pub canali: AtomicU32,
     /// Quanti fotogrammi stanno fra il conteggio della callback e le casse.
@@ -313,6 +335,111 @@ pub(crate) struct Condiviso {
     pub xrun: AtomicU64,
     /// L'ultima ancora pubblicata dalla callback. Vedi [`crate::ancora`].
     pub ancora: ancora::Sigillo,
+    /// Quanto il filo dei comandi è rimasto fermo: vedi [`TempiDelFilo`].
+    pub tempi: TempiDelFilo,
+}
+
+/// Quanto il filo della decodifica — che è anche quello dei comandi — ci ha
+/// messo a fare le sue cose.
+///
+/// # Perché si misura
+///
+/// Perché «i comandi arrivano in ritardo» ha una causa sola possibile: quel
+/// filo era fermo altrove. Dove, lo dicono tre numeri — quanto ha aspettato un
+/// comando prima di essere eseguito, quanto è durato il suo giro più lungo, e
+/// quanto la lettura più lunga fra quelle che possono aspettare la rete — e
+/// senza di loro un brano che va a scatti su una rete lenta si può solo
+/// raccontare, non misurare.
+///
+/// # Quanto costa
+///
+/// Tre scritture atomiche rilassate per giro del filo, nessun lucchetto e
+/// nessuna allocazione: il filo gira duecentocinquanta volte al secondo mentre
+/// suona, e a riposo quattro.
+///
+/// I massimi valgono dall'ultimo [`TempiDelFilo::ritira`].
+#[derive(Debug, Default)]
+pub struct TempiDelFilo {
+    /// Il ritardo dell'ultimo lotto di comandi eseguito, in nanosecondi.
+    ritardo_ultimo_ns: AtomicU64,
+    /// Il ritardo più lungo.
+    ritardo_massimo_ns: AtomicU64,
+    /// Il giro più lungo del filo, sonno escluso.
+    giro_massimo_ns: AtomicU64,
+    /// Da quando dura la lettura in corso, sull'orologio di [`tempo`]; zero
+    /// quando non si sta leggendo.
+    lettura_da_ns: AtomicU64,
+    /// La lettura più lunga fra quelle che si possono lasciare a metà.
+    lettura_massima_ns: AtomicU64,
+}
+
+/// Una lettura dei [`TempiDelFilo`], in microsecondi.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tempi {
+    /// Quanto ha aspettato l'ultimo lotto di comandi fra l'invio e
+    /// l'esecuzione.
+    pub ritardo_ultimo_us: u64,
+    /// Il ritardo più lungo dall'ultimo ritiro.
+    pub ritardo_massimo_us: u64,
+    /// Il giro più lungo del filo dall'ultimo ritiro, sonno escluso.
+    pub giro_massimo_us: u64,
+    /// La lettura più lunga dall'ultimo ritiro. Se una è ancora in corso,
+    /// conta per quanto dura fin qui: una lettura ferma da dieci secondi si
+    /// deve vedere prima che finisca.
+    pub lettura_massima_us: u64,
+}
+
+impl TempiDelFilo {
+    /// Un lotto di comandi è stato eseguito `ritardo_ns` dopo l'invio del più
+    /// vecchio.
+    pub(crate) fn comando(&self, ritardo_ns: u64) {
+        self.ritardo_ultimo_ns.store(ritardo_ns, Ordering::Relaxed);
+        self.ritardo_massimo_ns
+            .fetch_max(ritardo_ns, Ordering::Relaxed);
+    }
+
+    /// Un giro del filo è durato tanto.
+    pub(crate) fn giro(&self, durata_ns: u64) {
+        self.giro_massimo_ns.fetch_max(durata_ns, Ordering::Relaxed);
+    }
+
+    /// Comincia una lettura che può aspettare la rete.
+    fn comincia_la_lettura(&self) {
+        self.lettura_da_ns
+            .store(tempo::adesso_ns().max(1), Ordering::Relaxed);
+    }
+
+    /// La lettura è finita.
+    fn finisce_la_lettura(&self) {
+        let da = self.lettura_da_ns.swap(0, Ordering::Relaxed);
+        if da > 0 {
+            self.lettura_massima_ns
+                .fetch_max(tempo::adesso_ns().saturating_sub(da), Ordering::Relaxed);
+        }
+    }
+
+    /// Legge i tempi e azzera i massimi.
+    #[expect(
+        clippy::integer_division,
+        reason = "da nanosecondi a microsecondi: il resto è meno di un \
+                  microsecondo, su tempi che si leggono in millisecondi"
+    )]
+    pub(crate) fn ritira(&self) -> Tempi {
+        let in_corso = match self.lettura_da_ns.load(Ordering::Relaxed) {
+            0 => 0,
+            da => tempo::adesso_ns().saturating_sub(da),
+        };
+        let lettura = self
+            .lettura_massima_ns
+            .swap(0, Ordering::Relaxed)
+            .max(in_corso);
+        Tempi {
+            ritardo_ultimo_us: self.ritardo_ultimo_ns.load(Ordering::Relaxed) / 1000,
+            ritardo_massimo_us: self.ritardo_massimo_ns.swap(0, Ordering::Relaxed) / 1000,
+            giro_massimo_us: self.giro_massimo_ns.swap(0, Ordering::Relaxed) / 1000,
+            lettura_massima_us: lettura / 1000,
+        }
+    }
 }
 
 impl Condiviso {
@@ -325,6 +452,9 @@ impl Condiviso {
             guadagno: AtomicU32::new(1.0f32.to_bits()),
             fotogrammi: AtomicU64::new(0),
             vuoti: AtomicU64::new(0),
+            suonati: AtomicU64::new(0),
+            affamato: AtomicBool::new(false),
+            esaurito: AtomicBool::new(false),
             canali: AtomicU32::new(2),
             latenza_fotogrammi: AtomicU64::new(0),
             perso: AtomicBool::new(false),
@@ -342,6 +472,7 @@ impl Condiviso {
             deriva_ppm: AtomicI32::new(0),
             xrun: AtomicU64::new(0),
             ancora: ancora::Sigillo::default(),
+            tempi: TempiDelFilo::default(),
         })
     }
 
@@ -370,6 +501,9 @@ impl Condiviso {
             b.store(false, Ordering::Release);
         }
         *lettura = bandiera;
+        // Anche senza bandiera: una lettura da un file non si lascia a metà,
+        // ma quanto dura si misura lo stesso.
+        self.tempi.comincia_la_lettura();
     }
 
     /// La lettura è finita: niente più da interrompere.
@@ -388,6 +522,7 @@ impl Condiviso {
         if let Some(bandiera) = lettura.take() {
             bandiera.store(false, Ordering::Release);
         }
+        self.tempi.finisce_la_lettura();
     }
 }
 

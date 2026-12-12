@@ -44,8 +44,11 @@
  *   quel clic era «suona questa riga».
  * - Esc annulla.
  *
- * Il tatto no: sul tatto trascinare vuol dire scorrere, e `Alt+↑↓` resta la
- * strada da tastiera in tutti e due gli elenchi.
+ * Il tatto solo dalla maniglia: sul tatto trascinare vuol dire scorrere, e
+ * una riga presa ovunque toglierebbe lo scorrimento all'elenco. Un dito che
+ * parte da un `[data-maniglia]` (la maniglia di «Riordina» nelle playlist del
+ * telefono, con `touch-action: none`) prende la riga; altrove scorre. `Alt+↑↓`
+ * resta la strada da tastiera in tutti e due gli elenchi.
  */
 import { useCallback, useEffect, useRef } from "react";
 
@@ -226,9 +229,15 @@ function avviaGesto<B>(e: React.PointerEvent<HTMLElement>, gesto: Gesto<B>): () 
   return smonta;
 }
 
-/** Il gesto si può cominciare? Un clic con modificatori o col tatto non è una presa. */
+/**
+ * Il gesto si può cominciare? Un clic con modificatori non è una presa, e il
+ * tatto lo è solo dalla maniglia.
+ */
 function eUnaPresa(e: React.PointerEvent<HTMLElement>): boolean {
-  if (e.button !== 0 || e.pointerType === "touch") return false;
+  if (e.button !== 0) return false;
+  if (e.pointerType === "touch") {
+    return e.target instanceof Element && e.target.closest("[data-maniglia]") !== null;
+  }
   // Ctrl e Maiusc sono la selezione multipla: quel clic non è una presa.
   return !(e.ctrlKey || e.shiftKey || e.metaKey || e.altKey);
 }

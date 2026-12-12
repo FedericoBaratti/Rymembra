@@ -103,6 +103,13 @@ use crate::{Condiviso, limita};
 
 mod regia;
 
+// L'uscita senza scheda audio: solo per il banco di prova dello streaming, e
+// per questo dietro una feature che nessuna build dell'applicazione accende.
+#[cfg(feature = "banco")]
+mod finta;
+#[cfg(feature = "banco")]
+pub(crate) use finta::apri_finta;
+
 use regia::{Regia, ancora_del_blocco};
 
 /// La forma con cui il dispositivo si è aperto.
@@ -1435,6 +1442,80 @@ struct Andamento {
     /// I campioni dell'ultimo fotogramma uscito dall'anello, così come vi
     /// erano: la prima metà della media di un fotogramma aggiunto.
     ultimo: [f32; CANALI_DERIVA],
+    /// La musica aspetta la rete a porta chiusa: vedi [`RIFORNIMENTO_MS`].
+    secco: bool,
+    /// Quanti fotogrammi fanno [`RIFORNIMENTO_MS`] a questa frequenza.
+    rifornimento: u64,
+}
+
+/// Quanta musica deve aspettare nell'anello prima che la porta si riapra,
+/// dopo che la rete l'ha lasciato secco. Due secondi.
+///
+/// # Il difetto che chiude
+///
+/// La callback, con l'anello vuoto, scriveva zeri a porta aperta e ripartiva
+/// col primo blocco che arrivava. Su una linea che porta meno del brano — un
+/// FLAC da un megabit su un relay da un megabit — vuol dire migliaia di buchi
+/// da pochi millisecondi, uno ogni pochi pacchetti: la musica balbetta. Nel
+/// diario del telefono del 1° dicembre, per quattro brani in macchina,
+/// l'uscita ha contato un minuto e quarantaquattro secondi di silenzio in
+/// cinque minuti e mezzo, e le righe «aspetta i dati» ne sommavano sedici:
+/// scattano solo per un cursore fermo da mezzo secondo, e i buchi corti gli
+/// passano sotto. Sul banco, cinque minuti di un FLAC da CD su una linea da
+/// 0,9 Mbit/s: lo stesso silenzio di prima — la linea non porta il resto —,
+/// ma le finestre di cinquanta millisecondi con dentro musica e silenzio
+/// insieme da 656 a 37.
+///
+/// # La regola
+///
+/// Quando la sorgente aspetta la rete ([`crate::Condiviso::affamato`]) e
+/// l'anello non basta più per il blocco che sta per uscire, la porta si chiude
+/// come per una pausa, sfumando quel che c'è. A porta chiusa si aspetta, e il
+/// silenzio si conta fra i `vuoti`, come quello di prima. La porta si riapre,
+/// sfumando, quando nell'anello ci sono due secondi, o quando non arriverà più
+/// niente ([`crate::Condiviso::esaurito`]): è il «buffering» di ogni lettore in
+/// rete, una pausa netta invece di cento buchi.
+///
+/// # Solo a brano avviato
+///
+/// La sorgente si dice affamata solo dopo i primi due secondi consegnati di un
+/// brano, o dal punto di un salto: vedi `Contesto::pubblica_la_fonte`. Prima
+/// vale la regola di sempre, che parte col primo pacchetto. Il banco l'ha
+/// chiesto: con l'attesa anche lì un salto lungo su una linea da dieci megabit
+/// passava da 63 a 219 millisecondi, e su una da due e mezzo in un FLAC da CD
+/// da 1,8 a 3 secondi, senza un buco in meno — dopo un salto i byte arrivano
+/// prima a piccole sonde, e anche un quarto di secondo di musica costava
+/// qualche andata e ritorno. Lo stesso sarebbe toccato al passaggio senza
+/// stacco al brano dopo.
+///
+/// Due secondi perché su una linea che porta il 70% del brano danno sette
+/// secondi di musica e tre di attesa per giro, invece di un balbettio
+/// continuo. Mai più di tre quarti dell'anello, che a 192 kHz su otto canali
+/// tiene duecento millisecondi.
+///
+/// Un file letto dal disco non aspetta mai la rete: per lui la regola non
+/// scatta, e il giro resta quello di prima al bit.
+pub(crate) const RIFORNIMENTO_MS: u64 = 2_000;
+
+/// Si resta, o si entra, nell'attesa della rete? Vedi [`RIFORNIMENTO_MS`].
+///
+/// `occupati`, `per_il_blocco` e `per_ripartire` in campioni dell'anello.
+/// Fuori dalla callback per poterla provare senza un dispositivo.
+pub(crate) const fn resta_a_secco(
+    era_secco: bool,
+    occupati: usize,
+    per_il_blocco: usize,
+    per_ripartire: usize,
+    affamato: bool,
+    esaurito: bool,
+) -> bool {
+    if esaurito {
+        return false;
+    }
+    if era_secco {
+        return occupati < per_ripartire;
+    }
+    affamato && occupati < per_il_blocco
 }
 
 /// Quanti canali al massimo può avere un'uscita perché la deriva la corregga.
@@ -1500,6 +1581,11 @@ impl Andamento {
             fase: Fase::Libera,
             accumulo: 0,
             ultimo: [0.0; CANALI_DERIVA],
+            secco: false,
+            rifornimento: u64::from(frequenza)
+                .saturating_mul(RIFORNIMENTO_MS)
+                .checked_div(1000)
+                .unwrap_or(0),
         }
     }
 
@@ -1668,13 +1754,38 @@ fn riempi<T>(
 
     let svuota = condiviso.svuota.load(Ordering::Acquire);
     let in_pausa = condiviso.in_pausa.load(Ordering::Acquire);
-    let tace = svuota || in_pausa;
 
     let voluto = f32::from_bits(condiviso.guadagno.load(Ordering::Relaxed));
     let canali = condiviso.canali.load(Ordering::Relaxed).max(1);
     // Per l'indice di canale serve un `usize`; il ripiego non si raggiunge, ma
     // qui dentro non esiste un modo accettabile di cadere.
     let per_fotogramma = usize::try_from(canali).unwrap_or(2);
+
+    // L'attesa della rete, decisa una volta per blocco: vedi
+    // [`RIFORNIMENTO_MS`]. La pausa e lo svuotamento la sciolgono — sono loro a
+    // tenere la porta, e un salto riparte da un anello nuovo.
+    let secco = !(svuota || in_pausa) && {
+        let andamento = &voce.andamento;
+        let per_il_blocco = dati.len().saturating_add(
+            usize::try_from(andamento.corsa)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(per_fotogramma),
+        );
+        let per_ripartire = usize::try_from(andamento.rifornimento)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(per_fotogramma)
+            .min(voce.lettore.buffer().capacity().saturating_mul(3) / 4);
+        resta_a_secco(
+            andamento.secco,
+            voce.lettore.slots(),
+            per_il_blocco,
+            per_ripartire,
+            condiviso.affamato.load(Ordering::Relaxed),
+            condiviso.esaurito.load(Ordering::Relaxed),
+        )
+    };
+    voce.andamento.secco = secco;
+    let tace = svuota || in_pausa || secco;
     // Una volta per blocco e non una per campione: con i cursori a zero
     // l'equalizzatore non deve costare niente.
     let filtra = !voce.filtro.stato.piatto();
@@ -1741,7 +1852,14 @@ fn riempi<T>(
         match modo {
             // Porta chiusa e silenzio chiesto: zeri, e l'anello non si tocca —
             // in pausa quel che c'è dentro è la ripresa, e deve restare dov'è.
-            Modo::Zero => *posto = converti(0.0),
+            // Nell'attesa della rete gli zeri sono un buco che si sente, e si
+            // contano come gli altri.
+            Modo::Zero => {
+                if secco {
+                    mancati += 1;
+                }
+                *posto = converti(0.0);
+            }
             Modo::Cornice => {
                 voce.andamento.guadagno = avvicina(voce.andamento.guadagno, voluto);
                 let campione = regia.cornice.get(canale).copied().unwrap_or(0.0);
@@ -1762,7 +1880,7 @@ fn riempi<T>(
                         // campione, che è un ronzio — e si conta. Sfumando
                         // verso il silenzio chiesto no: la coda finita arriva
                         // proprio così, e non è un disco lento.
-                        if !tace {
+                        if !tace || secco {
                             mancati += 1;
                         }
                         regia.ricorda(&mut voce.andamento, canale, 0.0);
@@ -1786,6 +1904,9 @@ fn riempi<T>(
     let canali = u64::from(canali);
     let contati_prima = condiviso
         .fotogrammi
+        .fetch_add(campioni / canali, Ordering::Relaxed);
+    condiviso
+        .suonati
         .fetch_add(campioni / canali, Ordering::Relaxed);
     voce.andamento.resto = campioni % canali;
     if mancati > 0 {

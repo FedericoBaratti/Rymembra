@@ -85,7 +85,7 @@ use rymembra_domain::errors::{AppError, ErrorCode};
 
 mod richieste;
 
-pub use richieste::{DiFila, Traduttore};
+pub use richieste::{Consegna, DiFila, Traduttore, attesa_chiesta};
 
 /// Quanto si aspetta al massimo fra due tentativi.
 ///

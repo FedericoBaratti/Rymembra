@@ -538,6 +538,178 @@ fn un_salto_su_un_flusso_di_rete_e_esatto_lo_stesso() {
     assert!((resto[0] - 4_800.0 / 32_768.0).abs() < 1e-6);
 }
 
+/// Un MP3 finto: `quanti` fotogrammi MPEG-1 Layer III a 44,1 kHz, 128 kbit/s,
+/// stereo congiunto, senza riempimento — 417 byte ciascuno, 1152 fotogrammi
+/// audio. Il corpo è tutto zero: le informazioni laterali dicono «nessun
+/// dato», e ogni fotogramma si decodifica in silenzio.
+///
+/// Dopo il fotogramma `i` con `sporco(i)` vero ci sono quattro byte di
+/// sporcizia che sembrano l'inizio di un fotogramma — la parola di sincronia,
+/// MPEG-1, Layer III — ma col bitrate «libero» (indice zero), che symphonia
+/// lascia passare al primo controllo (`check_header`) e rifiuta al secondo
+/// (`parse_frame_header`). È il falso inizio che fa cadere un salto: la
+/// lettura dei pacchetti lo scavalca, il salto no.
+fn mp3_con_sporcizia(quanti: usize, sporco: impl Fn(usize) -> bool) -> Vec<u8> {
+    const INTESTAZIONE: [u8; 4] = [0xFF, 0xFB, 0x90, 0x44];
+    const SPORCIZIA: [u8; 4] = [0xFF, 0xFB, 0x00, 0x44];
+    let mut byte = Vec::with_capacity(quanti * 421);
+    for i in 0..quanti {
+        byte.extend_from_slice(&INTESTAZIONE);
+        byte.resize(byte.len() + 413, 0);
+        if sporco(i) {
+            byte.extend_from_slice(&SPORCIZIA);
+        }
+    }
+    byte
+}
+
+/// Un MP3 con la sporcizia ogni quattro fotogrammi, dal trentaduesimo: i primi
+/// sedici restano puliti, perché symphonia li legge all'apertura per stimare
+/// la durata, e lì un falso inizio la lascerebbe ignota.
+fn mp3_sporco() -> Vec<u8> {
+    mp3_con_sporcizia(200, |i| i >= 32 && i % 4 == 3)
+}
+
+/// Quanti fotogrammi audio restano dopo un salto a 4 s di [`mp3_sporco`]: 200
+/// fotogrammi MPEG da 1152, meno 4 s a 44,1 kHz.
+const RESTO_DELL_MP3: usize = 200 * 1152 - 176_400;
+
+#[test]
+fn un_salto_su_un_mp3_scavalca_un_falso_inizio_di_fotogramma() {
+    // Il salto accurato di symphonia conta i fotogrammi dall'inizio, e al
+    // primo falso inizio si fermava con un errore: il brano risultava
+    // «danneggiato» (`playback.decodeFailed`) mentre si sentiva benissimo
+    // suonandolo da capo.
+    let mut d = Decodificatore::apri(sorgente(mp3_sporco(), "mp3"), 44_100, 2).expect("si apre");
+    assert!(!d.remoto);
+    d.cerca(4_000).expect("il salto scavalca la sporcizia");
+    let resto = tutto(&mut d).len().div_euclid(2);
+    assert!(
+        resto.abs_diff(RESTO_DELL_MP3) <= 1152,
+        "dopo il salto restano {resto} fotogrammi, attesi {RESTO_DELL_MP3}"
+    );
+}
+
+#[test]
+fn un_salto_su_un_mp3_dalla_rete_scavalca_un_falso_inizio_di_fotogramma() {
+    // Il caso di «Ascolta insieme»: chi segue salta avanti per raggiungere chi
+    // ospita, a grandi linee perché il file arriva dalla rete, e il falso
+    // inizio stava fra il punto stimato e quello chiesto. Prima il telefono
+    // dichiarava il file danneggiato e ritentava ogni nove secondi.
+    struct DallaRete(Byte);
+    impl std::io::Read for DallaRete {
+        fn read(&mut self, dove: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(dove)
+        }
+    }
+    impl std::io::Seek for DallaRete {
+        fn seek(&mut self, da: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(da)
+        }
+    }
+    impl Flusso for DallaRete {
+        fn lunghezza(&self) -> Option<u64> {
+            self.0.lunghezza()
+        }
+        fn remoto(&self) -> bool {
+            true
+        }
+    }
+    let s = Sorgente {
+        track_id: 1,
+        media: Box::new(DallaRete(Byte(std::io::Cursor::new(mp3_sporco())))),
+        estensione: Some("mp3".to_owned()),
+        durata_ms: 0,
+        replaygain_db: None,
+        picco: None,
+        segmento: None,
+    };
+    let mut d = Decodificatore::apri(s, 44_100, 2).expect("si apre");
+    assert!(d.remoto);
+    d.cerca(4_000).expect("il salto scavalca la sporcizia");
+    // A grandi linee i timestamp si stimano dai byte, e la sporcizia ne
+    // aggiunge: un decimo di secondo di tolleranza.
+    let resto = tutto(&mut d).len().div_euclid(2);
+    assert!(
+        resto.abs_diff(RESTO_DELL_MP3) <= 4_410,
+        "dopo il salto restano {resto} fotogrammi, attesi {RESTO_DELL_MP3}"
+    );
+}
+
+#[test]
+fn un_salto_su_un_mp3_letto_su_un_filo_suo_scavalca_un_falso_inizio_di_fotogramma() {
+    // La strada vera del telefono che segue: la voce arriva da un altro PC,
+    // è in rete ma salta esatta (`Flusso::in_rete`, non `remoto`), e il
+    // contenitore sta su un filo suo. Il salto lo fa quel filo, e l'esito
+    // arriva con i pacchetti.
+    struct DaUnAltroPc(Byte);
+    impl std::io::Read for DaUnAltroPc {
+        fn read(&mut self, dove: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(dove)
+        }
+    }
+    impl std::io::Seek for DaUnAltroPc {
+        fn seek(&mut self, da: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(da)
+        }
+    }
+    impl Flusso for DaUnAltroPc {
+        fn lunghezza(&self) -> Option<u64> {
+            self.0.lunghezza()
+        }
+        fn in_rete(&self) -> bool {
+            true
+        }
+    }
+    let s = Sorgente {
+        track_id: 1,
+        media: Box::new(DaUnAltroPc(Byte(std::io::Cursor::new(mp3_sporco())))),
+        estensione: Some("mp3".to_owned()),
+        durata_ms: 0,
+        replaygain_db: None,
+        picco: None,
+        segmento: None,
+    };
+    let bandiera = Arc::new(AtomicBool::new(false));
+    let mut d = Decodificatore::apri_con_annullo(s, 44_100, 2, bandiera)
+        .expect("si apre")
+        .su_un_filo_suo();
+    assert!(d.legge_altrove());
+    assert!(!d.remoto);
+    d.cerca(4_000).expect("il salto si chiede");
+    let mut blocco = Vec::new();
+    let mut resto = 0;
+    let inizio = std::time::Instant::now();
+    loop {
+        assert!(
+            inizio.elapsed() < std::time::Duration::from_secs(20),
+            "il filo che legge non consegna"
+        );
+        if d.prossimo(&mut blocco)
+            .expect("il salto scavalca la sporcizia")
+        {
+            resto += blocco.len().div_euclid(2);
+        } else if d.affamato() || d.in_atterraggio() {
+            std::thread::yield_now();
+        } else {
+            break;
+        }
+    }
+    assert!(
+        resto.abs_diff(RESTO_DELL_MP3) <= 1152,
+        "dopo il salto restano {resto} fotogrammi, attesi {RESTO_DELL_MP3}"
+    );
+}
+
+#[test]
+fn un_mp3_sporco_suona_da_capo_a_fondo() {
+    // La controprova: senza salti la sporcizia non dà fastidio a nessuno, ed è
+    // per questo che il brano sembrava sano.
+    let mut d = Decodificatore::apri(sorgente(mp3_sporco(), "mp3"), 44_100, 2).expect("si apre");
+    let tutti = tutto(&mut d).len().div_euclid(2);
+    assert!(tutti.abs_diff(200 * 1152) <= 1152, "{tutti} fotogrammi");
+}
+
 /// Il FLAC di prova di `motore/prove.rs`: mezzo secondo di livello costante a
 /// 44,1 kHz, mono.
 const FLAC_COSTANTE: &[u8] = include_bytes!(concat!(
@@ -1546,7 +1718,9 @@ fn mp3(tag: &[u8; 4], quanti: u32) -> Vec<u8> {
 /// Il numero del fotogramma MPEG che il contenitore consegna adesso, e il
 /// suo timestamp.
 fn dove_sta(d: &mut Decodificatore) -> (u64, i64) {
-    let p = d.formato.next_packet().expect("si legge").expect("c'è");
+    let Preso::Pacchetto(p) = d.formato.prendi() else {
+        panic!("il contenitore non consegna un pacchetto");
+    };
     let coda: [u8; 4] = p.data[p.data.len() - 4..].try_into().expect("quattro byte");
     (u64::from(u32::from_be_bytes(coda)), p.pts.get())
 }

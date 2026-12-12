@@ -13,9 +13,9 @@
  * Qui ciascuno si iscrive da sé e passa la prop al componente vero. Il DOM è
  * quello del componente: un involucro di qui non disegna niente di suo.
  */
-import type { ComponentProps, ReactNode } from "react";
+import { createContext, useContext, type ComponentProps, type ReactNode } from "react";
 
-import type { Avanzamento } from "./ipc";
+import type { Avanzamento, Brano } from "./ipc";
 import { useLibreria } from "./libreria";
 import { AvvisoAudio } from "./parti/AvvisoAudio";
 import { useSpecchioPresente } from "./presenza";
@@ -58,8 +58,20 @@ export function ElencoBraniCollegato(
   props: Omit<ComponentProps<typeof ElencoBrani>, "inAscolto" | "inPausa">,
 ) {
   const ora = useQuelCheSuona();
-  return <ElencoBrani {...props} inAscolto={ora.brano} inPausa={ora.inPausa} />;
+  const striscia = useContext(ContestoScorrimento);
+  return (
+    <ElencoBrani onStriscia={striscia} {...props} inAscolto={ora.brano} inPausa={ora.inPausa} />
+  );
 }
+
+/**
+ * Cosa fa lo scorrimento a destra su una riga di brano, sul telefono: lo dà
+ * `App` (`azioneDelloScorrimento`) a tutti gli elenchi della pagina, invece di
+ * passarlo a ciascuno. Senza (sul computer) le righe non scorrono.
+ */
+export const ContestoScorrimento = createContext<((brano: Brano) => void) | undefined>(
+  undefined,
+);
 
 /** Le Cartelle, con la riga accesa del pannello dei brani come sopra. */
 export function CartelleCollegate({

@@ -79,6 +79,7 @@ pub(crate) fn riga(id: i64) -> BranoCatalogo {
         dimensione: 8_000_000,
         versione: "5000000-1700000000000".to_owned(),
         segmento: None,
+        volume: None,
     }
 }
 

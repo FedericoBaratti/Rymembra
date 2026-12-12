@@ -1035,6 +1035,23 @@ pub(crate) const RITORNO_DALLA_43: &str = "PRAGMA foreign_keys = ON;
          DROP INDEX idx_tracks_copia_di; ALTER TABLE tracks DROP COLUMN copia_di;
          PRAGMA user_version = 42;";
 
+/// Il ritorno indietro a mano scritto in testa alla 045: dai download alla
+/// 044. Chi deve tornare ancora più indietro lo fa precedere alle ricette della
+/// 044.
+#[cfg(test)]
+pub(crate) const RITORNO_DALLA_45: &str =
+    "DROP TABLE file_scaricati; DROP TABLE raccolte_scaricate;
+         PRAGMA user_version = 44;";
+
+/// Il ritorno indietro a mano scritto in testa alla 044: dalla raccolta alla
+/// 043. Chi deve tornare ancora più indietro lo fa precedere alle ricette della
+/// 043.
+#[cfg(test)]
+pub(crate) const RITORNO_DALLA_44: &str = "DROP TRIGGER contesti_della_playlist_tolta;
+         DROP TABLE contesti_ascoltati; DROP TABLE raccolta_fissati;
+         ALTER TABLE playlists DROP COLUMN cartella; DROP TABLE playlist_cartelle;
+         PRAGMA user_version = 43;";
+
 /// Il ritorno a mano dalla 43 alla 38 — la 3.2.0 — in un blocco solo, come lo
 /// scrive la testa della 043.
 #[cfg(test)]
@@ -2326,13 +2343,14 @@ mod tests {
             assert_eq!(quante(&connection, tabella), 1, "{tabella}");
         }
         // Solo righe in più nello schema: nessuna tabella di prima è cambiata.
-        // Il testo di `tracks` lo riscrive la 042 (`ADD COLUMN`): le sue
-        // colonne di prima le guarda `la_quarantadue_…`.
+        // Il testo di `tracks` lo riscrive la 042 (`ADD COLUMN`), e quello di
+        // `playlists` la 044: le colonne di prima le guardano
+        // `la_quarantadue_…` e `la_quarantaquattro_…`.
         let dopo = schema(&connection);
         assert!(
             prima
                 .iter()
-                .filter(|riga| !riga.starts_with("table tracks "))
+                .filter(|riga| !tabella_riscritta(riga))
                 .all(|riga| dopo.contains(riga)),
             "la 35 ha toccato qualcosa che c'era già"
         );
@@ -2477,12 +2495,13 @@ mod tests {
         ] {
             assert_eq!(quante(&connection, tabella), 1, "{tabella}");
         }
-        // Il testo di `tracks` lo riscrive la 042: vedi la prova della 35.
+        // I testi di `tracks` e `playlists` li riscrivono la 042 e la 044:
+        // vedi la prova della 35.
         let dopo = schema(&connection);
         assert!(
             prima
                 .iter()
-                .filter(|riga| !riga.starts_with("table tracks "))
+                .filter(|riga| !tabella_riscritta(riga))
                 .all(|riga| dopo.contains(riga)),
             "la 36 ha toccato qualcosa che c'era già"
         );
@@ -2661,12 +2680,13 @@ mod tests {
         ] {
             assert_eq!(quante(&connection, tabella), 1, "{tabella}");
         }
-        // Il testo di `tracks` lo riscrive la 042: vedi la prova della 35.
+        // I testi di `tracks` e `playlists` li riscrivono la 042 e la 044:
+        // vedi la prova della 35.
         let dopo = schema(&connection);
         assert!(
             prima
                 .iter()
-                .filter(|riga| !riga.contains("nuvola_conti") && !riga.starts_with("table tracks "))
+                .filter(|riga| !riga.contains("nuvola_conti") && !tabella_riscritta(riga))
                 .all(|riga| dopo.contains(riga)),
             "la 37 ha toccato qualcosa che c'era già"
         );
@@ -2761,6 +2781,12 @@ mod tests {
         // `migrate` porta all'ultima: prima si toglie quel che è venuto dopo
         // la 037, col ritorno indietro scritto in testa a ciascuna.
         tornata
+            .execute_batch(RITORNO_DALLA_45)
+            .expect("ritorno a mano dalla 45");
+        tornata
+            .execute_batch(RITORNO_DALLA_44)
+            .expect("ritorno a mano dalla 44");
+        tornata
             .execute_batch(RITORNO_DALLA_43)
             .expect("ritorno a mano dalla 43");
         tornata
@@ -2794,9 +2820,7 @@ mod tests {
         let senza_conti = |c: &Connection| -> Vec<String> {
             schema(c)
                 .into_iter()
-                .filter(|riga| {
-                    !riga.starts_with("table nuvola_conti ") && !riga.starts_with("table tracks ")
-                })
+                .filter(|riga| !riga.starts_with("table nuvola_conti ") && !tabella_riscritta(riga))
                 .collect()
         };
         assert_eq!(senza_conti(&tornata), senza_conti(&alla_36));
@@ -3480,7 +3504,7 @@ mod tests {
         let alla_38 = Connection::open_in_memory().expect("apertura in memoria");
         fino_alla(&alla_38, 38);
 
-        let tornata = open_in_memory().expect("database");
+        let tornata = alla_43();
         libreria_da_perdere(&tornata.connection);
         tornata
             .connection
@@ -3517,13 +3541,34 @@ mod tests {
 
     // ── la 042: le chiavi d'ordine dei brani ────────────────────────────────
 
-    /// Lo schema senza la riga di `tracks`, che `ALTER TABLE … DROP COLUMN`
-    /// riscrive a modo suo: quella tabella si confronta con [`colonne_di`].
+    /// Lo schema senza le righe di `tracks` e di `playlists`, che
+    /// `ALTER TABLE … ADD COLUMN` e `DROP COLUMN` riscrivono a modo loro:
+    /// quelle tabelle si confrontano con [`colonne_di`].
     fn schema_senza_i_brani(connection: &Connection) -> Vec<String> {
         schema(connection)
             .into_iter()
-            .filter(|riga| !riga.starts_with("table tracks "))
+            .filter(|riga| !tabella_riscritta(riga))
             .collect()
+    }
+
+    /// Una riga di schema di una tabella che una migrazione successiva allarga
+    /// con `ADD COLUMN` — `tracks` dalla 042, `playlists` dalla 044 — e il cui
+    /// testo quindi cambia senza che cambi niente di quel che c'era.
+    fn tabella_riscritta(riga: &str) -> bool {
+        riga.starts_with("table tracks ") || riga.starts_with("table playlists ")
+    }
+
+    /// Un database alla 43: l'ultima, e poi i ritorni scritti in testa alla
+    /// 045 e alla 044. Il punto di partenza delle ricette della 043.
+    fn alla_43() -> Opened {
+        let db = open_in_memory().expect("database");
+        db.connection
+            .execute_batch(RITORNO_DALLA_45)
+            .expect("ritorno a mano dalla 45");
+        db.connection
+            .execute_batch(RITORNO_DALLA_44)
+            .expect("ritorno a mano dalla 44");
+        db
     }
 
     /// Le colonne di una tabella: nome, tipo, `NOT NULL`, chiave, ripiego.
@@ -3710,7 +3755,7 @@ mod tests {
     fn togliere_la_quarantadue_a_mano_riporta_la_quarantuno() {
         let alla_41 = Connection::open_in_memory().expect("apertura in memoria");
         fino_alla(&alla_41, 41);
-        let tornata = open_in_memory().expect("database");
+        let tornata = alla_43();
         libreria_da_perdere(&tornata.connection);
         brani_coi_nomi(&tornata.connection);
         let prima_brani = brani_come_sono(&tornata.connection);
@@ -3833,9 +3878,12 @@ mod tests {
         let prima_schema = schema_senza_i_brani(&connection);
 
         let aperta = open_connection(connection, None).expect("apertura");
-        assert_eq!(aperta.applied, 1);
+        assert_eq!(
+            u32::try_from(aperta.applied).expect("il conto sta in un u32"),
+            LATEST_VERSION - 42
+        );
         let c = &aperta.connection;
-        assert_eq!(user_version(c).expect("versione"), 43);
+        assert_eq!(user_version(c).expect("versione"), LATEST_VERSION);
         assert_eq!(conti(c), prima_conti, "nessuna riga è cambiata");
         assert_eq!(brani_come_sono(c), prima_brani, "nessun valore è cambiato");
         let dopo_schema = schema_senza_i_brani(c);
@@ -3986,7 +4034,7 @@ mod tests {
     fn togliere_la_quarantatre_a_mano_riporta_la_quarantadue() {
         let alla_42 = Connection::open_in_memory().expect("apertura in memoria");
         fino_alla(&alla_42, 42);
-        let tornata = open_in_memory().expect("database");
+        let tornata = alla_43();
         libreria_da_perdere(&tornata.connection);
         brani_coi_nomi(&tornata.connection);
         riga_specchio(&tornata.connection, 500);
@@ -4023,14 +4071,17 @@ mod tests {
         );
         assert_eq!(quante(&tornata.connection, "play_history"), 1);
         // E la 43 si riapplica.
-        assert_eq!(migrate(&tornata.connection).expect("di nuovo la 43"), 1);
+        assert_eq!(
+            u32::try_from(migrate(&tornata.connection).expect("di nuovo la 43")).expect("conto"),
+            LATEST_VERSION - 42
+        );
     }
 
     #[test]
     fn la_ricetta_dalla_quarantatre_alla_trentotto_lascia_riaggiornare() {
         let alla_38 = Connection::open_in_memory().expect("apertura in memoria");
         fino_alla(&alla_38, 38);
-        let tornata = open_in_memory().expect("database");
+        let tornata = alla_43();
         libreria_da_perdere(&tornata.connection);
         riga_specchio(&tornata.connection, 700);
         tornata
@@ -4084,7 +4135,7 @@ mod tests {
         // Il caso buono: tutto, e la catena riparte.
         let alla_38 = Connection::open_in_memory().expect("apertura in memoria");
         fino_alla(&alla_38, 38);
-        let tornata = open_in_memory().expect("database");
+        let tornata = alla_43();
         libreria_da_perdere(&tornata.connection);
         riga_specchio(&tornata.connection, 700);
         tornata
@@ -4105,7 +4156,7 @@ mod tests {
         // Il caso che si rompe a metà: la terza istruzione non trova la sua
         // tabella. Dentro la transazione tutto torna com'era, `user_version`
         // compresa.
-        let rotta = open_in_memory().expect("database");
+        let rotta = alla_43();
         libreria_da_perdere(&rotta.connection);
         riga_specchio(&rotta.connection, 700);
         rotta
@@ -4122,15 +4173,12 @@ mod tests {
             .execute_batch("ROLLBACK")
             .expect("si torna indietro");
         assert_eq!(schema(&rotta.connection), prima, "niente è rimasto a metà");
-        assert_eq!(
-            user_version(&rotta.connection).expect("versione"),
-            LATEST_VERSION
-        );
+        assert_eq!(user_version(&rotta.connection).expect("versione"), 43);
         assert_eq!(quante(&rotta.connection, "tracks"), 2, "i brani sono lì");
 
         // Il controllo: senza la transazione le prime due istruzioni restano,
         // e il database non è più né 43 né 38.
-        let senza = open_in_memory().expect("database");
+        let senza = alla_43();
         libreria_da_perdere(&senza.connection);
         riga_specchio(&senza.connection, 700);
         senza
@@ -4145,7 +4193,7 @@ mod tests {
         assert_ne!(schema(&senza.connection), intero, "smontato a metà");
         assert_eq!(
             user_version(&senza.connection).expect("versione"),
-            LATEST_VERSION,
+            43,
             "e la versione dice ancora 43"
         );
     }
@@ -4163,7 +4211,10 @@ mod tests {
         }
         let aperto = open(&percorso).expect("apertura con migrazione");
         assert_eq!(aperto.version_before, 42);
-        assert_eq!(aperto.applied, 1);
+        assert_eq!(
+            u32::try_from(aperto.applied).expect("il conto sta in un u32"),
+            LATEST_VERSION - 42
+        );
         let attesa = nome_istantanea(&percorso, 42);
         assert_eq!(
             attesa.file_name().and_then(|n| n.to_str()),
@@ -4242,5 +4293,293 @@ mod tests {
             ),
             ["0|0|0"]
         );
+    }
+
+    // ── la 044: la raccolta ──────────────────────────────────────────────────
+
+    #[test]
+    fn la_quarantaquattro_aggiunge_la_raccolta_e_non_tocca_il_resto() {
+        let connection = Connection::open_in_memory().expect("apertura in memoria");
+        fino_alla(&connection, 43);
+        libreria_da_perdere(&connection);
+        let prima_schema = schema_senza_i_brani(&connection);
+        let prima_playlist = colonne_di(&connection, "playlists");
+        let prima_righe = colonna(&connection, "SELECT id || '|' || name FROM playlists");
+
+        let aperta = open_connection(connection, None).expect("apertura");
+        assert_eq!(
+            u32::try_from(aperta.applied).expect("il conto sta in un u32"),
+            LATEST_VERSION - 43
+        );
+        let c = &aperta.connection;
+        assert_eq!(user_version(c).expect("versione"), LATEST_VERSION);
+        let dopo_schema = schema_senza_i_brani(c);
+        assert!(
+            prima_schema.iter().all(|riga| dopo_schema.contains(riga)),
+            "la 44 ha toccato qualcosa che c'era già"
+        );
+        // Le colonne di prima com'erano, e la cartella in coda: la radice.
+        let dopo_playlist = colonne_di(c, "playlists");
+        assert_eq!(dopo_playlist[..prima_playlist.len()], prima_playlist[..]);
+        assert_eq!(dopo_playlist.len(), prima_playlist.len() + 1);
+        assert_eq!(
+            colonna(c, "SELECT id || '|' || name FROM playlists"),
+            prima_righe
+        );
+        assert_eq!(
+            colonna(c, "SELECT COALESCE(cartella, '-') FROM playlists"),
+            ["-"]
+        );
+        // «Brani preferiti» fissato di serie, con la data zero: qualunque
+        // scelta vera vince su di lui.
+        assert_eq!(
+            colonna(
+                c,
+                "SELECT tipo || '|' || chiave || '|' || fissato || '|' || at_ms FROM raccolta_fissati"
+            ),
+            ["preferiti||1|0"]
+        );
+        assert_eq!(quante(c, "playlist_cartelle"), 0);
+        assert_eq!(quante(c, "contesti_ascoltati"), 0);
+    }
+
+    #[test]
+    fn i_contesti_di_una_playlist_cancellata_se_ne_vanno() {
+        let db = open_in_memory().expect("database");
+        let c = &db.connection;
+        libreria_da_perdere(c);
+        c.execute_batch(
+            "INSERT INTO contesti_ascoltati (tipo, chiave, ultimo_ms) VALUES
+                 ('playlist', '1', 5), ('playlist', '2', 6), ('album', '1', 7);
+             DELETE FROM playlists WHERE id = 1;",
+        )
+        .expect("cancellazione");
+        assert_eq!(
+            colonna(
+                c,
+                "SELECT tipo || '|' || chiave FROM contesti_ascoltati ORDER BY ultimo_ms"
+            ),
+            ["playlist|2", "album|1"]
+        );
+    }
+
+    #[test]
+    fn la_ricetta_di_ritorno_sta_in_testa_alla_quarantaquattro() {
+        let testa = spazi_compressi(
+            &include_str!("schema/044_raccolta.sql")
+                .lines()
+                .filter_map(|riga| riga.strip_prefix("--"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        assert!(
+            testa.contains(&spazi_compressi(RITORNO_DALLA_44)),
+            "la testa della 044 non porta la ricetta"
+        );
+        assert!(testa.contains("rymembra.db.schema-043.bak"));
+        assert!(testa.contains("Si perdono le cartelle di playlist"));
+    }
+
+    #[test]
+    fn togliere_la_quarantaquattro_a_mano_riporta_la_quarantatre() {
+        let alla_43 = Connection::open_in_memory().expect("apertura in memoria");
+        fino_alla(&alla_43, 43);
+        let tornata = open_in_memory().expect("database");
+        let c = &tornata.connection;
+        c.execute_batch(RITORNO_DALLA_45).expect("prima la 45");
+        libreria_da_perdere(c);
+        c.execute_batch(
+            "INSERT INTO playlist_cartelle (chiave, nome, at_ms) VALUES ('k1', 'Viaggi', 3);
+             UPDATE playlists SET cartella = 'k1' WHERE id = 1;
+             INSERT INTO raccolta_fissati (tipo, chiave, fissato, at_ms)
+             VALUES ('playlist', 'p', 1, 4);
+             INSERT INTO contesti_ascoltati (tipo, chiave, ultimo_ms) VALUES ('playlist', '1', 5);",
+        )
+        .expect("una raccolta");
+        c.execute_batch(RITORNO_DALLA_44).expect("ritorno a mano");
+        assert_eq!(schema_senza_i_brani(c), schema_senza_i_brani(&alla_43));
+        assert_eq!(
+            colonne_di(c, "playlists"),
+            colonne_di(&alla_43, "playlists")
+        );
+        assert_eq!(user_version(c).expect("versione"), 43);
+        // Le playlist restano, coi loro brani.
+        assert_eq!(quante(c, "playlists"), 1);
+        assert_eq!(quante(c, "playlist_tracks"), 1);
+        // E la 44 si riapplica.
+        assert_eq!(
+            u32::try_from(migrate(c).expect("di nuovo la 44")).expect("conto"),
+            LATEST_VERSION - 43
+        );
+    }
+
+    #[test]
+    fn la_quarantaquattro_e_tutta_o_niente() {
+        // Un guasto a metà della migrazione — qui una tabella che c'è già —
+        // lascia il database alla 43, intero.
+        let connection = Connection::open_in_memory().expect("apertura in memoria");
+        fino_alla(&connection, 43);
+        libreria_da_perdere(&connection);
+        connection
+            .execute_batch("CREATE TABLE contesti_ascoltati (x)")
+            .expect("un guasto da provocare");
+        let prima = schema(&connection);
+        migrate(&connection).expect_err("la 44 cade");
+        assert_eq!(schema(&connection), prima, "niente è rimasto a metà");
+        assert_eq!(user_version(&connection).expect("versione"), 43);
+    }
+
+    // ── la 045: i download come Spotify ─────────────────────────────────────
+
+    #[test]
+    fn la_quarantacinque_aggiunge_le_tabelle_dei_download() {
+        let db = open_in_memory().expect("database");
+        let c = &db.connection;
+        c.execute_batch(
+            "INSERT INTO raccolte_scaricate (tipo, chiave, at_ms) VALUES ('playlist', 'viaggi', 1);
+             INSERT INTO raccolte_scaricate (tipo, chiave, at_ms) VALUES ('preferiti', '', 2);
+             INSERT INTO file_scaricati (percorso, dispositivo, id_remoto, dimensione, modificato_ms)
+             VALUES ('/musica/a.flac', 'pc', 7, 1000, 5);",
+        )
+        .expect("le tabelle nuove");
+        assert_eq!(quante(c, "raccolte_scaricate"), 2);
+        // Solo i tre tipi, e un id dell'altro vero.
+        assert!(
+            c.execute_batch(
+                "INSERT INTO raccolte_scaricate (tipo, chiave) VALUES ('artista', 'x')"
+            )
+            .is_err()
+        );
+        assert!(
+            c.execute_batch(
+                "INSERT INTO file_scaricati (percorso, dispositivo, id_remoto, dimensione, modificato_ms)
+                 VALUES ('/b', 'pc', 0, 1, 1)"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn la_ricetta_di_ritorno_sta_in_testa_alla_quarantacinque() {
+        let testa = spazi_compressi(
+            &include_str!("schema/045_scaricati.sql")
+                .lines()
+                .filter_map(|riga| riga.strip_prefix("--"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        assert!(
+            testa.contains(&spazi_compressi(RITORNO_DALLA_45)),
+            "la testa della 045 non porta la ricetta"
+        );
+        assert!(testa.contains("rymembra.db.schema-044.bak"));
+        assert!(testa.contains("Si perde quali raccolte erano scaricate"));
+    }
+
+    #[test]
+    fn togliere_la_quarantacinque_a_mano_riporta_la_quarantaquattro() {
+        let alla_44 = Connection::open_in_memory().expect("apertura in memoria");
+        fino_alla(&alla_44, 44);
+        let tornata = open_in_memory().expect("database");
+        let c = &tornata.connection;
+        libreria_da_perdere(c);
+        c.execute_batch(
+            "INSERT INTO raccolte_scaricate (tipo, chiave, at_ms) VALUES ('album', 'a', 1);
+             INSERT INTO file_scaricati (percorso, dispositivo, id_remoto, dimensione, modificato_ms)
+             VALUES ('/musica/a.flac', 'pc', 7, 1000, 5);",
+        )
+        .expect("dei download");
+        c.execute_batch(RITORNO_DALLA_45).expect("ritorno a mano");
+        assert_eq!(schema(c), schema(&alla_44));
+        assert_eq!(user_version(c).expect("versione"), 44);
+        // La libreria resta.
+        assert_eq!(quante(c, "playlists"), 1);
+        assert_eq!(quante(c, "playlist_tracks"), 1);
+        // E la 45 si riapplica.
+        assert_eq!(
+            u32::try_from(migrate(c).expect("di nuovo la 45")).expect("conto"),
+            LATEST_VERSION - 44
+        );
+    }
+
+    #[test]
+    fn la_quarantacinque_e_tutta_o_niente() {
+        let connection = Connection::open_in_memory().expect("apertura in memoria");
+        fino_alla(&connection, 44);
+        libreria_da_perdere(&connection);
+        connection
+            .execute_batch("CREATE TABLE file_scaricati (x)")
+            .expect("un guasto da provocare");
+        let prima = schema(&connection);
+        migrate(&connection).expect_err("la 45 cade");
+        assert_eq!(schema(&connection), prima, "niente è rimasto a metà");
+        assert_eq!(user_version(&connection).expect("versione"), 44);
+    }
+
+    /// Il protocollo della 045 sulla **copia** di un database vero: si lancia a
+    /// mano, con `--ignored` e `RYMEMBRA_COPIA_DA_PROVARE` che punta a una copia
+    /// nella cartella temporanea (fatta con `.backup()` da una connessione in
+    /// sola lettura). Il database vero non si apre mai.
+    ///
+    /// La copia si apre per la strada vera ([`open`]), che fa l'istantanea di
+    /// prima delle migrazioni; poi lo stato di salute, i conti che non devono
+    /// cambiare, l'istantanea alla versione di prima, e il ritorno a mano.
+    #[test]
+    #[ignore = "a mano, su una copia di un database vero"]
+    fn una_copia_vera_arriva_all_ultima_e_torna_indietro() {
+        let Some(percorso) =
+            std::env::var_os("RYMEMBRA_COPIA_DA_PROVARE").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let temp = std::env::temp_dir();
+        assert!(
+            percorso.starts_with(&temp),
+            "solo una copia nella cartella temporanea"
+        );
+        assert_ne!(
+            percorso.file_name().and_then(|n| n.to_str()),
+            Some("rymembra.db"),
+            "una copia ha un nome suo"
+        );
+        const CONTATE: [&str; 5] = [
+            "tracks",
+            "playlists",
+            "playlist_tracks",
+            "play_history",
+            "lontano_brani",
+        ];
+        let (versione_prima, conti_prima) = {
+            let c = Connection::open(&percorso).expect("la copia");
+            let versione = user_version(&c).expect("versione");
+            let conti: Vec<i64> = CONTATE.iter().map(|t| quante(&c, t)).collect();
+            (versione, conti)
+        };
+        let aperto = open(&percorso).expect("la copia si apre e si migra");
+        let c = &aperto.connection;
+        assert_eq!(user_version(c).expect("versione"), LATEST_VERSION);
+        assert_eq!(colonna(c, "PRAGMA integrity_check"), ["ok"]);
+        assert!(colonna(c, "PRAGMA foreign_key_check").is_empty());
+        let conti_dopo: Vec<i64> = CONTATE.iter().map(|t| quante(c, t)).collect();
+        assert_eq!(conti_dopo, conti_prima, "{CONTATE:?}");
+        eprintln!(
+            "versione {versione_prima} -> {LATEST_VERSION}, conti {conti_dopo:?}, migrazioni {}",
+            aperto.applied
+        );
+        if versione_prima == LATEST_VERSION {
+            return;
+        }
+        let istantanea = super::manutenzione::nome_istantanea(&percorso, versione_prima);
+        let prima = Connection::open(&istantanea).expect("l'istantanea di prima");
+        assert_eq!(user_version(&prima).expect("versione"), versione_prima);
+        if versione_prima == LATEST_VERSION - 1 && LATEST_VERSION == 45 {
+            c.execute_batch(RITORNO_DALLA_45).expect("ritorno a mano");
+            assert_eq!(
+                schema(c),
+                schema(&prima),
+                "il ritorno riporta lo schema di prima"
+            );
+            assert_eq!(colonna(c, "PRAGMA integrity_check"), ["ok"]);
+        }
     }
 }

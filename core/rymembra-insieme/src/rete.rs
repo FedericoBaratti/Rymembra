@@ -310,6 +310,10 @@ pub struct FileServito {
     pub dimensione: u64,
     /// L'ultima modifica, in millisecondi dall'epoca Unix.
     pub modificato_ms: i64,
+    /// La riga della libreria di questo PC, per la copia leggera
+    /// ([`Rete::fornisci_copie`]). `None`: della copia non si parla, e chi la
+    /// chiede riceve il file.
+    pub brano: Option<i64>,
 }
 
 /// Senza il percorso: dentro ci sono titoli e nomi.
@@ -344,6 +348,7 @@ impl FileServito {
             percorso: percorso.to_path_buf(),
             dimensione: metadati.len(),
             modificato_ms: crate::servente::modificato_ms(&metadati),
+            brano: None,
         })
     }
 }
@@ -735,6 +740,13 @@ impl Rete {
         );
     }
 
+    /// Chi fa le copie leggere dei file serviti: chi segue via internet le
+    /// chiede al posto dei file (`LettoreRemoto::pezzo_scelto`). Senza, ogni
+    /// domanda di copia riceve il file.
+    pub fn fornisci_copie(&self, copiatore: crate::servente::Copiatore) {
+        *chiave(&self.dentro.copiatore) = Some(copiatore);
+    }
+
     /// Lascia leggere una copertina, già in memoria, sotto un gettone.
     ///
     /// Oltre un mebibyte non si serve: chi la legge la rifiuterebbe, e il
@@ -944,8 +956,61 @@ impl LettoreRemoto {
         quanti: u64,
         annullo: Option<&AtomicBool>,
     ) -> Result<(Vec<u8>, u64), AppError> {
+        self.pezzo_finche(gettone, da, quanti, &|| {
+            annullo.is_some_and(|a| a.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    }
+
+    /// Come [`LettoreRemoto::pezzo`], ma a dire che la lettura non serve più
+    /// è una domanda e non una bandiera: `annullata` risponde `true` quando
+    /// chi legge ha smesso di volerla.
+    ///
+    /// Serve a chi ha più di una ragione per smettere — la sessione che
+    /// finisce, e il salto che rende inutile il blocco in arrivo — e deve
+    /// guardarle tutte e due mentre aspetta.
+    ///
+    /// # Errori
+    ///
+    /// Quelli di [`LettoreRemoto::pezzo`].
+    pub fn pezzo_finche(
+        &self,
+        gettone: &Gettone,
+        da: u64,
+        quanti: u64,
+        annullata: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64), AppError> {
+        self.pezzo_scelto(gettone, da, quanti, false, annullata)
+            .map(|(byte, totale, _)| (byte, totale))
+    }
+
+    /// Come [`LettoreRemoto::pezzo_finche`], chiedendo la copia leggera del
+    /// file se `leggera`. Il terzo valore dice se i byte — e il totale — sono
+    /// della copia: chi ospita può non saperla fare, o non averla pronta, e
+    /// manda il file. Chi legge si fissa a quel che ha avuto la prima volta:
+    /// i byte della copia e quelli del file non si cuciono.
+    ///
+    /// # Errori
+    ///
+    /// Quelli di [`LettoreRemoto::pezzo`]; `insieme.fileCambiato` se una
+    /// lettura più grande di una finestra arriva metà copia e metà file.
+    pub fn pezzo_scelto(
+        &self,
+        gettone: &Gettone,
+        da: u64,
+        quanti: u64,
+        leggera: bool,
+        annullata: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, u64, bool), AppError> {
         cliente::a_finestre(da, quanti, |da, quanti| {
-            self.una(gettone, Chiesto::Byte { da, quanti }, annullo)
+            self.una(
+                gettone,
+                Chiesto::Byte {
+                    da,
+                    quanti,
+                    leggera,
+                },
+                annullata,
+            )
         })
     }
 
@@ -955,7 +1020,7 @@ impl LettoreRemoto {
     ///
     /// Come [`LettoreRemoto::pezzo`].
     pub fn copertina(&self, gettone: &Gettone) -> Result<Vec<u8>, AppError> {
-        match self.una(gettone, Chiesto::Copertina, None)? {
+        match self.una(gettone, Chiesto::Copertina, &|| false)? {
             Risposta::Byte { byte, .. } => Ok(byte),
             Risposta::Rifiutata(codice) => Err(errore(codice)),
         }
@@ -966,7 +1031,7 @@ impl LettoreRemoto {
         &self,
         gettone: &Gettone,
         chiesto: Chiesto,
-        annullo: Option<&AtomicBool>,
+        annullo: cliente::Annullo<'_>,
     ) -> Result<Risposta, AppError> {
         match &*self.dentro {
             Fonte::Remota(vivaio) => vivaio.chiedi(gettone, chiesto, annullo),

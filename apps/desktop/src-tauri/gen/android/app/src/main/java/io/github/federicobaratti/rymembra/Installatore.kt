@@ -297,10 +297,18 @@ object Installatore {
 }
 
 /**
- * Il foglio di condivisione di Android, per un file della cache: il diario da
- * mandare con una segnalazione, che sul telefono non ha una cartella da aprire.
+ * Il foglio di condivisione di Android, per un file della cache — il diario da
+ * mandare con una segnalazione, la copia di un brano — o per un testo: la riga
+ * «Titolo – Artista · Album» del menù «Condividi».
  */
 object Condividi {
+  fun testo(attivita: MainActivity, testo: String, titolo: String) {
+    val intento = Intent(Intent.ACTION_SEND)
+      .setType("text/plain")
+      .putExtra(Intent.EXTRA_TEXT, testo)
+    attivita.runOnUiThread { attivita.startActivity(Intent.createChooser(intento, titolo)) }
+  }
+
   fun file(attivita: MainActivity, percorso: String, tipo: String, titolo: String) {
     val file = File(percorso)
     check(file.isFile) { "il file da condividere non c'è: $percorso" }

@@ -383,8 +383,9 @@ fn un_pari_col_formato_di_oggi_si_fonde_come_prima() {
 #[test]
 fn il_documento_che_parte_ha_le_chiavi_di_prima() {
     // E in uscita: la lapide di un gesto sta nelle stesse chiavi di sempre
-    // (`brano`, `dopo`, `tolto`), e il documento non ha campi nuovi. Un pari che
-    // si è fermato alla 3.2.1 lo legge com'è.
+    // (`brano`, `dopo`, `tolto`), e il documento non ha campi nuovi tranne
+    // `fissati` della 3.3.1 («Brani preferiti» fissato di serie), che un pari
+    // fermo alla 3.2.1 salta: legge campo per campo. Il resto lo legge com'è.
     let (mut tel, sera, m2, _m3) = telefono();
     playlists::remove_at(&mut tel, sera, 1, m2).expect("tolto");
     let json = serde_json::to_value(documento(&tel, "telefono")).expect("in JSON");
@@ -394,7 +395,7 @@ fn il_documento_che_parte_ha_le_chiavi_di_prima() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(radice, vec!["lapidi", "playlist"], "{json}");
+    assert_eq!(radice, vec!["fissati", "lapidi", "playlist"], "{json}");
     let playlist = json["playlist"]["sera"].as_object().expect("la playlist");
     let mut campi: Vec<&str> = playlist.keys().map(String::as_str).collect();
     campi.sort_unstable();
@@ -1379,6 +1380,7 @@ fn coda_con_una_riga_specchio(c: &Connection, m: i64) {
             order_pos: Some(1),
             shuffle: false,
             repeat: RepeatMode::Off,
+            ..Default::default()
         },
     )
     .expect("coda salvata");
@@ -1470,6 +1472,7 @@ fn togliere_righe_non_tocca_la_coda_che_non_le_nomina() {
                 order_pos: Some(0),
                 shuffle: true,
                 repeat: RepeatMode::All,
+                ..Default::default()
             },
         )
         .expect("coda");

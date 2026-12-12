@@ -67,8 +67,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rymembra_domain::enrich::{Candidate, RemoteRelease};
-use rymembra_domain::errors::AppError;
-use rymembra_net::http::{Corpo, Metodo, Rete, Richiesta};
+use rymembra_domain::errors::{AppError, ErrorCode, ErrorCodeKind};
+use rymembra_net::http::{Corpo, Metodo, Rete, Richiesta, attesa_chiesta};
 
 pub use cadenza::Cadenza;
 pub use copertine::{Copertina, Provenienza, Sorgenti};
@@ -81,6 +81,11 @@ pub use deposito::{Deposito, Senza, Voce};
 /// un archivio lento un pezzo per volta. Una scadenza di sola lettura lascerebbe
 /// vivere per sempre una connessione che consegna un byte al secondo.
 const SCADENZA: Duration = Duration::from_secs(20);
+
+/// Quante volte si fa una domanda, in tutto, quando il servizio risponde di
+/// aspettare e dice quanto: vedi [`Rete::ritenta_se_chiesto`]. Una e due
+/// ripetizioni; oltre, la passata si ferma come prima.
+const TENTATIVI_SE_CHIESTO: u32 = 3;
 
 /// Se quel che il deposito ricorda vale ancora, o se la risposta si rivuole
 /// fresca.
@@ -115,12 +120,186 @@ enum Memoria {
 ///
 /// È lo stesso motivo per cui `enrich_status` resta `NULL` quando i servizi non
 /// rispondono, invece di diventare `no-match`.
+///
+/// # E un terzo caso: la domanda rifiutata
+///
+/// «Nessuno ha risposto» si divide ancora in due, e lo dice la
+/// [`Sigla::portata`] di [`Self::tutte_giu`]. Un guasto del **servizio** è
+/// quello di sopra, un fatto sulla rete di adesso. Una domanda **rifiutata** —
+/// un `400` su questo titolo — è invece un fatto su questo brano, come il «non
+/// c'è», ma non è un «non c'è»: nessuno ha guardato. Chi chiama la ricorda come
+/// un tentativo andato male, da rifare presto, e passa al brano dopo.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Esito {
     /// I candidati, in ordine di interrogazione delle fonti.
     pub candidati: Vec<Candidate>,
-    /// Nessuna fonte ha risposto. Non è «non c'è»: è «non si sa».
-    pub tutte_giu: bool,
+    /// Nessuna fonte ha risposto, e la sigla del perché. Non è «non c'è»: è
+    /// «non si sa». `None` quando almeno una ha risposto, anche solo per dire
+    /// che non ha niente.
+    pub tutte_giu: Option<Sigla>,
+}
+
+/// Perché una fonte non ha risposto, ridotto a quel che si può scrivere nel
+/// diario: il codice del guasto e, se c'è, lo stato HTTP — `net.http 403`,
+/// `net.hostUnknown`, `net.timeout` — o l'attesa che il servizio ha chiesto,
+/// `net.unavailable riprova_fra_s=120`.
+///
+/// # Perché una sigla e non l'errore
+///
+/// Perché l'errore di rete si porta dietro l'indirizzo della richiesta, e
+/// nella query di MusicBrainz ci sono il titolo e l'interprete; e come causa i
+/// primi cinquecento caratteri della risposta, che a una ricerca respinta
+/// ripete la ricerca. Il diario promette codici e numeri, mai titoli né
+/// interpreti (`PRIVACY.md`, «The log»).
+///
+/// La sigla è fatta **solo** del tipo del codice e di numeri: non ha un campo
+/// in cui un titolo possa entrare, quindi non lo può portare nemmeno per
+/// sbaglio. Si prende dove l'errore di rete è ancora intero — in
+/// [`musicbrainz`] e in [`Fornitori::candidati`] — e da lì in su viaggia solo
+/// lei. Fino alla 3.3.0 viaggiava l'errore, avvolto in
+/// `metadata.musicbrainzUnavailable` con la risposta per causa, e chi ne
+/// faceva la riga del diario lo buttava via e scriveva «niente rete, o
+/// servizi giù»: un `403` e un DNS che non risponde davano la stessa riga.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sigla {
+    /// Il codice, senza i suoi parametri: sono loro a portare l'indirizzo.
+    tipo: ErrorCodeKind,
+    /// Lo stato HTTP, quando il codice è `net.http`.
+    stato: Option<u16>,
+    /// I secondi che il servizio ha chiesto di aspettare, quando l'ha detto: un
+    /// `429` (`net.rateLimited`), un `503` col suo `Retry-After`
+    /// (`net.unavailable`), l'interruttore aperto (`net.circuitOpen`).
+    ///
+    /// Sul PC di prova ogni passata falliva dal 28 novembre, e da quando il
+    /// diario scrive il codice (2 dicembre) il codice è `net.unavailable`: un
+    /// `503` che diceva quando tornare, e il diario non diceva quando. Senza
+    /// quel numero non si sa se la passata dopo, mezz'ora più tardi, torna
+    /// troppo presto.
+    riprova_fra_s: Option<u64>,
+}
+
+/// Di chi è un guasto: del servizio, o della sola domanda che l'ha ricevuto.
+///
+/// La regola sta in [`Sigla::portata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Portata {
+    /// Del servizio, o della strada per arrivarci: la domanda dopo troverebbe
+    /// lo stesso guasto. La passata si ferma, e non ricorda niente.
+    Servizio,
+    /// Di questa domanda e basta: il servizio c'è, e ha rifiutato lei.
+    Domanda,
+}
+
+impl Sigla {
+    /// La sigla di un errore.
+    #[must_use]
+    pub fn di(errore: &AppError) -> Self {
+        let stato = match errore.code() {
+            ErrorCode::NetHttp { status, .. } => Some(*status),
+            _ => None,
+        };
+        let riprova_fra_s = match errore.code() {
+            ErrorCode::NetRateLimited {
+                retry_after_ms: Some(ms),
+                ..
+            }
+            | ErrorCode::NetUnavailable {
+                retry_after_ms: Some(ms),
+                ..
+            }
+            | ErrorCode::NetCircuitOpen {
+                retry_after_ms: Some(ms),
+                ..
+            } => Some(ms.div_ceil(1000)),
+            _ => None,
+        };
+        Self {
+            tipo: errore.code().kind(),
+            stato,
+            riprova_fra_s,
+        }
+    }
+
+    /// Di chi è il guasto.
+    ///
+    /// # La regola
+    ///
+    /// Della **domanda** è un `4xx`: il servizio ha risposto, e ha risposto di
+    /// no **a quella** — un `400` per una query che il motore di ricerca non sa
+    /// leggere, un `414` per un indirizzo troppo lungo, un `422`. La domanda
+    /// dopo, con un altro titolo, passa. Per una così non vale fermare la
+    /// passata, e non vale nemmeno rifarla per prima a ogni passata: era il
+    /// difetto, un disco che MusicBrainz respinge sempre teneva ferma tutta la
+    /// libreria, perché i gruppi vanno dal più recente e un gruppo che falliva
+    /// non lasciava traccia.
+    ///
+    /// Del **servizio** è tutto il resto:
+    ///
+    /// - i `4xx` che parlano di chi chiede e non di che cosa: `401` e `407`
+    ///   (un'autenticazione, quasi sempre quella di un proxy), `403`
+    ///   (MusicBrainz lo dà ai client che blocca), `408` e `429` (il tempo e il
+    ///   ritmo);
+    /// - un `3xx` arrivato fin qui: un rimando che nessuno segue è lo stesso
+    ///   per ogni domanda — il servizio ha cambiato indirizzo, o un portale
+    ///   della rete si mette in mezzo;
+    /// - i `5xx`, e i guasti che non sono uno stato: niente rete, un nome che
+    ///   non si risolve, un certificato rifiutato, il tempo scaduto, il limite,
+    ///   l'interruttore aperto;
+    /// - `net.badSchema`, anche se la sua frase parla di una risposta: è il
+    ///   ripiego di `Rete::trasporto` per i guasti di TLS e di protocollo, che
+    ///   valgono per ogni domanda, e dal solo codice non si distingue da un
+    ///   corpo oltre il tetto. Una risposta che arriva e non si legge non passa
+    ///   di qui: `interpreta_*` la legge come un elenco vuoto, cioè «non c'è»;
+    /// - ogni codice che non è di rete.
+    ///
+    /// Nel dubbio vince il servizio, ed è il comportamento di sempre: uno
+    /// sbaglio in quel verso lo dice la riga del diario a ogni passata. Nel
+    /// verso opposto rimanderebbe di una settimana tutti i brani che una
+    /// passata incontra mentre il guasto è della rete.
+    ///
+    /// E un interruttore che faccia da rete di sicurezza non c'è: un `4xx`
+    /// conta come riuscita in `Fornitori::json_senza_memoria`, perché non è il
+    /// servizio a essere giù, quindi un `400` che valesse per tutte le domande
+    /// non lo aprirebbe mai. Se una passata si fermi, lo decide questa regola
+    /// da sola.
+    #[must_use]
+    pub fn portata(self) -> Portata {
+        if self.tipo != ErrorCodeKind::NetHttp {
+            return Portata::Servizio;
+        }
+        match self.stato {
+            Some(401 | 403 | 407 | 408 | 429) | None => Portata::Servizio,
+            Some(400..=499) => Portata::Domanda,
+            Some(_) => Portata::Servizio,
+        }
+    }
+
+    /// Fra due guasti, quello da tenere: uno del servizio, se c'è; altrimenti
+    /// il primo.
+    ///
+    /// Il servizio vince perché è lui a fermare la passata, e la sigla che il
+    /// diario scrive deve essere quella del guasto che l'ha fermata.
+    #[must_use]
+    pub fn piu_grave(self, altra: Self) -> Self {
+        if self.portata() == Portata::Domanda && altra.portata() == Portata::Servizio {
+            altra
+        } else {
+            self
+        }
+    }
+}
+
+impl std::fmt::Display for Sigla {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.tipo.code())?;
+        if let Some(stato) = self.stato {
+            write!(f, " {stato}")?;
+        }
+        if let Some(secondi) = self.riprova_fra_s {
+            write!(f, " riprova_fra_s={secondi}")?;
+        }
+        Ok(())
+    }
 }
 
 /// I due pareri in più che l'utente accende a mano: iTunes e Deezer.
@@ -381,12 +560,26 @@ impl Fornitori {
             ));
         }
 
-        cadenza.attendi();
-        let risposta = match self.rete.esegui(Richiesta {
-            metodo: Metodo::Get,
-            url,
-            intestazioni: &[("Accept", "application/json")],
-            corpo: Corpo::Niente,
+        // Un `429` o un `503` che dice quanto aspettare si aspetta e si rifà
+        // (`ritenta_se_chiesto`), col ritmo del servizio fra un tentativo e
+        // l'altro; conta come un guasto solo se anche l'ultimo tentativo lo
+        // riceve. Ogni altra risposta esce dal ciclo così com'è, e la
+        // giudica il resto di questa funzione.
+        let risposta = match self.rete.ritenta_se_chiesto(TENTATIVI_SE_CHIESTO, || {
+            cadenza.attendi();
+            let risposta = self.rete.esegui(Richiesta {
+                metodo: Metodo::Get,
+                url,
+                intestazioni: &[("Accept", "application/json")],
+                corpo: Corpo::Niente,
+            })?;
+            if risposta.stato != 404 && !risposta.e_andata() {
+                let errore = self.rete.stato_a_errore(&risposta, url);
+                if attesa_chiesta(&errore).is_some() {
+                    return Err(errore);
+                }
+            }
+            Ok(risposta)
         }) {
             Ok(risposta) => risposta,
             Err(err) => {
@@ -440,15 +633,16 @@ impl Fornitori {
     ///
     /// # Errori
     ///
-    /// `metadata.musicbrainzUnavailable` quando MusicBrainz non risponde. Un
-    /// catalogo che non ha quel disco restituisce invece un elenco vuoto: sono
-    /// due esiti diversi e chi chiama li tratta in modo diverso.
+    /// La [`Sigla`] del guasto quando MusicBrainz non risponde, o rifiuta la
+    /// domanda: quale dei due, lo dice [`Sigla::portata`]. Un catalogo che non
+    /// ha quel disco restituisce invece un elenco vuoto: sono esiti diversi e
+    /// chi chiama li tratta in modo diverso.
     pub fn pubblicazioni(
         &self,
         titolo: &str,
         artista: &str,
         tracce: usize,
-    ) -> Result<Vec<RemoteRelease>, AppError> {
+    ) -> Result<Vec<RemoteRelease>, Sigla> {
         musicbrainz::pubblicazioni(self, titolo, artista, tracce)
     }
 
@@ -468,28 +662,32 @@ impl Fornitori {
     #[must_use]
     pub fn candidati(&self, titolo: &str, artista: &str) -> Esito {
         let mut candidati = Vec::new();
-        let mut giu = 0_usize;
-        let mut interrogate = 0_usize;
+        let mut giu: Option<Sigla> = None;
+        let mut risposte = 0_usize;
         let pareri = self.pareri();
 
+        // La sigla si prende qui, dove l'errore di iTunes e di Deezer è ancora
+        // intero: da qui in su viaggia solo lei. Vedi [`Sigla`].
         let mut esiti = vec![musicbrainz::registrazioni(self, titolo, artista)];
         if pareri.itunes {
-            esiti.push(itunes::cerca(self, titolo, artista));
+            esiti.push(itunes::cerca(self, titolo, artista).map_err(|err| Sigla::di(&err)));
         }
         if pareri.deezer {
-            esiti.push(deezer::cerca(self, titolo, artista));
+            esiti.push(deezer::cerca(self, titolo, artista).map_err(|err| Sigla::di(&err)));
         }
         for esito in esiti {
-            interrogate = interrogate.saturating_add(1);
             match esito {
-                Ok(trovati) => candidati.extend(trovati),
-                Err(_) => giu = giu.saturating_add(1),
+                Ok(trovati) => {
+                    risposte = risposte.saturating_add(1);
+                    candidati.extend(trovati);
+                }
+                Err(sigla) => giu = Some(giu.map_or(sigla, |prima| prima.piu_grave(sigla))),
             }
         }
 
         Esito {
             candidati,
-            tutte_giu: interrogate > 0 && giu == interrogate,
+            tutte_giu: giu.filter(|_| risposte == 0),
         }
     }
 
@@ -548,6 +746,15 @@ pub(crate) mod prova_rete {
     /// rispondere: su Windows un socket chiuso con byte ancora da leggere manda
     /// un RST, e il client potrebbe perdere la risposta.
     pub(crate) fn servitore(stato: u16, corpo: &'static str) -> (String, Rete, Arc<AtomicUsize>) {
+        servitore_in_fila(vec![(stato, "", corpo)])
+    }
+
+    /// Come [`servitore`], ma la richiesta `n` riceve la risposta `n` della
+    /// fila — stato, intestazioni in più (righe che finiscono in `\r\n`),
+    /// corpo —, e dall'ultima in poi sempre quella.
+    pub(crate) fn servitore_in_fila(
+        risposte: Vec<(u16, &'static str, &'static str)>,
+    ) -> (String, Rete, Arc<AtomicUsize>) {
         use std::io::{Read as _, Write as _};
         let ascolto =
             std::net::TcpListener::bind("127.0.0.1:0").expect("una porta su questa macchina");
@@ -567,11 +774,16 @@ pub(crate) mod prova_rete {
                         _ => break,
                     }
                 }
-                conto.fetch_add(1, Ordering::SeqCst);
+                let numero = conto.fetch_add(1, Ordering::SeqCst);
+                let Some(&(stato, intestazioni, corpo)) =
+                    risposte.get(numero).or_else(|| risposte.last())
+                else {
+                    continue;
+                };
                 let _ = connessione.write_all(
                     format!(
                         "HTTP/1.1 {stato} Prova\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                         {intestazioni}Content-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
                         corpo.len()
                     )
                     .as_bytes(),
@@ -682,8 +894,9 @@ mod prove {
         }
         let esito = fornitori.candidati("Poetica", "Cesare Cremonini");
         assert!(esito.candidati.is_empty());
-        assert!(
-            esito.tutte_giu,
+        assert_eq!(
+            esito.tutte_giu.map(Sigla::portata),
+            Some(Portata::Servizio),
             "una fonte spenta contata come una che ha risposto"
         );
         let chiesti = std::mem::take(&mut *spia.0.lock().unwrap());
@@ -699,7 +912,12 @@ mod prove {
             itunes: true,
             deezer: true,
         });
-        assert!(fornitori.candidati("Poetica", "Cesare Cremonini").tutte_giu);
+        assert!(
+            fornitori
+                .candidati("Poetica", "Cesare Cremonini")
+                .tutte_giu
+                .is_some()
+        );
         let chiesti = spia.0.lock().unwrap().clone();
         assert!(
             chiesti.iter().any(|s| s.starts_with("itunes")),
@@ -708,6 +926,298 @@ mod prove {
         assert!(
             chiesti.iter().any(|s| s.starts_with("deezer")),
             "{chiesti:?}"
+        );
+    }
+
+    /// La sigla di un `net.http`, con un indirizzo e un corpo che ripetono la
+    /// ricerca: è quel che arriva davvero da una ricerca respinta.
+    fn rifiuto(stato: u16) -> AppError {
+        AppError::new(ErrorCode::NetHttp {
+            status: stato,
+            url: Some(
+                "https://musicbrainz.org/ws/2/release?query=release%3A%22Segretissimo%22"
+                    .to_owned(),
+            ),
+        })
+        .with_cause(r#"{"error":"Invalid query: release:\"Segretissimo\""}"#)
+    }
+
+    /// Un `4xx` è della domanda, tranne quelli che parlano di chi chiede; tutto
+    /// il resto è del servizio. La regola per esteso sta su [`Sigla::portata`].
+    #[test]
+    fn la_portata_si_legge_dal_codice() {
+        for stato in [400, 404, 410, 413, 414, 422, 431] {
+            assert_eq!(
+                Sigla::di(&rifiuto(stato)).portata(),
+                Portata::Domanda,
+                "un {stato} è un no a quella domanda"
+            );
+        }
+        for stato in [401, 403, 407, 408, 429, 500, 502, 503, 504, 301, 302] {
+            assert_eq!(
+                Sigla::di(&rifiuto(stato)).portata(),
+                Portata::Servizio,
+                "un {stato} vale per ogni domanda"
+            );
+        }
+        let del_servizio = [
+            ErrorCode::NetOffline { url: None },
+            ErrorCode::NetHostUnknown { host: None },
+            ErrorCode::NetTimeout {
+                url: None,
+                timeout_ms: None,
+            },
+            ErrorCode::NetRateLimited {
+                service: None,
+                retry_after_ms: None,
+            },
+            ErrorCode::NetUnavailable {
+                service: None,
+                retry_after_ms: None,
+            },
+            ErrorCode::NetUntrustedCertificate { host: None },
+            // Il ripiego dei guasti di TLS e di protocollo: vedi `portata`.
+            ErrorCode::NetBadSchema {
+                service: None,
+                detail: None,
+            },
+            ErrorCode::NetCircuitOpen {
+                service: "musicbrainz".to_owned(),
+                retry_after_ms: None,
+            },
+            ErrorCode::MetadataMusicbrainzUnavailable,
+        ];
+        for codice in del_servizio {
+            assert_eq!(
+                Sigla::di(&AppError::new(codice.clone())).portata(),
+                Portata::Servizio,
+                "{codice:?}"
+            );
+        }
+    }
+
+    /// Un `503` che chiede un secondo si aspetta e si rifà, e la domanda
+    /// riesce: era la passata del PC di prova, ferma alla prima risposta così
+    /// dal 28 novembre.
+    #[test]
+    fn un_503_che_dice_quanto_aspettare_si_aspetta_e_si_rifa() {
+        let (base, rete, contate) = prova_rete::servitore_in_fila(vec![
+            (503, "Retry-After: 1\r\n", "{}"),
+            (200, "", "{\"ok\":1}"),
+        ]);
+        let fornitori = Fornitori::con_rete(rete, Box::new(Senza));
+        let cadenza = Cadenza::nuova("musicbrainz", Duration::from_millis(1));
+        let inizio = std::time::Instant::now();
+        let corpo = fornitori
+            .json_senza_memoria(&cadenza, &format!("{base}/ws/2/release"))
+            .expect("il secondo tentativo risponde");
+        assert_eq!(corpo.as_deref(), Some(&b"{\"ok\":1}"[..]));
+        assert_eq!(contate.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            inizio.elapsed() >= Duration::from_secs(1),
+            "il secondo chiesto si aspetta per intero: {:?}",
+            inizio.elapsed()
+        );
+        assert!(!cadenza.aperta());
+    }
+
+    /// Se il servizio continua a chiedere di aspettare, tre tentativi e poi il
+    /// guasto di prima, con il tempo dentro; e conta come **un** guasto per
+    /// l'interruttore, non tre.
+    #[test]
+    fn chi_chiede_sempre_di_aspettare_riceve_tre_domande_e_un_guasto() {
+        let (base, rete, contate) =
+            prova_rete::servitore_in_fila(vec![(503, "Retry-After: 1\r\n", "{}")]);
+        let fornitori = Fornitori::con_rete(rete, Box::new(Senza));
+        let cadenza = Cadenza::nuova("musicbrainz", Duration::from_millis(1));
+        let errore = fornitori
+            .json_senza_memoria(&cadenza, &format!("{base}/ws/2/release"))
+            .expect_err("il servizio non risponde mai");
+        assert_eq!(
+            Sigla::di(&errore).to_string(),
+            "net.unavailable riprova_fra_s=1"
+        );
+        assert_eq!(
+            contate.load(std::sync::atomic::Ordering::SeqCst),
+            TENTATIVI_SE_CHIESTO as usize
+        );
+        assert!(
+            !cadenza.aperta(),
+            "tre tentativi di una domanda sono un guasto"
+        );
+    }
+
+    /// Senza un tempo chiesto non si ripete niente: un `503` muto e un `400`
+    /// sono una domanda sola, come prima.
+    #[test]
+    fn senza_un_tempo_chiesto_non_si_ripete() {
+        for stato in [503, 400] {
+            let (base, rete, contate) = prova_rete::servitore(stato, "{}");
+            let fornitori = Fornitori::con_rete(rete, Box::new(Senza));
+            let cadenza = Cadenza::nuova("musicbrainz", Duration::from_millis(1));
+            let errore = fornitori
+                .json_senza_memoria(&cadenza, &format!("{base}/ws/2/release"))
+                .expect_err("un errore non è una risposta");
+            assert!(
+                matches!(
+                    errore.code(),
+                    rymembra_domain::errors::ErrorCode::NetHttp { status, .. } if *status == stato
+                ),
+                "{errore:?}"
+            );
+            assert_eq!(
+                contate.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{stato}"
+            );
+        }
+    }
+
+    /// Il diario promette codici e numeri: la sigla porta lo stato, e né
+    /// l'indirizzo — che contiene la ricerca — né il corpo, che la ripete.
+    #[test]
+    fn la_sigla_dice_il_codice_e_lo_stato_e_nient_altro() {
+        let errore = rifiuto(403);
+        assert!(
+            errore.cause().is_some_and(|c| c.contains("Segretissimo")),
+            "la prova ha senso solo se l'errore il titolo lo porta"
+        );
+        let sigla = Sigla::di(&errore).to_string();
+        assert_eq!(sigla, "net.http 403");
+        assert!(!sigla.contains("Segretissimo"));
+        assert!(!sigla.contains("musicbrainz.org"));
+
+        let senza_stato = [
+            (
+                ErrorCode::NetHostUnknown {
+                    host: Some("musicbrainz.org".to_owned()),
+                },
+                "net.hostUnknown",
+            ),
+            (
+                ErrorCode::NetUntrustedCertificate {
+                    host: Some("musicbrainz.org".to_owned()),
+                },
+                "net.untrustedCertificate",
+            ),
+            (
+                ErrorCode::NetRateLimited {
+                    service: Some("metadati".to_owned()),
+                    retry_after_ms: None,
+                },
+                "net.rateLimited",
+            ),
+            (
+                ErrorCode::NetTimeout {
+                    url: Some("https://musicbrainz.org/ws/2/release?query=X".to_owned()),
+                    timeout_ms: None,
+                },
+                "net.timeout",
+            ),
+        ];
+        for (codice, atteso) in senza_stato {
+            assert_eq!(
+                Sigla::di(&AppError::new(codice).with_cause("Segretissimo")).to_string(),
+                atteso
+            );
+        }
+    }
+
+    /// Un servizio che dice quando tornare: la sigla porta i secondi, per
+    /// eccesso, e nient'altro. Era il guasto di ogni passata del PC di prova,
+    /// scritto `net.unavailable` e basta.
+    #[test]
+    fn la_sigla_dice_quanto_il_servizio_ha_chiesto_di_aspettare() {
+        let casi = [
+            (
+                ErrorCode::NetUnavailable {
+                    service: Some("musicbrainz.org".to_owned()),
+                    retry_after_ms: Some(120_000),
+                },
+                "net.unavailable riprova_fra_s=120",
+            ),
+            (
+                ErrorCode::NetRateLimited {
+                    service: Some("musicbrainz.org".to_owned()),
+                    retry_after_ms: Some(1_500),
+                },
+                "net.rateLimited riprova_fra_s=2",
+            ),
+            (
+                ErrorCode::NetCircuitOpen {
+                    service: "musicbrainz.org".to_owned(),
+                    retry_after_ms: Some(300_000),
+                },
+                "net.circuitOpen riprova_fra_s=300",
+            ),
+            (
+                ErrorCode::NetUnavailable {
+                    service: Some("musicbrainz.org".to_owned()),
+                    retry_after_ms: None,
+                },
+                "net.unavailable",
+            ),
+        ];
+        for (codice, atteso) in casi {
+            let sigla = Sigla::di(&AppError::new(codice).with_cause("Segretissimo")).to_string();
+            assert_eq!(sigla, atteso);
+            assert!(!sigla.contains("musicbrainz.org"));
+        }
+        // L'attesa non cambia di chi è il guasto: resta del servizio.
+        let giu = Sigla::di(&AppError::new(ErrorCode::NetUnavailable {
+            service: None,
+            retry_after_ms: Some(60_000),
+        }));
+        assert_eq!(giu.portata(), Portata::Servizio);
+    }
+
+    /// Fra più fonti giù, la sigla che resta è quella che ferma la passata.
+    #[test]
+    fn fra_due_guasti_vince_quello_del_servizio() {
+        let domanda = Sigla::di(&rifiuto(400));
+        let servizio = Sigla::di(&rifiuto(503));
+        assert_eq!(domanda.piu_grave(servizio), servizio);
+        assert_eq!(servizio.piu_grave(domanda), servizio);
+        // A pari portata resta il primo, cioè MusicBrainz.
+        let altra = Sigla::di(&rifiuto(414));
+        assert_eq!(domanda.piu_grave(altra), domanda);
+    }
+
+    /// Un `400` di MusicBrainz è un no a quella ricerca, e la ricerca dopo
+    /// parte lo stesso: l'interruttore non si apre, e la sigla non porta né la
+    /// ricerca né l'indirizzo del servizio.
+    ///
+    /// È la metà di rete di «un disco respinto non ferma la libreria»: l'altra
+    /// metà — il brano rimandato invece della passata fermata — sta in
+    /// `rymembra-app` (`enrich`) e nel filo dell'arricchimento.
+    #[test]
+    fn un_rifiuto_della_domanda_non_ferma_quella_dopo() {
+        let (base, rete, contate) = prova_rete::servitore(
+            400,
+            r#"{"error":"Invalid query: release:\"Segretissimo\""}"#,
+        );
+        let fornitori = Fornitori::con_rete(rete, Box::new(Senza));
+        let cadenza = Cadenza::nuova("musicbrainz", Duration::from_millis(1));
+        let giri = cadenza::GUASTI_PER_APRIRE.saturating_add(1);
+        for _ in 0..giri {
+            let errore = fornitori
+                .json_senza_memoria(&cadenza, &format!("{base}/ws/2/release?query=Segretissimo"))
+                .expect_err("un 400 non è una risposta");
+            let sigla = Sigla::di(&errore);
+            assert_eq!(sigla.portata(), Portata::Domanda);
+            let scritta = sigla.to_string();
+            assert_eq!(scritta, "net.http 400");
+            assert!(!scritta.contains("Segretissimo"));
+            assert!(!scritta.contains("127.0.0.1"));
+        }
+        assert!(
+            !cadenza.aperta(),
+            "un no alla domanda non è un servizio giù"
+        );
+        assert_eq!(
+            contate.load(std::sync::atomic::Ordering::SeqCst),
+            usize::try_from(giri).expect("pochi giri"),
+            "ogni domanda è partita"
         );
     }
 

@@ -1,6 +1,7 @@
 /**
- * «Leggo la libreria di <PC>… 12.000/50.000»: il primo collegamento, in un
- * riquadro della pila delle notifiche.
+ * «Leggo la libreria di <PC>… 12.000/50.000»: il primo collegamento, in
+ * Attività coi lavori lunghi; nella riga in basso solo quel che va detto — una
+ * lettura interrotta, una lettura lunga finita.
  *
  * Quando un dispositivo si collega, il suo catalogo entra in questa libreria
  * un secchio alla volta (`lontano/specchio.rs`): per cinquantamila brani sono
@@ -35,7 +36,9 @@ import {
   type AvanzamentiSpecchio,
 } from "../lontano";
 import { dispositiviDiLibreria } from "../origine";
+import { durataDi } from "../avvisi";
 import { Icona } from "./Icone";
+import { RigaAvviso } from "./RigaAvviso";
 
 /**
  * L'inizio e la fine di una lettura, detti a chi ascolta lo schermo.
@@ -92,24 +95,29 @@ function AnnuncioSpecchio({
   );
 }
 
-export function StrisciaSpecchio({ onErrore }: { onErrore: (errore: unknown) => void }) {
-  const avanzamenti = useArchivio(archivioSpecchio);
+/** I dispositivi della libreria per chiave: il nome, e chi risponde. */
+function useDispositiviDelloSpecchio() {
   const stato = useArchivio(archivioLontano);
   const dispositivi = dispositiviDiLibreria(stato);
-  const nomi = new Map(dispositivi.map((d) => [d.chiave, d.nome]));
-  const inLinea = new Set(dispositivi.filter((d) => d.online).map((d) => d.chiave));
-  const leggendo = inLettura(avanzamenti).filter((a) => nomi.has(a.dispositivo));
-  // La lettura che si è interrotta resta detta finché il nucleo non riprova da sé
-  // (ogni cinque minuti) o la persona non preme «Riprova adesso» (S9-12). Solo per
-  // un dispositivo acceso: se si spegne a metà lettura la sua ultima fase resta
-  // `errore` finché non torna, e la scheda resterebbe nella pila per giorni — le
-  // sue righe grigie dicono già che non risponde, come il vuoto del filtro.
-  const interrotte = inErrore(avanzamenti).filter((a) => inLinea.has(a.dispositivo));
+  return {
+    nomi: new Map(dispositivi.map((d) => [d.chiave, d.nome])),
+    inLinea: new Set(dispositivi.filter((d) => d.online).map((d) => d.chiave)),
+  };
+}
+
+/**
+ * Le letture in corso, «Leggo la libreria di <PC>… 12.000/50.000»: un lavoro
+ * lungo, e i lavori lunghi stanno in Attività (`Attivita.tsx`), non nella riga
+ * in basso. Nel frattempo la libreria si usa.
+ */
+export function LettureSpecchio() {
+  const avanzamenti = useArchivio(archivioSpecchio);
+  const { nomi } = useDispositiviDelloSpecchio();
   return (
     <>
-      <AnnuncioSpecchio avanzamenti={avanzamenti} nomi={nomi} inLinea={inLinea} />
-      <div>
-        {leggendo.map((a) => (
+      {inLettura(avanzamenti)
+        .filter((a) => nomi.has(a.dispositivo))
+        .map((a) => (
           <div key={a.dispositivo} className="notizia toast-card">
             <Icona nome="i-scan" dim={16} />
             <span>
@@ -121,12 +129,43 @@ export function StrisciaSpecchio({ onErrore }: { onErrore: (errore: unknown) => 
             </span>
           </div>
         ))}
-        {interrotte.map((a) => {
-          const nome = nomi.get(a.dispositivo) ?? "";
-          return (
-            <div key={a.dispositivo} className="notizia toast-card">
-              <Icona nome="i-alert" dim={16} />
-              <span>{t("devices.mirror.failed", { nome })}</span>
+    </>
+  );
+}
+
+/** Quanti dispositivi si stanno leggendo: l'anellino di Attività. */
+export function useLettureInCorso(): number {
+  const avanzamenti = useArchivio(archivioSpecchio);
+  const { nomi } = useDispositiviDelloSpecchio();
+  return inLettura(avanzamenti).filter((a) => nomi.has(a.dispositivo)).length;
+}
+
+/**
+ * Le letture interrotte: uno stato per dispositivo, nella riga in basso e in
+ * Attività, col suo «Riprova adesso».
+ *
+ * Restano finché il nucleo non riprova da sé (ogni cinque minuti) o la persona
+ * non preme «Riprova adesso» (S9-12). Solo per un dispositivo acceso: se si
+ * spegne a metà lettura la sua ultima fase resta `errore` finché non torna, e
+ * lo stato resterebbe per giorni — le sue righe grigie dicono già che non
+ * risponde, come il vuoto del filtro.
+ */
+export function ErroriSpecchio({ onErrore }: { onErrore: (errore: unknown) => void }) {
+  const avanzamenti = useArchivio(archivioSpecchio);
+  const { nomi, inLinea } = useDispositiviDelloSpecchio();
+  return (
+    <>
+      {inErrore(avanzamenti)
+        .filter((a) => inLinea.has(a.dispositivo))
+        .map((a) => (
+          <RigaAvviso
+            key={a.dispositivo}
+            chiave={`specchio:${a.dispositivo}`}
+            tono="errore"
+            icona="i-alert"
+            testo={t("devices.mirror.failed", { nome: nomi.get(a.dispositivo) ?? "" })}
+            durata={null}
+            azioni={
               <button
                 type="button"
                 className="bottone minuto btn-ghost"
@@ -136,10 +175,63 @@ export function StrisciaSpecchio({ onErrore }: { onErrore: (errore: unknown) => 
               >
                 {t("devices.mirror.retryNow")}
               </button>
-            </div>
-          );
-        })}
-      </div>
+            }
+          />
+        ))}
+    </>
+  );
+}
+
+/**
+ * Quanto deve durare una lettura perché la sua fine meriti una riga: un
+ * dispositivo che si ricollega rilegge in un attimo quel che è cambiato, e la
+ * rete del telefono cambia più volte al giorno. Una riga ogni volta sarebbe
+ * peggio della pila di prima; la prima lettura di una libreria vera, che dura
+ * minuti, la merita.
+ */
+const LETTURA_LUNGA_MS = 10_000;
+
+/**
+ * Nella riga in basso: le letture interrotte, la fine di una lettura lunga
+ * («Libreria di <PC> letta»), e quel che si dice a chi ascolta lo schermo.
+ * Montata una volta, nella riga: le letture in corso le mostra Attività.
+ */
+export function StrisciaSpecchio({ onErrore }: { onErrore: (errore: unknown) => void }) {
+  const avanzamenti = useArchivio(archivioSpecchio);
+  const { nomi, inLinea } = useDispositiviDelloSpecchio();
+  const prima = useRef(avanzamenti);
+  const cominciate = useRef(new Map<string, number>());
+  const nomiDiAdesso = useRef(nomi);
+  nomiDiAdesso.current = nomi;
+  const [letta, setLetta] = useState<{ nome: string; id: number } | null>(null);
+  useEffect(() => {
+    const adesso = Date.now();
+    for (const e of annunciDelloSpecchio(prima.current, avanzamenti)) {
+      if (e.tipo === "inizio") cominciate.current.set(e.dispositivo, adesso);
+      if (e.tipo !== "fine") continue;
+      const da = cominciate.current.get(e.dispositivo);
+      cominciate.current.delete(e.dispositivo);
+      const nome = nomiDiAdesso.current.get(e.dispositivo);
+      if (da === undefined || nome === undefined || adesso - da < LETTURA_LUNGA_MS) continue;
+      setLetta((p) => ({ nome, id: (p?.id ?? 0) + 1 }));
+    }
+    prima.current = avanzamenti;
+  }, [avanzamenti]);
+  return (
+    <>
+      <AnnuncioSpecchio avanzamenti={avanzamenti} nomi={nomi} inLinea={inLinea} />
+      <ErroriSpecchio onErrore={onErrore} />
+      {letta !== null && (
+        <RigaAvviso
+          chiave="specchio-letta"
+          identita={letta.id}
+          tono="fatto"
+          icona="i-check"
+          testo={t("devices.mirror.announce.end", { nome: letta.nome })}
+          durata={durataDi({ tono: "fatto" })}
+          onVia={() => setLetta(null)}
+        />
+      )}
     </>
   );
 }
@@ -150,7 +242,7 @@ export function StrisciaSpecchio({ onErrore }: { onErrore: (errore: unknown) => 
  *
  * Stava in cima alla pagina «Sfoglia». Con la libreria unica «Scarica qui» parte
  * dal menù di una riga o di un album, in qualunque vista, e l'avanzamento sta
- * dove sta quello della scansione: nella pila delle notifiche.
+ * dove sta quello della scansione: in Attività, coi lavori lunghi.
  *
  * Non è una regione viva: la percentuale cambia ogni 2 MiB, e un lettore di
  * schermo la rileggerebbe tutta. La fine dello scarico la dice già la notizia

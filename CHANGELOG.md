@@ -95,6 +95,972 @@ Entries older than 2.3.1 argue their number under the rule that was in force
 when they were written. They are a record of what shipped and are left as they
 were, not restated.
 
+## [3.3.1] — 2026-12-12
+
+**Music from the network without the stutter, and commands that answer at
+once.** A track that plays from another of your devices, from a «Listen
+together» session over the internet, from a cloud folder or from a catalog
+stuttered on a slow line, and volume, pause and seek waited for the network.
+The two had the same causes. The thread that decodes was also the one that
+executes commands, and it waited for the network inside a read; and the reader
+could use a block only once it had arrived whole, asked for one block ahead and
+for one at a time. This release moves the waiting off that thread and rebuilds
+the reader; a track that the line cannot carry now pauses cleanly instead of
+stuttering, and a lossless track that comes through a relay or over mobile
+data arrives as a light copy the owner makes for it — or stays where it is,
+when the device that plays has a copy of its own. Files on the disk and
+«Listen together» at home play exactly as before.
+
+**And a phone that stays cool.** A test build of this release, on a phone
+playing from a PC through a public relay, ran hot for an afternoon and
+drained its battery. The diary said why, and none of it was the music: the
+sound analysis ran on the phone — on battery, on two threads, six hours of
+loudness measurements that all timed out and were all rescheduled for the
+next day —, Android kept answering «speaker» and «earpiece» in turns and
+every answer rebuilt the player and downloaded the playing track again, and
+the next track was opened in a race with the playing one, given up after 15
+seconds and opened again at once, while the given-up download went on. This
+release fixes the three, sends the page nothing while it cannot be seen, and
+brings the volume of your PC's tracks to the phone with the catalog, so that
+the phone never has to measure them.
+
+**And a phone that works like the streaming apps.** On Android, Rymembra now
+behaves like the big music apps while keeping its own look and every one of
+its extras: three tabs and «Create», a Library that is one list with pinned
+items and playlist folders, a search with your recent searches and the genres
+of your library, «+» and «Saved in» in place of the heart, swipe right to
+queue, the sleep timer and «Share» in the ⋮ menu, a search inside a playlist
+or an album, and suggestions under your playlists. Playlist folders, pins and
+a playlist's own cover travel with playlist sync, so the computer shows them
+too.
+
+### The number
+
+**3.3.1 is a patch**, by the rules at the top of this file: after it nothing
+outside this copy of Rymembra has to keep up. That holds for the volume in the
+catalog too: a row carries it in a field a 3.3.0 device does not know and
+ignores, absent when there is nothing to say, so a row without it is the same
+bytes as before and a 3.3.0 device and a 3.3.1 one go on reading each other's
+catalog in both directions. The device link still speaks
+`rymembra/lontano/1`, `rymembra/associa/1` and `rymembra/insieme/1`, and the
+«Listen together» protocol is still 1: a device on 3.3.0 and one on 3.3.1 play
+each other’s tracks in both directions. The additions on the wire are two
+capabilities declared in the presence, and one field. The capability
+`insieme-flussi`: a 3.3.0 device does not declare it and is treated as before.
+The capability `connect`, behind which a device answers three new requests —
+what plays there, a button of its player, and the music moved to it —, the
+buttons and the moves with a limit of their own, 120 a minute for each device:
+a device that does not declare it, a 3.3.0 one too, is never sent them, and
+«Devices» leaves it out.
+And a field `leggera` in the read of a track and in the header of its answer,
+absent when false, with the bitrate asked for (`kbps`, absent for the 160
+kbit/s of before): a 3.3.0 device that is asked for the light copy ignores the
+fields and sends the file, and its header says so. The two new preferences — the buffer and «Streaming
+quality» — are rows of `settings` that 3.3.0 does not read; «Streaming
+quality» also writes the switch of the earlier 3.3.1 builds, «Original quality
+on slow links too», on when the level is «Original» on both networks.
+The sync document carries playlist folders, pins and covers in optional fields
+that 3.3.0 skips, as it skips every field it does not know, and a device that
+understands them says so with the capability `raccolta-1`; a playlist that a
+3.3.0 device writes keeps the folder and the cover it had. The schema moves to
+45, which a 3.3.0 refuses to open: see the next section.
+
+### Database — migrations 044 and 045, and going back
+
+- **044 `raccolta`** adds `playlist_cartelle` (playlist folders: flat, with a
+  random key, and a tombstone for a deleted one so the deletion travels),
+  `playlists.cartella` (the folder a playlist is in), `raccolta_fissati` (the
+  pinned items; «Favorites» is born pinned with date zero, so any real
+  choice — here or on another device — wins over it) and `contesti_ascoltati`
+  (where music was started from, for the Home's recent tiles and the
+  Library's «Recents»; it stays on this device, and a trigger removes the
+  context of a deleted playlist). Nothing that exists is rewritten. The
+  playlist's own cover uses `playlists.cover_art_hash`, which was already there.
+- **045 `scaricati`** adds `raccolte_scaricate` (the playlists, albums and
+  «Favorites» with «Download» on) and `file_scaricati` (the files Rymembra
+  wrote for them, with the track they came from and their size and date when
+  written). Two new tables: nothing that exists is rewritten. Both stay on this
+  device — not in sync, a profile or a backup.
+- **A 3.3.0 refuses a database at 44 or 45** with `db.versionAhead`. On a
+  computer each open that migrates makes a copy first —
+  `rymembra.db.schema-043.bak` before the 44, `rymembra.db.schema-044.bak`
+  before the 45 — and *Settings › Library and data* offers «Go back to the copy
+  from before the update». By hand: close Rymembra, from the tray too; delete
+  `rymembra.db-wal` and `rymembra.db-shm`; **copy**, don't rename, the `.bak`
+  over `rymembra.db`. Without the copy, the recipe at the top of
+  `045_scaricati.sql` takes the database back to 44 — which collections were
+  downloaded is lost, the files stay in the downloads folder and in the
+  library as if they came with «Download here» — and then the one at the top
+  of `044_raccolta.sql`, run with Rymembra closed, takes it back to 43: the
+  playlist folders are lost (every playlist goes back to the root), and so are
+  the pins and the Home's recents; playlists, their tracks and their covers
+  stay.
+- **On a phone there is no going back** without uninstalling: Android does not
+  install an older version over a newer one.
+
+### Security — what the new paths keep
+
+- **A block used while it arrives is checked like a whole one.** A read from
+  another device is still refused if it is longer than what was asked for, the
+  file’s version is checked on the header of every read, and a read that stays
+  silent for 20 seconds ends.
+- **Several «Listen together» streams on one connection, counted.** Over the
+  internet a host accepts at most 6 streams per connection, only from linked
+  keys as before, and each stream runs its own Noise handshake against the
+  paired key: sharing the connection shares the QUIC transport and nothing
+  else.
+- **Catalog tracks are kept no longer than before.** One request in flight and
+  at most two windows of 2 MiB in memory, whatever the buffer setting below
+  says; a test fails if either is ever exceeded, seeks included. The new buffer
+  is memory only and for your own tracks: nothing of any network track is
+  written to disk by it.
+- **The new diary lines carry numbers only** — codes, times, bytes, «direct» or
+  «relay». No address, no device key, nothing about what is playing.
+- **The volume that travels with the catalog is numbers only**, and only to
+  linked devices, inside the encrypted connection, like the rest of the
+  catalog: the ReplayGain tags of a shared track and the loudness and peak the
+  owner measured. A malformed value is read as «no volume», never as a
+  rejected page, and is clamped to sensible ranges before it is written.
+  PRIVACY.md says so.
+- **Sharing a file shares a copy, and only of a track that is wholly here.**
+  «Share › The file» copies the track into the app's cache folder
+  `condivisi`, the only new folder the `FileProvider` shows to other apps, one
+  copy at a time. A cloud track, another device's, a catalog track or a piece
+  of a CD image is refused by the core (`file_da_condividere`), not only by
+  the menu. The diary records the size in bytes and nothing else; a shared
+  text is cut at 2,000 characters.
+- **Folders, pins and covers from other devices are untrusted.** Every map has
+  a cap — 1,000 folders, 1,000 pins with their tombstones, keys up to 1 KiB,
+  300 covers per document, 96 KiB each and 8 MiB in all per device — and an
+  entry over a cap, or a cover that is not a cover hash with hexadecimal
+  bytes, is dropped on its own, like every unreadable record. A cover chosen
+  on this device is read up to 20 MiB and decoded from its bytes, whatever
+  its name says.
+- **A device offers its tracks to a «Listen together» host only through the
+  usual door.** Only to a host that is a linked device, not revoked, and only
+  the tracks it already shares with it — the same check the host makes when a
+  member names one of its tracks. Anyone else gets an empty answer, one
+  request is read at a time, and the host takes the answer only from the
+  member it asked, for the rows it asked, within 8 seconds.
+
+### New — the phone works like the streaming apps
+
+- **Tabs.** Home, Search and Library, plus «Create»: new playlist, smart
+  playlist, playlist folder, import a playlist file, «Listen together».
+  Everything else — «Listen together», the history («Recents»), devices,
+  imports, disk folders, Settings — is in a side panel opened from the
+  Rymembra mark at the top left. Back closes a sheet, the panel, a filter or
+  the reorder mode before it goes back a page.
+- **The Library is one list**: playlists, playlist folders, albums, artists and
+  «Favorites», with up to 20 pinned items on top. Chips filter it — «Downloaded»
+  keeps what has «Download» on —, it sorts by Recents, Recently added,
+  Alphabetical or Creator, and shows as a list or a grid — and it remembers.
+  Swipe right on an item to pin or unpin it; press and hold, or tap its ⋮ (on
+  grid tiles too), for its menu: pin, move to a folder, rename, delete.
+- **Home** starts with a grid of the eight places you last played from; a tile
+  for «Favorites» or a disk folder opens it without leaving the Home tab.
+- **Search** shows your recent searches — each removable, or all at once —
+  and the genres of your library as tiles, each opening its own page. While
+  you type: the top result, then tracks, artists, albums and playlists, with
+  chips; Explore on Enter, as before.
+- **Playlists and albums** have a search field above the header: pull down to
+  find it. A playlist you made has «Add» (suggestions and a search),
+  «Edit» (name, description, a cover chosen on the phone, and «Reorder and
+  remove tracks», with a grip to drag by) and «Sort», and ten suggestions at
+  its bottom, chosen from your library without the network — «Refresh» asks
+  for others. A playlist's own cover replaces the mosaic.
+- **«+» and «Saved in».** Where the heart was, in Now Playing and on the rows,
+  a «+» saves the track to «Favorites», and the notice that says so offers
+  «Change». When it is saved, the check opens «Saved in»: «Favorites» and
+  your playlists, each with a checkbox, and «Done» applies only what you
+  changed. The notification and Android Auto show the «+» and the check too;
+  there they switch the like.
+- **Swipe right on a track to queue it**, with a vibration. It never starts
+  from the leftmost edge of the screen, which belongs to Android's back
+  gesture.
+- **The ⋮ menu** of Now Playing has the sleep timer — 5, 10, 15, 30, 45 or 60
+  minutes, or the end of the track. A track's menu has «Share», which asks
+  each time: the text «Title – Artist · Album», or the file. An album's has
+  «Add to playlist», «Go to artist» and «Share»; a playlist's has «Play
+  next», «Add to queue», «Pin» and «Move to folder».
+
+### New — downloads, as in the streaming apps
+
+- **«Download» on a playlist, an album or «Favorites», on the phone.** The
+  round button next to «Play» and «Shuffle» (above the list for «Liked
+  songs») keeps the collection on the phone: the tracks that are only on
+  another device come down into the downloads folder as real files — the
+  «Download here» queue, with its notification — and the scan puts them in
+  the library, where the copy of the phone plays first. It stays in step: after
+  every read of the other device's catalog a track added to the playlist comes
+  down, and one removed goes away. A smart playlist has no button: its
+  membership is not saved, every device works it out.
+- **Turning it off asks first, and removes only what Rymembra wrote for the
+  collection.** A file goes away only if no downloaded collection still holds
+  the track, if the other device still has it (otherwise this copy may be the
+  last one: it stays), if its size and date are still the ones it was written
+  with (a file you retagged or moved stays). Having played it here does not
+  keep it, as in the streaming apps: its plays go among the stats kept for 90
+  days. What came down with «Download here» is never removed. The row goes
+  with the file, the way «Remove from library» does it: its places in
+  playlists move to the other device's copy.
+- **A playlist renamed on another device stays downloaded.** A rename travels
+  as the old name's tombstone plus a playlist with the new name; the phone
+  recognises it by its creation date, which a rename keeps, and «Download»
+  moves to it instead of the files going away. A playlist deleted elsewhere
+  takes «Download» with it, as a deletion here does.
+- **What it does not do yet.** The download quality is the original file's —
+  the quality levels are for streaming; and there is no offline mode.
+  Downloads start, and continue file after file, only while at least 1 GB stays
+  free on the phone, and only from a device that answers; on mobile data they
+  follow «Download over mobile data». A track that does not come down three
+  times in a row for a reason of its own waits for the next start; the network
+  going away, mobile data without permission or a full disk do not count.
+
+### New — Connect: the music of one device, from another
+
+- **A «Devices» button** lists your linked devices that answer now: on the
+  computer in the player bar, or at the top of the column on the right when
+  that is open; on the phone at the bottom left of «Now playing», and in the
+  side panel. Pick one to see what plays there, and pause it, skip or go back.
+- **«Listen here»** brings the music of the other device here, from the point
+  where it was, and pauses it there; **«Play there»** does the opposite.
+  Tracks the receiving device does not have are left out.
+- Both devices need this version. Connect is not available during «Listen
+  together» — on either device, and «Devices» says so —, there is no volume
+  control, and a phone asleep with the screen off does not answer.
+
+### New — «Listen together» with the other device’s tracks
+
+- **The host can play a track that lives only on a device in the session.**
+  The computer that hosts can double-click, queue or «play next» a track of
+  the phone that follows it, and the phone that hosts a track of the
+  computer: instead of the error, the host asks that device, which offers the
+  track to the session as if it had added it itself, and the music starts when
+  it arrives. Lists that mix the two keep their order.
+- **Hosting with such tracks in the queue no longer fails.** They stay out of
+  the session, a notice says how many, and your queue has them again when the
+  session ends.
+- **When it cannot be done, the message says why**: the device is not in the
+  session or not linked to the host; it has a version that cannot offer
+  tracks (both devices need this one); or it did not answer in time. A track
+  of a third device stays out, as before.
+- A gesture brings at most 200 of the other device’s tracks, starting from
+  the one you chose; the rest stay out, as past any other limit.
+- The device that has the track sends the original file, never the lighter
+  copy: over mobile data, that is the whole file.
+
+### New — on the computer
+
+- **The sidebar shows playlist folders and pins**, pinned first; a folder
+  opens with a click, and the right-click menu of a playlist can pin it and
+  move it to a folder.
+- **A full heart opens «Saved in»**, as a dialog: add the track to your
+  playlists, or take it out, in one place. An empty heart still likes the
+  track with one click.
+- **A playlist with its own cover** shows it in its header.
+
+### Fixed — on the phone
+
+- **«Next» in the notification on the last track, with autoplay.** It was
+  off, because nothing followed in the queue, although autoplay was about to
+  add a track. It is on now whenever autoplay is in effect — not during
+  «Listen together», not with the «end of track» timer — and pressing it
+  queues the autoplay track first if it is not there yet.
+- **The technical line in Now Playing.** With «Show the file’s technical
+  details» on, the phone's Now Playing now shows format, sample rate,
+  channels and bit rate under the title, as the computer does.
+
+### New — playback works like the streaming apps
+
+- **The queue has two parts.** What you add with «Add to queue» or «Play
+  next» — «Queue» — plays first; then «Next from: …», the album, playlist,
+  artist or radio you started. The queue panel, now called «Queue», shows
+  the headings — Now playing, Queue, Next from, Autoplay — and keeps the
+  tracks already played, dimmed. Shuffle mixes only what came from the
+  context, and your queue keeps its order; starting something else keeps it
+  too. Both parts and the name of the context come back after a restart.
+  «Listen together» keeps the single list it had.
+- **Smart Shuffle.** The shuffle button has a third step: off, shuffle, Smart
+  Shuffle, off. Smart Shuffle adds one suggestion every three tracks, chosen
+  from your library like the radio of the playing track, without the
+  network, and marks each one «Suggested». Not during «Listen together».
+- **Mono audio**, in Settings › Playback: both channels on both sides, from
+  the next decoded block. It belongs to this machine.
+- **Picking up after a network gap.** When a track of another device stops
+  because the network dropped, Rymembra tries again by itself — after 2, 4, 8
+  and 16 seconds, then every 30 — for ten minutes, and at once when the
+  network changes. A pause, a play or another track stops it. Meanwhile the
+  phone's notification says «loading», and Android keeps the app.
+- **Picking up after the headphones or the car disconnect**, on the phone. If
+  the music paused because they disconnected and an audio output comes back
+  within ten minutes, the music resumes by itself; within an hour, a
+  notification «Resume on <name>» resumes it with a tap. No new permission:
+  Rymembra watches the audio outputs, not Bluetooth, so it works while the
+  app is alive. The Play build shows only the notification — Google's `MA-1`
+  rule for car apps forbids starting by itself.
+
+### Changed — mobile data, like the streaming apps
+
+- **Listening never asks.** «Ask / Yes / Wi-Fi only» is gone. Tracks of your
+  other devices and «Listen together» over the internet play on mobile data
+  too — at the level of «Streaming quality on mobile data», which by default
+  brings a lossless track in the light version — and a copy on this phone still wins over
+  a better one on the network. The question «Use mobile data?» could stop
+  the music where nobody could answer it, and the new resume after a network
+  gap would never have restarted on mobile data.
+- **One switch is left, «Download over mobile data»**, off by default: with it
+  off, downloads wait for Wi-Fi. No migration: the old «Yes» reads as on,
+  «Ask» and «Wi-Fi only» as off, and only `si` or `no` is written, which
+  3.3.0 still reads.
+
+### Changed — notices, on the phone and on the computer
+
+- **One notice at a time.** Notices used to pile up — a stack at the bottom,
+  «Undo» bars stuck to the top of the page, a copy for full screen — and on
+  the phone they could cover half a list. Now there is one row, above the
+  mini player on the phone and at the bottom right on the computer, and the
+  newest notice takes the place of the one before. A confirmation lasts 3
+  seconds, 5 when it has a button («Undo», «Change»); an error with nothing to
+  do about it lasts 6; an error with «Retry» or «Reconnect» stays until it is
+  done or dismissed. The pointer or the focus on a notice pauses it. On the
+  phone a notice has no ×: swipe it sideways. An open dialog or sheet covers
+  the row, which comes back when it closes: before, a notice stayed on top of
+  the dialog — visible, but its «Undo» did nothing — and on the phone it hid
+  the last rows of the sheet.
+- **States stay until they are over**: a damaged database, audio that was
+  lost, a cloud account to reconnect, a device whose library stopped
+  reading, a «Listen together» invitation. A newer notice covers one for its
+  few seconds, then it comes back. Swiped away, it leaves the row — even if
+  it goes and comes back — and stays in Activity.
+- **Activity.** Long jobs — the scan, the first read of a device, downloads,
+  the import queue — and the update no longer sit in the row: they are in
+  Activity, with the states you swiped away and the last ten errors, with
+  their time. On the phone it is at the top of the side panel, and the
+  Rymembra mark that opens it shows a turning ring while a job runs, a red
+  dot for something you have not seen, an accent dot for an update. On the
+  computer it is a new «Activity» entry at the bottom of the sidebar, above
+  «Donate», with the same signs, and it opens a dialog. When a job ends a
+  short line says so — «Library of <PC> read» after a long first read,
+  «Imports finished» —, and a new version says «Rymembra <version> is available»
+  with «View».
+- **«Listen together».** A session is a sign in the player: on the phone, a
+  button in the mini player that opens «Listen together». The row shows the
+  session only when no track is loaded, while joining or leaving, during
+  calibration and while it syncs. Who joins and who leaves are short
+  confirmations.
+- **The question about starting with Windows** (on the phone: staying in the
+  background) is a dialog, once, instead of a card at the bottom; Escape
+  means «Later».
+- **«Put it back»** after a skin was replaced now lasts 5 seconds, like the
+  other notices with a button; it used to stay until closed.
+- **In full screen on the phone** the row moves under the header, over the
+  cover: at the bottom it would cover «Pause».
+
+### Fixed — notices
+
+- **«Retry now» on a device whose library stopped reading did nothing** on
+  the computer: the card sat inside a wrapper that let clicks through to the
+  page. It is a notice of the row now, and the button works.
+
+### New — a buffer for the tracks that are yours
+
+- **Settings › Playback › Buffer for network tracks.** A track from another of
+  your devices or from a cloud folder now keeps music in memory ahead of the
+  playhead, in seconds rather than in blocks: ten to begin with, three times
+  the longest stall seen on the line, and the whole maximum when the line
+  carries less than twice what the track needs. «Automatic» is on by default;
+  off, the maximum is always kept. The maximum is 30 seconds, 1, 2 or 5
+  minutes — 1 minute by default. The choice is of this device (it describes a
+  line, so it does not travel in the profile) and applies from the next track.
+- **A cap that is not a setting.** At most 48 MiB per track on a computer and
+  16 MiB on a phone, whatever the maximum says. The buffer is emptied when the
+  track ends, is skipped or is stopped.
+- **A seek inside the buffer asks the network nothing**, and the start of the
+  file is kept, so going back to the beginning is immediate too.
+- **The next track waits its turn.** The track prepared for a gapless start
+  reads only its head until it plays, and is opened once the playing one has
+  its buffer, or 30 seconds from its end — the way players that stream music
+  preload the next track. The first version of this release also gave up
+  waiting after 20 seconds, and on a phone listening through a relay at
+  450 kbit/s that was the rule rather than the exception: the playing track
+  never filled its buffer in 20 seconds, so the next one was opened in a race
+  with it on the same connection, and did not open within its 15 seconds.
+  The 20 seconds now apply only to a track whose duration is unknown. A queue
+  change or a skip during the wait ends it, and the choice is made again.
+- **A next track that does not open is not retried at once.** It was: the
+  pushes that arrived during an opening of 15 seconds started another as soon
+  as it timed out, and the diary showed «the next track does not open» in
+  pairs, 15 seconds apart. The same track now waits 30 seconds, then 60, then
+  120; a different next track is opened at once; and the one that did not
+  open is still tried once more when the playing one ends, as before.
+- **An opening that times out stops downloading.** The timeout stopped
+  waiting, not the thread that opened, and that thread went on fetching the
+  track to the last byte for nobody — on a thin line, taking the bandwidth from
+  the track that was playing. It now closes its stream and leaves the requests
+  in flight, as a stopped track does.
+
+### Changed — commands answer while the network is silent
+
+- **Volume, pause, the equalizer and skip no longer wait for a read.** For a
+  track that comes from the network the reading of the file moved to a thread
+  of its own; the engine’s thread takes what has arrived and, when nothing has,
+  goes on executing commands. On the bench below the longest delay of a
+  command went from as much as 15 seconds to under 100 milliseconds on every
+  network path.
+- **A track with no data yet is waiting, not finished.** The scrubber says
+  «Waiting for data…» and the music resumes on the exact sample where it
+  stopped: none lost, none repeated.
+- **When the network falls behind, the music pauses; it does not stutter.**
+  With nothing to play the output wrote silence and started again with the
+  first block that arrived, and on a line that carries less than the track —
+  a FLAC through a relay — that is thousands of gaps of a few milliseconds.
+  In the phone's diary of 1 December, for four tracks in the car, the output
+  counted a minute and 44 seconds of silence in five and a half minutes,
+  while the diary's own «waiting for data» lines added up to 16 seconds:
+  they only notice a playhead stopped for half a second. Now, when a track
+  that has been playing for two seconds waits for the network and what is
+  left will not last the next block, the output fades out as for a pause,
+  waits until two seconds of music are ready — or until nothing more is
+  being decoded —, and fades back in. The start of a track, a seek and the
+  passage to the next track still start with the first packet, as before:
+  waiting there cost the bench a quarter of a second per seek on a fast line
+  and saved nothing. Files on the disk never wait for the network, and play
+  exactly as before.
+- **A seek can be replaced by another.** Dragging the cursor twice no longer
+  queues two searches: the second takes the place of the first, whose read is
+  abandoned. This holds for the tracks of another device and of a session too,
+  where the read in flight used to be waited for — up to 20 seconds.
+- **A crossfade waits for the entering track** when it comes from the network,
+  instead of fading into silence and starting it late.
+- **A network track starts at its first sample.** It used to count as started
+  when the command was executed, some tens of milliseconds before its first
+  packet arrived, and the output played that silence as an underrun.
+
+### Changed — reading ahead, in parallel, while the bytes arrive
+
+- **The first kilobyte is used without waiting for the last.** Every network
+  path now hands the bytes over as they arrive: another device (the same
+  question as before, read progressively — a 3.3.0 device serves it
+  unchanged), OneDrive, Google Drive, Dropbox, WebDAV and the catalogs. The
+  first sound on the bench comes in a fifth to two thirds of the time.
+- **Two requests at a time towards a device or a cloud service**, of up to
+  1 MiB each (less towards a device on a slow line: see «the link to your
+  other devices» below), so the line is not empty for a round trip between one
+  block and the next; one at a time for a catalog, for «Listen together», and for a
+  WebDAV server that ignores `Range`. A device that serves reopens the file a
+  quarter as often.
+- **Searching does not download.** While the decoder looks for a point it reads
+  small probes, and reading ahead restarts when it reads in sequence again: a
+  seek in a FLAC no longer fetches a window per step.
+- **A read-ahead that fails is retried behind the music**, after 1 second and
+  then doubling to 16; the failure reaches the player only when the missing
+  byte is the one needed now.
+- **One line in the diary per network track**, when it ends: the kind of path,
+  direct or relay and the round trip, how long it played — pauses, waits and
+  gaps excluded — and how long it was open, requests made, left and failed, time to
+  the first byte, how often and how long the music waited, the smallest buffer
+  seen, the longest delay of a command. Up to eight more per track say when the
+  music waited for data, when it resumed, and when the route changed. The
+  device that serves writes when a read took 250 ms or more, at most once every
+  30 seconds.
+
+### Fixed — a phone that stays cool
+
+- **The sound analysis runs on a phone only while it charges**, on one
+  thread, and stops within five seconds when the cable comes out. The first
+  version of this fix looked at the charger once per batch, and a batch lasts
+  minutes: in its diary the analysis went on at a full core for one, two and
+  once four minutes after the cable came out. «Charging» is now what the
+  battery says — plugged in, and charging or full —, not Android's summary of
+  it, which came a quarter of an hour late: the battery went from 54 to 67%
+  while Android still said it was not charging. The comments
+  said the phone had no analysis; it had, on battery, on two threads at normal
+  priority. In the test build every loudness measurement timed out — the
+  decoding was not optimized —, was marked slow and was rescheduled for the
+  next day: six hours of processor every day, and not one measurement written.
+  The same applies to the copies of cloud tracks, which are measured while
+  they play: on a phone on battery they wait, and the next start offers them
+  again. On a computer nothing changes.
+- **A phone gives a measurement the time a phone needs.** The deadline was
+  25 seconds plus a twentieth of the track, tuned to tell a network share that
+  stopped answering from a slow one; a phone has no shares, and its processor
+  is slower than the one that number was measured on. There it is now 25
+  seconds plus half the track. The diary line of a measurement that is too slow says how fast it
+  went, and the line at the end of a pass how fast they all went — numbers
+  only.
+- **The speaker and the earpiece are one output.** Android answered one and
+  then the other, seconds apart, with nothing touched; Rymembra saw two outputs
+  and reopened the player at every answer, throwing away the playing track and
+  the prepared one — which, from another device, meant downloading both again.
+  The stream is not tied to either, and Android moves it by itself. Headphones,
+  Bluetooth and the car still reopen it, and their leaving still pauses.
+- **The page is sent nothing while it cannot be seen.** The player's clock
+  sends the position to the page four times a second, and on a phone each one
+  is a script run on Android's main thread: with the screen off, for a whole
+  listening session, for a bar nobody looks at. The page now tells the core
+  when it is visible; the clock skips it while it is not, and sends it the
+  position at once when it comes back. The page's own 20-a-second
+  interpolation stops while it is hidden. On a computer nothing changes.
+- **The decoding thread wakes 20 times a second, not 250.** While a track
+  plays with its buffer full, the thread woke every 4 milliseconds to add the
+  few frames the audio callback had taken. It now waits for a command, at most
+  50 milliseconds, and adds them in one go; a command wakes it at once, and a
+  fade, an equalizer curve, a seek or a crossfade keep the short step. On a
+  laptop too.
+
+### Fixed — the link to your other devices
+
+- **At home the link stays on the home network.** iroh, the library that
+  links your devices, keeps one direct path per connection and chooses it by
+  round trip alone. At home a phone answers on two: its address on the home
+  network, and the router's public address, which the router turns back
+  inside. On Wi-Fi their round trips overtake each other all the time, and at
+  every hole-punching round, once a minute, the link jumped from one to the
+  other: eight times in ten minutes in the PC's diary of the test. Once the
+  router's path failed the moment it was chosen, and with the phone at home
+  the link went through the public relay for five and a half minutes.
+  Rymembra now gives iroh its own rule: home addresses first, then public
+  ones, then the relay; between two paths of the same kind, iroh's rule as it
+  was. iroh offers a path only after the device at the other end has answered
+  on it, through the encryption, so a café address that happens to look like
+  one at home never becomes a path. The price: two devices inside the same
+  company VPN use the VPN even where a public path would be faster. The
+  interface that takes the rule is one iroh declares unstable, so iroh is now
+  pinned at exactly 1.4.1.
+- **On a slow line a request asks for one second of it.** Towards another
+  device a request now asks for at most what the line carries in a second,
+  and never less than 64 KiB; from about 8 Mbit/s up, where a second of line
+  is more than a block of 1 MiB, nothing changes. The connection
+  to a device is one, and it also carries the next track, seeks and the
+  catalog. In the test build, on a public relay that let the PC send about
+  one megabit a second, two requests of 1 MiB were some fifteen seconds of
+  queue in front of all of them, and the round trip grew from 80 ms to between 3 and
+  10 seconds. The speed is that of the whole line: the bytes of every
+  request, over the time the line was carrying them. Not over the pauses
+  between refills, which on home Wi-Fi would make a fast line look slow; and
+  not request by request, which with two in flight sees half the line.
+
+### New — a cache of your other devices' tracks, on the phone
+
+- **A track heard once plays again without the network.** The phone keeps
+  the tracks of your other devices that it plays in a cache of up to 2 GB,
+  always leaving 1 GB of storage free, the least recently played going first —
+  as the streaming apps do. Up to 3.3.0 every listen asked for every byte
+  again, a minute after the last one, and nothing played without the other
+  device. A complete copy plays at the quality it was saved in, also when the
+  quality chosen for the network of the moment is another, and also when its
+  device does not answer: the queue goes on in a tunnel.
+- **A file changed on the other device is never stitched to its old copy.**
+  For each copy the phone remembers what the other device actually served —
+  the version of the file and the quality that arrived — before the bytes
+  reach the disk; an answer of another file throws the copy away, and the
+  track opens again from the network.
+- **Settings › Devices › Clear**, on the phone, shows how much the cache uses
+  and empties it. The computer keeps no such cache.
+
+### New — tablets and foldables
+
+- **A tablet or an unfolded foldable turns**; a phone stays upright. Wide
+  enough (a tablet on its side), «Now playing» stays open on the right, with
+  the queue, in place of the mini player — as on the computer.
+- **Sheets, notices and the column keep clear of the camera cutout** on the
+  side, and sheets are no wider than 640 pixels, centered.
+- **The grids fill the screen**: recents, the Library grid, artists and genres
+  get more columns instead of bigger tiles.
+
+### Fixed — the player vanished on a tablet on its side
+
+On Android 16 a large screen ignores the lock to portrait. On its side a tablet
+is more than 1100 pixels wide, and the page opened the third column, which the
+phone did not have: the mini player stepped aside for a column that was not
+there, and the player was gone. The column is there now.
+
+### New — a widget, a Quick Settings tile and shortcuts, on the phone
+
+- **A player widget** for the home screen, as in the streaming apps: the
+  cover, the title and the artist, and previous, play/pause and next. A tap
+  elsewhere opens Rymembra. It follows what plays, without a timer.
+- **A Quick Settings tile**: play and pause, with the title of the track.
+- **Shortcuts on the icon**: long-press Rymembra's icon for «Search», the last
+  playlist and the last artist you played. A shortcut pinned to the home screen
+  whose playlist is gone opens Library.
+- **When a tap opens the app instead.** Starting the music from outside the
+  app follows the rule of the headphone and car buttons: it needs Rymembra
+  running and «Stay active in the background» on; pause and skip need only
+  Rymembra running. Otherwise the widget and the tile open Rymembra. If
+  Android has closed Rymembra since the widget was last drawn, the first tap
+  only redraws it, and the next one opens the app.
+
+### New — a light copy for a slow link
+
+- **A lossless track that comes through a relay, or over mobile data, now
+  arrives as Opus at 160 kbit/s.** A public relay carries about one megabit a
+  second in all, and a CD FLAC asks for as much: in the car, through a relay,
+  the music stopped every few seconds. Behind the NAT of some home
+  connections the relay is the only path there is: in the diary of 1 December
+  the phone, at home, reached the PC at work through the relay for the whole
+  evening, because that provider shares one public address among many
+  customers and no direct path can be opened. The device that plays now asks
+  the owner for a light copy when the track is lossless or above 400 kbit/s
+  and the path to the owner is the relay, or the network is metered. The owner
+  makes it — the whole track, decoded and encoded again, about a hundred and
+  forty times faster than real time on a laptop —, keeps it in a cache of
+  512 MiB on its own disk, and serves it in pieces like the file. A sixth of
+  the bytes, the same length to the sample, gapless, and the same volume:
+  normalization is applied by the player as for the file.
+- **A choice made once per track.** The first answer says whether the copy is
+  light, and every read of that track asks for the same thing: a path that
+  turns direct halfway does not switch file mid-song. The next track decides
+  again. The format line under the controls says «Opus».
+- **When the copy is not ready in eight seconds, the file arrives**, as from a
+  device that cannot make copies; the copy is finished meanwhile, and the next
+  listen finds it. Tracks over 30 minutes, the tracks of a CD image and the
+  downloads of «Download here» always use the file.
+- **Settings › Devices › Streaming quality, like the streaming apps.** One
+  level for Wi-Fi and one for mobile data on the phone, one on the PC:
+  «Automatic» (the default, the rule above), «Low» 64 kbit/s, «Normal» 96,
+  «High» 160, «Very high» 256 and «Original». A fixed level asks for a copy at
+  that bitrate whenever the file is heavier by more than a quarter — an MP3 at
+  192 kbit/s is not made into a 160 kbit/s Opus —, on any path; «Original»
+  always asks for the file, which may stop where the line cannot carry it. The
+  level is chosen when the track opens and holds for the whole track: a new
+  level applies from the next one. The earlier 3.3.1 builds had a switch,
+  «Original quality on slow links too»; on, it reads as «Original» on both
+  networks, off as «Automatic». The owner keeps the copies of every level in
+  the same 512 MiB.
+- **Between versions.** A device on 3.3.0 asked for a light copy sends the
+  file, and a 3.3.1 owner of the first builds sends its 160 kbit/s copy at any
+  level: the header says which, and the track plays it. A device on 3.3.0
+  never asks. Both work as before.
+- **On a slow link, the copy you already have plays.** When a track is both on
+  the phone and on the PC, the phone played the better copy — the PC's FLAC —
+  even through a relay of about one megabit a second, with an MP3 of the same
+  track in its own memory: on 2 December, in the car, the queue held tracks
+  the phone also had, and a test build chose the PC's 24-bit FLAC, at 1.8
+  Mbit/s, over mobile data through the relay. Now, when the path to the other
+  device is the relay or the network is metered, the copy on this device
+  plays: it costs no data, does not stop and does not keep the radio awake. On
+  a direct path over Wi-Fi the best copy still plays. With the level
+  «Original» for that network, the better copy keeps winning there too.
+
+### Fixed — what the diary of a car trip could not say
+
+- **Whether the light copy was asked for, and why not.** The listening device
+  now writes, when a track opens, whether it asks for the light copy and its
+  reasons — the level, heavy, relay, metered — and then
+  whether the copy or the file arrived, whichever of the two read paths got the
+  first answer: the line was written by one path only, and on 2 December it
+  never appeared. The device that serves writes, once per opening, whether it
+  sends the copy or the file and why: not a file, a duration it cannot copy,
+  no cache folder, a copy that failed, could not start or was not ready in
+  eight seconds, a copy that could not be read. These used to be silent.
+- **Which copy played.** When a track has a copy here and a better one on
+  another device, one line says which one plays and, for the copy here,
+  whether because of the relay or of a metered network.
+- **The relay, and how far the others are.** At start, at the first two
+  reports after a network change — the first may have begun on the old
+  network — and whenever the home relay changes, the diary notes
+  the home relay and the round trip to every relay, nearest first — n0's short
+  names (`euc1-1`), «proprio» for a custom relay, never an address. On
+  2 December the phone settled on a relay in the United States at every
+  network change, and nothing said why. This reads iroh's network report
+  through its `unstable-net-report` feature: no new dependency, but an
+  interface iroh may change in any release, to be checked at the next update.
+- **Time played after an output change.** Changing output replaces the
+  engine, which counts from zero: a track that had played 74 seconds was
+  summed up as `suonato_s=0` and no silence. The count now carries over.
+- **A copy here no longer inherits the network copy's numbers.** When a
+  track's network copy opened and the track then reopened from the copy on
+  this device, the summary line gave the local file the requests and the
+  bytes of a stream that was not playing.
+
+### Fixed — metadata enrichment
+
+- **The diary says what MusicBrainz answered, and one album it refuses no
+  longer holds up the rest.** When no source answered, a pass wrote «no
+  network, or services down» whatever the reason, and threw the real one
+  away; it now writes the error code and, for an HTTP error, the status —
+  `net.http 403`, `net.hostUnknown`, `net.timeout` —, and when the service
+  said how long to wait, the seconds — `net.unavailable riprova_fra_s=120` —
+  and still no title, artist or address. And albums are tried newest first: one whose query the
+  service rejected (a 400, a 414) stopped the pass and left no trace, so it
+  came first again every half hour and nothing behind it was enriched. A
+  rejected query now sets its tracks aside for a week, like an uncertain
+  match, and the pass moves on, with one diary line saying how many; no
+  network, a 403, a 429 or a 5xx still stop the pass and record nothing.
+- **A «wait a second» from MusicBrainz is waited for.** On the test PC every
+  pass had failed since 28 November, and the new line said how: `net.unavailable
+  riprova_fra_s=1`, MusicBrainz answering 503 and asking for one second. Its
+  limit is per address — this app asks at most once every 1.1 seconds — and
+  an address shared with others, an office or a carrier's NAT, may have spent
+  it already. The pass stopped at that answer and came back half an hour
+  later, every time. Now a 429 or a 503 that says how long to wait is waited
+  for and asked again, up to three times, at the service's own pace; it
+  counts as one failure only if the last answer is the same. A failure that says nothing —
+  no network, a bare 503 — still stops the pass at once, and a wait longer
+  than 30 seconds is not waited for here.
+
+### Fixed — a jump in an MP3 file
+
+- **A jump in some MP3 files said the file was damaged.** Some MP3 files hold,
+  between their frames, bytes that look like the start of a frame and are not
+  one. Playing straight through, the decoder steps over them; a jump that
+  landed on one gave up and called the file damaged. The phone that follows a
+  «Listen together» session jumps to keep up with the host, so it met it most:
+  the track stopped, and was tried again every few seconds. Now a jump that
+  lands on a false start looks further on, as playing does. Other formats are
+  not touched.
+
+### New — the volume of your PC's tracks, on the phone
+
+- **A track of another device plays at the right volume.** With «Normalize
+  volume» on, a track from another of your devices played with no
+  normalization at all: the catalog carried neither its ReplayGain tags nor a
+  measurement, and the phone does not measure tracks it would have to download.
+  The owner — usually a computer on mains power, which has measured its tracks
+  already — now sends both with the catalog, and the device that plays writes
+  them where the player reads them: tags first, as for a file of its own, the
+  measurement otherwise, and album mode from the tracks of the same album. The
+  way streaming services do it: the volume is worked out by whoever serves the
+  music, and arrives with it.
+- **A new measurement on the owner reaches the others** at their next round,
+  five minutes at most: the summary of the catalog is recalculated when a
+  measurement changes, and only the groups of 500 tracks that contain it are
+  read again.
+- **A phone updated after its PC gets the volume too.** A phone still on 3.3.0
+  read the PC's new catalog without understanding the field and kept its
+  fingerprints; updated, it would have seen no change. The fingerprints are now
+  kept with a format mark, and one kept without it makes its group be read
+  once more — the rows without a volume are not rewritten.
+- **The first round after updating reads every catalog once.** Between the
+  new fingerprints of a measured library and the format mark, a device on
+  3.3.1 reads the whole catalog of each linked device again, once: a few
+  megabytes for a large library, and on mobile data too, where catalogs always
+  pass. After that, only the groups that change, as before.
+
+### Changed — debug builds measure what ships
+
+- **Dependencies are optimized in debug builds**, and so is the audio engine,
+  with its assertions and overflow checks still on; the rest of Rymembra's
+  own code is not. Only the encryption of «Listen together» was, and the test
+  build of this release on a phone showed why it was not enough: the decoder,
+  the loudness meter, the tag reader, QUIC and SQLite ran unoptimized, and a
+  phone that measures, scans and mirrors looked several times slower than the
+  release it was testing. The engine followed a day later: the generic code
+  of its dependencies — sample conversion, resampling, the ring — is compiled
+  inside the engine, at the engine's level, and a debug phone spent a third
+  of a core decoding one track. A FLAC decoded at 20 times real time on the
+  PC in a debug build, and now at over 300. The first clean build of the
+  dependencies takes longer.
+- **A debug build writes a health line a minute** (`[salute]`): the processor
+  used by the process and by its five hungriest threads in the last minute
+  (threads by name on Android, the process alone on Windows), memory, and on a
+  phone the battery, its temperature, Android's thermal status, the screen,
+  Doze, battery saver and the kind of network; then whether music is playing,
+  whether the analysis is waiting for the charger, and for each linked device
+  that answers whether the link is direct or relayed and its round trip. It
+  starts with the core, so a phone started by its service writes it with the
+  screen off too.
+- **A debug build writes what iroh says about the link** (`[iroh]`): the
+  events iroh itself publishes — connections opened and closed, paths opened,
+  selected, demoted and abandoned with their reason, hole-punching attempts
+  with the candidates of both sides, the home relay, network changes, this
+  node's direct addresses — and the warnings of iroh, its relay and QUIC.
+  Home-network addresses are written as they are; public addresses and device
+  keys become a label that holds for the session (`#3f2a`). The ones that
+  repeat without saying anything new — the address the relays see changing
+  from one to the next (mobile data), the incoming «connections» from port
+  7842, where the relays tell a node its public address, refused with
+  «authentication failed», a failed pkarr publication, a closed UDP socket —
+  are written the first time after start or after a network change, then at
+  most once an hour, with a count of the ones left out: in the first days of
+  December they were half the lines of the phone's diary. Every other warning
+  is still written each time.
+- **Release builds have neither**: the module that writes them is not
+  compiled.
+
+### Changed — «Listen together» over the internet
+
+- **One connection, many streams.** Between two devices on 3.3.1 the read
+  streams of a session share one QUIC connection instead of opening one each:
+  a new stream costs a round trip, not a connection, and closing one — a seek
+  does it — leaves the others alone. The connection closes by itself 30 seconds
+  after the last stream.
+- **A seek reaches the transport.** The player’s cancel now stops the read in
+  flight towards the host, and the read connection given up is replaced in the
+  background instead of at the next read.
+- **«In sync» arrives over the internet too.** It needed the clock estimate to
+  be accurate within 5 ms, and the estimate can never be more accurate than half
+  the shortest round trip: through a relay that is 30 ms or more, for the whole
+  session. So the sign said «syncing…» even while the music followed the host.
+  Over the internet a member is now «in sync» when its error stays within 20 ms
+  (`SOGLIA_AGGANCIO_INTERNET_NS`, the regulator's step threshold: below it the
+  only correction is drift, which cannot be heard) for 2 s, and the estimate's
+  noise (`Stima::rumore_ns`, 2σ) is within the same 20 ms. At home nothing
+  changes. The member's diary says, once per session and with numbers only,
+  when the clock estimate arrived (with exchanges and discards), when the
+  host's music was first heard, and when it was in sync.
+- **Over the internet a member plays the light copy, and hooks up in seconds.**
+  Through a relay (about 1 Mbit/s) every read is a whole 256 KiB block of
+  seconds: an MP3 with its cover inside took 8.7 s to open, an exact seek in an
+  MP3 reads everything before the target (17 s for a jump to mid-track), and a
+  CD FLAC does not even keep up with playback. A member that reaches the host
+  over the internet now asks for the same light copy the remote library uses
+  (Ogg Opus, 160 kbit/s, the `versioni-leggere` cache, `Leggi::leggera`): on
+  the relay bench it opens in 2 s and jumps to mid-track in 3. The copy has
+  the original's samples at the same place, after a seek too — a new test
+  checks it sample by sample — so the host plays its file and the member the
+  copy, together. The host makes the copies of the voice that plays and of the
+  next one as soon as someone is in the session over the internet, without
+  waiting to be asked. The first answer fixes each opening to the copy or to
+  the file, and the two are never stitched together: a copy that is not ready
+  in 8 s, a track of a CD image or a cloud track, and a host of before, send
+  the file as always. The flag is not written when false, so older PCs see the
+  same messages as before. One line in each diary per opening: copy or file,
+  and why.
+- **A late opening no longer jumps ahead into another late opening.** When a
+  voice took longer to open than the scheduled start, the member jumped ahead
+  by the session's lead (400 ms over the internet) — but a jump through the
+  internet costs about as much as the opening, so the member was late again,
+  the regulator reopened the voice, and round it went. The jump is now planned
+  as far ahead as the opening just measured plus the session's lead, doubled
+  for each jump in a row (within 30 s), up to 8 s. And the regulator now waits
+  for that new instant: it was still waiting for the old one plus 2 s, then saw
+  the member paused and seconds ahead of the host, and asked for another
+  reopen — on the phone through the relay, six in 25 s. The engine tells it the
+  instant it moved the start to (`Regolatore::avvio_spostato`).
+- **A reopen is scheduled as far ahead as opening the voice takes.** Over the
+  relay a voice opens in one and a half to three seconds, and the reopen was
+  scheduled 400 ms ahead: it arrived late every time, and the member had to
+  jump ahead in the file it had just opened — another read over the network.
+  The engine now tells the regulator how long each opening took, and the next
+  reopen is scheduled that far ahead plus a quarter and 100 ms (2 s over the
+  internet before the first measure, never beyond 6 s). A host's jump no
+  longer inherits the doubled lead of jumps that had already landed.
+- **The clock estimate arrives in two seconds and a half, not ten.** It needs
+  five points, one per bucket of 2 s: ten seconds whatever the network, the
+  largest part of a join through the relay. For the first 5 s the buckets are
+  of 500 ms; each still keeps the best of its two exchanges.
+- **A member can play the host's own tracks.** The phone following the PC sees
+  the PC's music in its unified library (`lontano://…` rows). Picking one of
+  those tracks — a folder of the PC, say — was refused with «this track is no
+  longer in the library»: the member looked for the file on its own disk, found
+  nothing, and dropped the row. The member now sends such a row to the host as
+  a track of **the host's** library, by its id there (a new source in
+  `Aggiungi`, `diChiOspita`), in its place among the member's own tracks, and
+  the host opens it from its library and offers it like its own voices. The
+  host accepts it only from a device linked with the QR code and not revoked
+  (the key the Noise handshake proved), and only for a track the link already
+  shares with it — a file of a watched folder; any other id does not enter. A
+  row with a copy on the member enters with that copy, as for the host. A row
+  of a third device still stays out, now with the right sentence
+  (`insieme.braniAltrui`), and a host of before answers
+  `insieme.gestoNonDisponibile`. The other way round — the host picking a track
+  that is only on a member's device — is still refused with
+  `insieme.braniAltrui`.
+
+### Measured — a bench with no network
+
+The numbers come from a bench that runs with the tests and needs no network:
+the real reader, the real decoder and the real engine — whose audio callback is
+called in real time by a thread, with no sound card — over a simulated line.
+Three lines: **A**, 120 ms ± 40 and 8 Mbit/s; **B**, 300 ms ± 150 and
+2.5 Mbit/s with a 4-second stall every minute; **C**, 40 ms and 10 Mbit/s.
+Five minutes of an MP3 at 320 kbit/s and of a FLAC at 1.2 Mbit/s, with a
+volume command every half second, a seek 5 seconds ahead and one 90 seconds
+ahead. Before → after, in milliseconds:
+
+| Path | Line | File | First sound | Silence in 5 min | Longest command delay | Seek +5 s | Seek +90 s |
+|---|---|---|---|---|---|---|---|
+| Another device | A | MP3 | 424 → 170 | 0 → 0 | 403 → 39 | 55 → 48 | 421 → 28 |
+| Another device | A | FLAC | 412 → 174 | 0 → 0 | 4696 → 36 | 3949 → 190 | 4707 → 1007 |
+| Another device | B | MP3 | 1022 → 201 | 0 → 0 | 1801 → 30 | 59 → 48 | 1803 → 352 |
+| Another device | B | FLAC | 1025 → 212 | 13020 → 0 | 9112 → 38 | 8735 → 343 | 9122 → 3522 |
+| «Listen together» | A | MP3 | 423 → 280 | 0 → 0 | 57 → 60 | 44 → 79 | 49 → 1853 |
+| «Listen together» | A | FLAC | 423 → 278 | 0 → 0 | 4348 → 48 | 3971 → 297 | 4356 → 1152 |
+| «Listen together» | B | MP3 | 1024 → 616 | 0 → 0 | 2766 → 77 | 53 → 123 | 2778 → 5765 |
+| «Listen together» | B | FLAC | 1024 → 620 | 12996 → 156 | 9124 → 48 | 8758 → 426 | 9132 → 3778 |
+| Catalog | A | MP3 | 424 → 175 | 0 → 0 | 399 → 43 | 65 → 60 | 411 → 46 |
+| Catalog | A | FLAC | 412 → 173 | 0 → 0 | 4269 → 46 | 3797 → 1438 | 4281 → 1421 |
+| Catalog | B | MP3 | 1022 → 207 | 0 → 0 | 1128 → 43 | 64 → 65 | 1148 → 58 |
+| Catalog | B | FLAC | 1024 → 218 | 2726 → 0 | 15001 → 52 | 15013 → 3519 | 11297 → 3527 |
+| File on disk | — | MP3 | 21 → 31 | 0 → 0 | 35 → 39 | 54 → 56 | 55 → 55 |
+| File on disk | — | FLAC | 30 → 30 | 0 → 0 | 46 → 34 | 54 → 48 | 65 → 55 |
+
+The FLAC of the table is the worst case for a seek: written by ffmpeg with its
+defaults, it has tiny blocks and no seek table, so the decoder bisects the
+whole file. A FLAC as a CD ripper writes it — 4096-sample blocks and a seek
+table — was added to the bench afterwards and has no «before»: a seek 5 seconds
+ahead takes 40 to 120 ms on every path, one 90 seconds ahead 0.7 s on line A
+and 1.7 to 2.1 s on line B. A cloud folder was not on the bench before either:
+first sound in 160 to 230 ms on lines A and B, no silence, commands within
+50 ms. The catalogs of the table are read with one request at a time and never
+hold more than two windows.
+
+The rows of another device were measured again after its requests started
+asking for a second of line (see «the link to your other devices»). On line C
+nothing changed; on line A there were a few more requests in five minutes; on
+line B about three and a half times as many, and smaller. Silence stayed at
+zero and the commands got faster. One number got worse: a seek 90 seconds
+ahead in the worst FLAC on line B, from 2.6 s to 3.5 s. In the CD FLAC on the
+same line it went from 2.0 s to 1.8 s.
+
+A fourth line came with the pause that replaces the stutter (see «commands
+answer while the network is silent»): **R**, a public relay, 110 ms ± 30 and
+0.9 Mbit/s — less than the CD FLAC needs, the line of the phone's diary. Five
+minutes of that FLAC through it have about 51 seconds of silence whatever the
+player does, because the line does not carry the rest. Before, they came as a
+stutter: in 656 of the windows of 50 ms the bench looks at, there was music
+and silence together. Now they come as about eighteen clean pauses, and those
+windows are 37 — the edges of the pauses. The MP3 on the same line plays with
+no silence. On lines A, B and C nothing moved beyond the noise of line B.
+
+### Known limits
+
+See README, «Known limits and planned work». The ones that belong to this
+release:
+
+- **A FLAC is positioned by bisection.** Even with a seek table the decoder
+  takes a few steps to land, each a round trip: on the bench a seek 90 seconds
+  ahead, outside the buffer, takes about 0.7 s on line A and 2 s on line B. An
+  MP3 lands in one step.
+- **A long seek in a «Listen together» voice over the internet can be slower
+  than in 3.3.0.** A voice is positioned exactly, to stay in sync, and in an
+  MP3 that means reading every byte up to the point. 3.3.0 happened to hold up
+  to 4 MiB of it in memory; the buffer now holds at most the seconds you chose,
+  one minute by default, so a seek 90 seconds ahead reads the rest from the
+  line — about 2 s on line A, 6 s on line B. A larger maximum covers it.
+- **A «Listen together» voice can still break up in its first second on a thin
+  line.** A block from the host arrives whole, not while it travels: on line B
+  the second block of a FLAC arrives 0.2 to 0.5 s after the first has been
+  played. After the first two seconds the bench has no silence on any line.
+- **A WebDAV server that ignores `Range`** is still read one request at a time
+  and from the start of the file at every seek.
+- **On a phone the analysis waits for the charger.** The fingerprints and the
+  loudness of the phone's own files are measured only while it charges, so a
+  library added to a phone fills in over a few nights rather than one
+  afternoon; and Android may freeze an app that plays nothing and has no
+  background mode, which slows it further. The volume of the tracks of your
+  other devices does not wait: it arrives with their catalog.
+- **What a public relay allows** is not something the bench can see, and the
+  public relays of n0 throttle: in two tests the PC could send about one
+  megabit a second through one, all requests together. That is enough for an
+  MP3, and for the light copy of a FLAC. The FLAC itself — with the level
+  «Original», from a device on 3.3.0, a track over 30
+  minutes, a track of a CD image, or a first listen whose copy was not ready
+  in eight seconds — needs about as much: it does not keep up and pauses now
+  and then, and one with a large cover embedded may not open within its 15
+  seconds, because the cover arrives before the first sound. On the same
+  network, or on a direct path, this does not apply. Some home connections
+  never get a direct path: where the provider shares one address among many
+  customers (CGNAT), a phone at home reaches a PC elsewhere only through a
+  relay. If two devices that can only reach each other through a relay still
+  stutter, the diary line of the track says `strada=relay` and how many
+  kilobits a second each request got (`kbit_s`; with two in flight the line
+  carries up to twice as much): a relay of your own is in Settings › Devices ›
+  Relay.
+
 ## [3.3.0] — 2026-11-26
 
 **Rymembra on Android, your devices as one library, a background that stays

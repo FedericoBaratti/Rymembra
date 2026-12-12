@@ -1,6 +1,6 @@
 # Rymembra terms of use
 
-Last updated: 18 November 2026.
+Last updated: 7 December 2026.
 
 Rymembra is a free program, distributed under the MIT license. This document is
 not the contract between you and me — that's `LICENSE`, and it says the program
@@ -196,6 +196,20 @@ the music:
   non-commercial clause, where there is one, binds whoever receives them too.
   It does not include your cloud folders, nor the catalog tracks you only
   listen to.
+- **The phone keeps copies by itself, from 3.3.1.** It keeps the tracks of
+  your other devices that it plays in a cache of up to 2 GB, as the streaming
+  apps do, and «Download» on a playlist, an album or «Favorites» brings
+  their tracks into its downloads folder as files and keeps them in step.
+  Those are copies too: what the first point says of “Download here” holds
+  for them.
+- **A light copy is the same music.** Over a slow line a lossless track can
+  arrive as a light copy, an Opus file the device that has the track makes
+  from your file and keeps, for a while, among its own copies. It changes the
+  size of the file, not who may hear it.
+- **Connect moves the music, not the files.** From 3.3.1 a linked device can
+  see what plays on another, control it and move the music there; the device
+  that plays looks for the tracks in its own library, and leaves out the ones
+  it does not have. Connect sends no file.
 
 ---
 

@@ -127,6 +127,7 @@ mod maiusc;
 #[cfg(windows)]
 mod messaggi;
 mod pacchetto;
+pub mod processo;
 mod registro;
 mod sottofondo;
 mod unita;

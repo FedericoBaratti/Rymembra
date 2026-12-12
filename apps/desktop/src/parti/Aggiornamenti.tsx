@@ -4,8 +4,9 @@
  * # Perché due componenti in un file solo
  *
  * Perché guardano lo stesso stato e devono dire la stessa cosa. La scheda che
- * avvisa compare nella pila delle notifiche quando c'è una versione nuova e
- * racconta come procede l'aggiornamento; quella di Impostazioni serve a
+ * avvisa compare in Attività quando c'è una versione nuova e racconta come
+ * procede l'aggiornamento — con una riga breve, «C'è Rymembra 3.4 — Vedi»,
+ * quando arriva e quando è pronta; quella di Impostazioni serve a
  * spegnere il controllo, a farne partire uno a mano, e a vedere quale versione
  * è installata — che, fino a oggi, l'interfaccia non diceva da nessuna parte.
  * Tenerle in due file vorrebbe dire due copie dell'ascolto e due idee di
@@ -19,6 +20,9 @@
  * dire tre prop e un aggiornatore per una cosa che si tocca due volte l'anno.
  */
 import { useCallback, useEffect, useReducer, useState } from "react";
+
+import { creaArchivio, useArchivio } from "../archivio";
+import { durataDi } from "../avvisi";
 
 import type {
   AvanzamentoAggiornamento,
@@ -35,6 +39,7 @@ import { MOBILE } from "../piattaforma";
 import { Presenza } from "../presenza";
 import { Icona, type NomeIcona } from "./Icone";
 import { Annuncio } from "./Annuncio";
+import { RigaAvviso } from "./RigaAvviso";
 import { DocumentoLocale } from "./DocumentoLocale";
 import { Interruttore } from "./Interruttore";
 import {
@@ -54,30 +59,140 @@ import {
  * Una lettura all'apertura e poi solo `aggiornamenti:stato`: il controllo lo fa
  * un filo di sottofondo ogni mezz'ora, e la finestra non ha modo — né motivo —
  * di sapere quando.
+ *
+ * Uno per finestra, in un archivio: lo guardano la riga breve, il segno di
+ * Attività, la sua scheda e quella di Impostazioni, e con una lettura per
+ * ciascuno un nucleo che non risponde diventava quattro errori di fila.
  */
-function useAggiornamenti(
+const STATO_AGGIORNAMENTI = creaArchivio<StatoAggiornamenti | null>(null);
+/** La lettura d'apertura è partita (o è riuscita): non se ne fa un'altra. */
+let letto = false;
+
+export function useAggiornamenti(
   onErrore: (e: unknown) => void,
 ): [StatoAggiornamenti | null, (s: StatoAggiornamenti) => void] {
-  const [stato, setStato] = useState<StatoAggiornamenti | null>(null);
+  const stato = useArchivio(STATO_AGGIORNAMENTI);
 
   useEffect(() => {
-    ipc.aggiornamentiStato().then(setStato).catch(onErrore);
+    if (letto) return;
+    letto = true;
+    ipc
+      .aggiornamentiStato()
+      .then((adesso) => STATO_AGGIORNAMENTI.scrivi(adesso))
+      .catch((e: unknown) => {
+        // Si riprova alla prossima occasione, e l'errore si dice una volta.
+        letto = false;
+        onErrore(e);
+      });
   }, [onErrore]);
 
-  useAscolto<StatoAggiornamenti>("aggiornamenti:stato", setStato);
+  useAscolto<StatoAggiornamenti>("aggiornamenti:stato", (adesso) =>
+    STATO_AGGIORNAMENTI.scrivi(adesso),
+  );
 
-  return [stato, setStato];
+  return [stato, scriviStatoAggiornamenti];
+}
+
+function scriviStatoAggiornamenti(adesso: StatoAggiornamenti): void {
+  STATO_AGGIORNAMENTI.scrivi(adesso);
 }
 
 /**
  * «Non ora», per il resto della sessione.
  *
  * Fuori dal componente e non solo nel suo `useState`: la scheda si smonta ogni
- * volta che la finestra cambia faccia — lo Studio delle skin prende il posto di
- * tutto — e rimontandosi ripartiva da capo, cioè l'avviso chiuso tornava. La
- * sessione è quella del processo, non quella del componente.
+ * volta che Attività si chiude, e rimontandosi ripartiva da capo, cioè l'avviso
+ * chiuso tornava. La sessione è quella del processo, non quella del
+ * componente. Un archivio, perché anche il pallino di Attività lo guarda.
  */
-let nonOraInSessione: string | null = null;
+const NON_ORA = creaArchivio<string | null>(null);
+
+/** Quel che Attività deve dire dell'aggiornamento, o `null`. */
+export interface AggiornamentoDaVedere {
+  versione: string;
+  pronto: boolean;
+  /** Scarica, verifica o installa: l'anellino di Attività gira. */
+  inCorso: boolean;
+}
+
+/**
+ * Se c'è un aggiornamento da guardare: per il pallino di Attività e per la
+ * riga breve. Le stesse regole della scheda — saltata o «Non ora», niente —
+ * meno il sollecito dei tre giorni, che la scheda rimette da sé.
+ */
+export function useAggiornamentoDaVedere(
+  onErrore: (e: unknown) => void,
+): AggiornamentoDaVedere | null {
+  const [stato] = useAggiornamenti(onErrore);
+  const nonOra = useArchivio(NON_ORA);
+  const disponibile = stato?.disponibile ?? null;
+  if (disponibile === null || disponibile.saltata || disponibile.versione === nonOra) return null;
+  const fase = stato?.fase ?? (stato?.installazione === true ? "scarico" : null);
+  return {
+    versione: disponibile.versione,
+    pronto: fase === "pronto",
+    inCorso: fase !== null && fase !== "pronto",
+  };
+}
+
+/** I momenti già detti con la riga breve, in questa sessione. */
+const MOMENTI_DETTI = new Set<string>();
+
+/**
+ * «C'è Rymembra 3.4 — Vedi», «La 3.4 è pronta — Vedi»: una riga breve quando
+ * l'aggiornamento arriva e quando è pronto. Il resto — i passi, «Aggiorna»,
+ * «Non ora» — sta in Attività, e «Vedi» la apre.
+ */
+export function AvvisoAggiornamentoBreve({
+  onVedi,
+  onErrore,
+}: {
+  onVedi: () => void;
+  onErrore: (e: unknown) => void;
+}) {
+  const da = useAggiornamentoDaVedere(onErrore);
+  const [breve, setBreve] = useState<{ testo: string; id: number } | null>(null);
+  const momento = da === null ? null : `${da.versione}|${da.pronto ? "pronto" : "disponibile"}`;
+  const testo =
+    da === null
+      ? null
+      : da.pronto && !MOBILE
+        ? t("update.ready.title", { v: da.versione })
+        : t("update.available", { v: da.versione });
+  useEffect(() => {
+    if (momento === null || testo === null || MOMENTI_DETTI.has(momento)) return;
+    MOMENTI_DETTI.add(momento);
+    setBreve((prima) => ({ testo, id: (prima?.id ?? 0) + 1 }));
+  }, [momento, testo]);
+  return (
+    <>
+      <Annuncio testo={breve?.testo ?? null} />
+      {breve !== null && (
+        <RigaAvviso
+          chiave="aggiornamento"
+          identita={breve.id}
+          tono="neutro"
+          icona={ICONA_DELLA_FASE[da?.pronto === true ? "pronto" : "disponibile"]}
+          testo={breve.testo}
+          durata={durataDi({ tono: "neutro", conGesto: true })}
+          onVia={() => setBreve(null)}
+          azioni={
+            <button
+              type="button"
+              className="bottone minuto btn-ghost"
+              onClick={() => {
+                setBreve(null);
+                onVedi();
+              }}
+            >
+              {t("update.see")}
+            </button>
+          }
+        />
+      )}
+    </>
+  );
+}
 
 /** Da byte a una misura che si legge. Nessun decimale sotto il megabyte. */
 function peso(byte: number): string {
@@ -141,10 +256,11 @@ function fraseDellaFase(fase: FaseAggiornamento, prontaDaTempo: boolean): string
 /**
  * La scheda che avvisa che c'è una versione nuova, e racconta come procede.
  *
- * Sta nella pila delle notifiche (`PilaToast`), come `toast-card`, e non nel
- * flusso della pagina: nel flusso spingeva giù il titolo, l'indice e il filtro
- * proprio mentre si stava per cliccarci (R18-17), e un aggiornamento che dura
- * minuti merita un posto che non si muove.
+ * Sta in Attività (`Attivita.tsx`), coi lavori lunghi, e non nel flusso della
+ * pagina: nel flusso spingeva giù il titolo, l'indice e il filtro proprio
+ * mentre si stava per cliccarci (R18-17). Nella pila delle notifiche, dove
+ * stava dopo, restava lì per minuti sopra l'elenco. Quando arriva e quando è
+ * pronta lo dice una riga breve (`AvvisoAggiornamentoBreve`).
  *
  * # I passi
  *
@@ -278,11 +394,8 @@ export function AvvisoAggiornamento({
   }, [disponibile, onErrore, setStato]);
 
   /** La versione chiusa con «Non ora» in questa sessione. Vedi il `/**` in testa. */
-  const [nonOra, setNonOraQui] = useState<string | null>(nonOraInSessione);
-  const setNonOra = (versione: string) => {
-    nonOraInSessione = versione;
-    setNonOraQui(versione);
-  };
+  const nonOra = useArchivio(NON_ORA);
+  const setNonOra = (versione: string) => NON_ORA.scrivi(versione);
 
   // Dopo tre giorni di attesa «Non ora» non regge più: un pacchetto che aspetta
   // la chiusura di un programma che non si chiude mai non può restare muto.

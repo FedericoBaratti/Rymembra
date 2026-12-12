@@ -52,6 +52,8 @@ fn codice_di(kind: ErrorCodeKind) -> ErrorCode {
             gesto: String::new(),
         },
         ErrorCodeKind::InsiemeBraniAltrui => ErrorCode::InsiemeBraniAltrui,
+        ErrorCodeKind::InsiemeBraniVersione => ErrorCode::InsiemeBraniVersione,
+        ErrorCodeKind::InsiemeBraniSenzaRisposta => ErrorCode::InsiemeBraniSenzaRisposta,
         ErrorCodeKind::InsiemeNonConcesso => ErrorCode::InsiemeNonConcesso,
         ErrorCodeKind::InsiemeRifiutato => ErrorCode::InsiemeRifiutato,
         ErrorCodeKind::InsiemeCodaPiena => ErrorCode::InsiemeCodaPiena {

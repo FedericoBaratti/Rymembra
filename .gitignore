@@ -121,3 +121,11 @@ rustup-init.exe
 shot*.png
 # Una pagina buttata giu' per provare a mano la catena delle skin.
 catena-prova.html
+# Gli appunti di lavoro lasciati nella cartella principale: un testo di
+# istruzioni per un assistente, e una giornata di diario del telefono copiata
+# per leggerla — con dentro gli orari di chi ascolta. Nessuno dei due e' del
+# programma.
+PROMPT-FABLE-streaming-audio.md
+rymembra-diario.txt
+# Il lucchetto che Claude Code tiene mentre ha dei lavori programmati.
+.claude/scheduled_tasks.lock

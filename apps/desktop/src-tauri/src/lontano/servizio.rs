@@ -1,6 +1,7 @@
 //! Le domande degli altri dispositivi sulla libreria di questo: gli elenchi,
 //! le copertine, i byte dei brani, gli ascolti da contare qui, i voti, il testo
-//! della canzone e le sue correzioni.
+//! della canzone e le sue correzioni. E quelle di Connect sul lettore di qui,
+//! che risponde `super::connect`.
 //!
 //! # I testi
 //!
@@ -43,6 +44,8 @@ use rymembra_lontano::{Domanda, Risposta};
 
 use crate::nota;
 use crate::stato::{Stato, adesso_ms};
+
+mod leggera;
 
 /// Quanto una domanda aspetta la libreria: l'altro ha la sua scadenza.
 ///
@@ -87,7 +90,13 @@ pub fn rispondi(app: &Nucleo, da: &str, domanda: Domanda) -> Result<Risposta, Ap
             condivisa::cerca_conteggio(c, &testo)
         })?),
         Domanda::Copertina { impronta } => copertina(app, &impronta),
-        Domanda::Leggi { brano, da, quanti } => leggi(app, brano, da, quanti),
+        Domanda::Leggi {
+            brano,
+            da,
+            quanti,
+            leggera,
+            kbps,
+        } => leggi(app, brano, da, quanti, leggera, kbps),
         Domanda::Ascoltato {
             brano,
             quando_ms,
@@ -130,6 +139,13 @@ pub fn rispondi(app: &Nucleo, da: &str, domanda: Domanda) -> Result<Risposta, Ap
             cosa,
             quando_ms,
         } => scrivi_il_testo(app, da, brano, cosa, quando_ms),
+        // Connect: il lettore di qui, guardato e comandato da un altro
+        // dispositivo. Vedi `super::connect`.
+        Domanda::ConnectStato => super::connect::stato(app),
+        Domanda::ConnectComando { comando, visto } => super::connect::comando(app, comando, visto),
+        Domanda::ConnectSposta { brani, ms, suona } => {
+            super::connect::sposta(app, &brani, ms, suona)
+        }
         Domanda::Presenza | Domanda::Annuncio(_) | Domanda::Dimenticami | Domanda::Sconosciuta => {
             Err(AppError::new(ErrorCode::LontanoProtocollo)
                 .with_cause("una domanda a cui risponde il nodo"))
@@ -157,7 +173,7 @@ fn ordine_da(nome: &str) -> TrackOrder {
     }
 }
 
-fn dati<T: serde::Serialize>(valore: &T) -> Result<Risposta, AppError> {
+pub(super) fn dati<T: serde::Serialize>(valore: &T) -> Result<Risposta, AppError> {
     serde_json::to_value(valore)
         .map(Risposta::Dati)
         .map_err(|err| {
@@ -264,6 +280,7 @@ fn la_copertina_di(stato: &Stato, impronta: &str) -> Result<Risposta, AppError> 
             totale: u64::try_from(byte.len()).unwrap_or(u64::MAX),
             versione: impronta.to_owned(),
             byte,
+            leggera: false,
         }),
         None => Ok(Risposta::Fatto),
     }
@@ -280,6 +297,53 @@ const _: () = assert!(
     rymembra_lontano::protocollo::MASSIMA_COPERTINA
         == rymembra_app::covers::MASSIMO_ESTRANEA as u64
 );
+
+/// «Ascolta insieme» via internet: un pezzo della copia leggera del file
+/// servito sotto un gettone, se c'è o si fa in tempo; se no `None`, e chi
+/// ospita manda il file. Il `rymembra_insieme::Copiatore` di ogni sessione.
+///
+/// Una riga di diario per apertura, come per la libreria remota: chi segue
+/// comincia dal byte zero.
+pub(crate) fn copia_per_insieme(
+    app: &Nucleo,
+    file: &rymembra_insieme::FileServito,
+    da: u64,
+    quanti: u64,
+) -> Option<(Vec<u8>, u64)> {
+    let esito = leggera::pezzo_per_insieme(app, file, da, quanti);
+    if da == 0 {
+        match &esito {
+            Ok(_) => nota!("[insieme] copia leggera chiesta: si manda la copia"),
+            Err(perche) => nota!(
+                "[insieme] copia leggera chiesta: si manda l'originale motivo={}",
+                perche.codice()
+            ),
+        }
+    }
+    esito.ok()
+}
+
+/// «Ascolta insieme» via internet, chi ospita: comincia la copia leggera del
+/// file servito, senza aspettarla, perché sia pronta quando chi segue la
+/// chiede. Per la voce che suona quando entra qualcuno via internet, e per
+/// quella dopo: senza, la prima domanda aspettava la copia — tre secondi per
+/// un brano di cinque minuti — prima ancora di cominciare ad aprire.
+///
+/// Su un filo suo: legge la libreria e il disco, e chi chiama è il filo della
+/// sessione. La copia già fatta o già in corso non si rifà
+/// (`leggera::pezzo_per_insieme`).
+pub(crate) fn prepara_copia_per_insieme(app: &Nucleo, file: rymembra_insieme::FileServito) {
+    let app = app.clone();
+    let partito = std::thread::Builder::new()
+        .name("rymembra-leggera-prepara".to_owned())
+        .spawn(move || {
+            // Zero byte: la copia, se non c'è, si fa e si aspetta qui.
+            let _ = leggera::pezzo_per_insieme(&app, &file, 0, 0);
+        });
+    if partito.is_err() {
+        nota!("[insieme] la copia leggera in anticipo non parte");
+    }
+}
 
 /// Quanti byte e da quando, sul disco: la versione di un file aperto.
 fn come_sta(file: &File) -> Result<(u64, i64), AppError> {
@@ -299,7 +363,89 @@ fn cambiato(err: impl std::fmt::Display) -> AppError {
 /// Un pezzo di un brano. La dimensione e la data si guardano prima e dopo la
 /// lettura, come fa «Ascolta insieme» (`rymembra_insieme::servente`): un file
 /// riscritto a metà non deve arrivare cucito con quello di prima.
-fn leggi(app: &Nucleo, brano: i64, da: u64, quanti: u64) -> Result<Risposta, AppError> {
+///
+/// Con `leggera`, della versione leggera se c'è o si fa in tempo
+/// ([`leggera::pezzo`]), al bitrate chiesto (`kbps`, 160 se manca); se no del
+/// file, come avrebbe fatto un dispositivo di prima.
+fn leggi(
+    app: &Nucleo,
+    brano: i64,
+    da: u64,
+    quanti: u64,
+    leggera: bool,
+    kbps: Option<u32>,
+) -> Result<Risposta, AppError> {
+    let inizio = std::time::Instant::now();
+    let bitrate = kbps.map_or(
+        rymembra_play::leggera::BITRATE_BPS,
+        rymembra_play::leggera::bitrate_ammesso,
+    );
+    let esito = match leggera.then(|| leggera::pezzo(app, brano, da, quanti, bitrate)) {
+        Some(Ok(copia)) => {
+            // Una riga per apertura, non una per pezzo: chi ascolta comincia
+            // dal byte zero, e la prima risposta fissa la qualità di tutta la
+            // voce. Senza, il diario non diceva nemmeno se la domanda fosse
+            // arrivata.
+            if da == 0 {
+                nota!(
+                    "{}",
+                    leggera::riga_della_risposta(copia.as_ref().err().copied())
+                );
+            }
+            copia.or_else(|_| leggi_il_pezzo(app, brano, da, quanti))
+        }
+        Some(Err(err)) => Err(err),
+        None => leggi_il_pezzo(app, brano, da, quanti),
+    };
+    pezzo_lento(inizio.elapsed(), esito.as_ref().ok());
+    esito
+}
+
+/// Oltre quanto un pezzo servito è «lento»: chi ascolta dall'altra parte paga
+/// questo tempo a ogni blocco, in più della rete. Un quarto di secondo è già
+/// più di un giro di andata e ritorno sui dati mobili.
+const PEZZO_LENTO: Duration = Duration::from_millis(250);
+
+/// Ogni quanto, al più, si scrive che i pezzi escono lenti: una libreria
+/// occupata li rallenta tutti insieme, e una riga a pezzo sarebbero quattro
+/// righe al secondo per dire la stessa cosa.
+const FRA_DUE_AVVISI: Duration = Duration::from_secs(30);
+
+/// Scrive nel diario che servire un pezzo ha preso troppo, col tempo e la
+/// dimensione e nient'altro — non quale brano, non a chi.
+///
+/// Serve a distinguere, quando la musica va a scatti dall'altra parte, la
+/// rete lenta da **questo** dispositivo lento: ogni pezzo rilegge la libreria
+/// su una connessione sua, apre il file, lo controlla due volte. Sul PC sono
+/// millisecondi; su un telefono con la libreria al lavoro possono non esserlo.
+fn pezzo_lento(tempo: Duration, risposta: Option<&Risposta>) {
+    static ULTIMO: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static TACIUTI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if tempo < PEZZO_LENTO {
+        return;
+    }
+    let mut ultimo = ULTIMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ultimo.is_some_and(|quando| quando.elapsed() < FRA_DUE_AVVISI) {
+        TACIUTI.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    *ultimo = Some(std::time::Instant::now());
+    drop(ultimo);
+    let byte = match risposta {
+        Some(Risposta::Byte { byte, .. }) => byte.len(),
+        _ => 0,
+    };
+    nota!(
+        "[lontano] un pezzo servito lentamente: ms={} byte={byte} altri_lenti_non_scritti={}",
+        tempo.as_millis(),
+        TACIUTI.swap(0, std::sync::atomic::Ordering::Relaxed),
+    );
+}
+
+/// Il corpo di [`leggi`].
+fn leggi_il_pezzo(app: &Nucleo, brano: i64, da: u64, quanti: u64) -> Result<Risposta, AppError> {
     let FileCondiviso { percorso, .. } =
         leggi_la_libreria(app, |c| condivisa::file_del_brano(c, brano))?
             .ok_or_else(|| cambiato("il brano non è più condiviso"))?;
@@ -312,6 +458,7 @@ fn leggi(app: &Nucleo, brano: i64, da: u64, quanti: u64) -> Result<Risposta, App
             byte: Vec::new(),
             totale,
             versione,
+            leggera: false,
         });
     }
     let quanti = quanti.min(MASSIMO_PEZZO).min(totale.saturating_sub(da));
@@ -328,6 +475,7 @@ fn leggi(app: &Nucleo, brano: i64, da: u64, quanti: u64) -> Result<Risposta, App
         byte,
         totale,
         versione,
+        leggera: false,
     })
 }
 
@@ -789,6 +937,16 @@ mod prove {
             segmento: Some(condivisa::Segmento {
                 inizio_cd: 1_234_567,
                 fine_cd: Some(2_345_678),
+            }),
+            // Ogni campo del volume presente, con le cifre più lunghe che un
+            // `f64` scrive: anche lui sta nella cornice.
+            volume: Some(condivisa::VolumeCatalogo {
+                tag_brano_db: Some(-12.345_678_901_234_567),
+                tag_album_db: Some(-11.987_654_321_098_765),
+                versione: Some(u32::MAX),
+                lufs: Some(-23.456_789_012_345_678),
+                picco: Some(0.987_654_321_098_765_4),
+                durata_ms: Some(1_234_567),
             }),
         }
     }

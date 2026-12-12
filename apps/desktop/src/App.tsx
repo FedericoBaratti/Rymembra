@@ -73,7 +73,6 @@ import {
   causeDiRilettura,
   chiediLaFotografiaDelloSpecchio,
   chiedeConfermaPerLoScarico,
-  conIlSiDeiDatiMobili,
   copertinaArrivata,
   domandaDelloScarico,
   eventoDelloSpecchio,
@@ -97,6 +96,7 @@ import {
   AvvisoAudioCollegato,
   CartelleCollegate,
   ConScansione,
+  ContestoScorrimento,
   ElencoBraniCollegato,
   InRiproduzioneCollegata,
   InRiproduzioneTelefonoCollegata,
@@ -157,12 +157,20 @@ import {
   type Playlist,
   type VistaBrani,
   type VoceSkin,
+  type CartellaDiPlaylist,
+  type RaccoltaLibreria,
+  type StatoSincronia,
+  type Contesto,
+  type Genere,
+  FINE_DEL_BRANO,
 } from "./ipc";
+import { DURATE_FOGLIO } from "./sceltaSpegnimento";
+import { fileCondivisibile, rigaDiAlbum, rigaDiBrano } from "./condividi";
 import { conteggiDelFiltro, conteggiDi, creaLibreria, dopoLaLettura } from "./libreria";
 import { nomeDiFile } from "./nomeDiFile";
 import { t } from "./lingue";
 import { Trans } from "./lingue/Trans";
-import { Menu, type Apertura } from "./Menu";
+import { Menu, type Apertura, type Voce } from "./Menu";
 import {
   vociAlbum,
   vociArtista,
@@ -172,11 +180,12 @@ import {
 } from "./menuBrani";
 import { modaliAperti, unaVolta } from "./modale";
 import { NuovoTema } from "./NuovoTema";
-import { chiaveDiPagina, paginaCorrente, type VistaLibreria } from "./pagina";
+import { chiaveDiPagina, diServizio, paginaCorrente } from "./pagina";
 import { sportelloAscolti, useAscolto, useRada } from "./pagine";
 import { Annuncio, AnnuncioDelBrano } from "./parti/Annuncio";
 import { AnnuncioScansione } from "./parti/AnnuncioScansione";
-import { AvvisoAggiornamento } from "./parti/Aggiornamenti";
+import { AvvisoAggiornamentoBreve } from "./parti/Aggiornamenti";
+import { ContenutoAttivita, FinestraAttivita, VoceAttivita } from "./parti/Attivita";
 import { notaDelPermesso, useAccessoTelefono } from "./parti/AccessoTelefono";
 import { AvvisoCoda } from "./parti/AvvisoCoda";
 import { AvvisoDatabase } from "./parti/Avvisi";
@@ -184,21 +193,35 @@ import { LibreriaDiPrima } from "./parti/LibreriaDiPrima";
 import { NovitaAllAvvio } from "./parti/Novita";
 import { PropostaSottofondo } from "./parti/PropostaSottofondo";
 import { AvvisoConti } from "./parti/AvvisoConti";
-import { Fascia, type AvvisoNeutro } from "./parti/Fascia";
+import { ricordaErrore } from "./avvisi";
+import { RigaAvviso } from "./parti/RigaAvviso";
+import { Fascia, type AvvisoInVista, type AvvisoNeutro, type Notizia } from "./parti/Fascia";
 import { Icona } from "./parti/Icone";
 import { ConImportazioni } from "./parti/Importazioni";
-import { AvvisiInsieme, InsiemeInApp, InvitiInsieme, apriFinestra } from "./parti/Insieme";
+import {
+  AvvisiInsieme,
+  FasciaInsieme,
+  InsiemeInApp,
+  InvitiInsieme,
+  apriFinestra,
+} from "./parti/Insieme";
 import { LontanoInApp } from "./parti/Dispositivi";
 import { Intestazione } from "./parti/Intestazione";
-import { BarraAlta, TastoBarra } from "./parti/BarraAlta";
+import { BarraAlta, TastoBarra, TastoPannello } from "./parti/BarraAlta";
+import { Cronologia } from "./parti/Cronologia";
+import { PannelloConnect } from "./parti/Connect";
+import { PannelloLaterale } from "./parti/PannelloLaterale";
 import { SezioneArtista } from "./parti/SezioneArtista";
 import { TestataDettaglio } from "./parti/TestataDettaglio";
+import { TastoScarica } from "./parti/TastoScarica";
+import { NESSUNA as NESSUNA_SCARICATA, eScaricata, insiemeDelle } from "./scaricati";
+import { doveApre } from "./scorciatoie";
+import type { TipoScaricabile } from "./ipc/lontano";
 import { mescolato } from "./mescolato";
 import { dispositivoDellaRiga } from "./ipc/libreria";
 import { BarraCerca } from "./parti/BarraCerca";
-import { PilloleLibreria } from "./parti/PilloleLibreria";
 import { PilloleOrigine } from "./parti/PilloleOrigine";
-import { StrisciaScarico, StrisciaSpecchio } from "./parti/StrisciaSpecchio";
+import { ErroriSpecchio, StrisciaSpecchio } from "./parti/StrisciaSpecchio";
 import { VuotoDelFiltro } from "./parti/VuotoDelFiltro";
 import { DomandaSpecchio } from "./ConfermaSpecchio";
 import { useNumeriDelFiltro } from "./numeriDelFiltro";
@@ -220,7 +243,7 @@ import {
   type StatoDellaRiga,
 } from "./origine";
 import type { Vista } from "./parti/Navigazione";
-import { PilaToast } from "./parti/PilaToast";
+import { PilaToast, SchedaScansione } from "./parti/PilaToast";
 import { SaltaAlContenuto } from "./parti/SaltaAlContenuto";
 import { ToastImportazioni } from "./parti/ToastImportazioni";
 import { usePlaylistAperta } from "./playlistAperta";
@@ -243,9 +266,22 @@ import { Ripristino } from "./Ripristino";
 import { useRiproduzione } from "./riproduzione";
 import { useAvanzamentoScansione } from "./scansione";
 import { nienteInCorso } from "./schermoIntero";
-import { Altro } from "./schermate/Altro";
 import { Artisti } from "./schermate/Artisti";
-import { ElencoPlaylist } from "./schermate/ElencoPlaylist";
+import { Raccolta, type ManiDellaRaccolta } from "./schermate/Raccolta";
+import {
+  ArrivoCerca,
+  RisultatiTelefono,
+  type ManiDeiRisultati,
+  type SchedaRisultati,
+} from "./schermate/CercaTelefono";
+import { dimentica, ricorda } from "./ricercheRecenti";
+import { ORDINI_PAGINA, filtraBrani, ordinaBrani, type OrdinePagina } from "./ordinePagina";
+import { AggiungiBrani, Consigliati } from "./parti/Consigliati";
+import { CercaNellaPagina } from "./parti/CercaNellaPagina";
+import { ModificaPlaylist } from "./schermate/ModificaPlaylist";
+import { SalvatoIn } from "./parti/SalvatoIn";
+import { eFissata, fissatoDi, piega, type VoceRaccolta } from "./raccolta";
+import { contestoDellaPagina, type ContestoAscoltato } from "./contesti";
 import { CartelleFinte } from "./schermate/Cartelle";
 import { ElencoFinto, GrigliaFinta } from "./schermate/Elenco";
 import {
@@ -262,6 +298,7 @@ import { etichettaSezione, type Sezione } from "./schermate/Impostazioni";
 import { GrigliaAlbum, StatoVuoto, testaLibreria } from "./schermate/Libreria";
 import {
   eDellaLibreria,
+  eDelPannello,
   passoIndietroTelefono,
   radiceDellaScheda,
   schedaDi,
@@ -325,11 +362,13 @@ function ordinamenti(): readonly (readonly [Ordine, string])[] {
  * richiedeva tutto: guardare un album e tornare alla griglia voleva dire
  * ritrovare la griglia in cima, cento dischi prima di quello appena aperto.
  *
- * Solo queste quattro: sono le destinazioni della libreria, quelle a cui si
- * torna. La ricerca, un album, una playlist cambiano contenuto a ogni apertura,
- * e tenerne una montata vorrebbe dire tenere quella di prima.
+ * Solo queste: sono le destinazioni della libreria, quelle a cui si torna — e
+ * sul telefono la Libreria a lista unica (`raccolta`), che tornando da una
+ * playlist ricominciava dall'alto, rileggeva tutto e perdeva la ricerca. La
+ * ricerca, un album, una playlist cambiano contenuto a ogni apertura, e
+ * tenerne una montata vorrebbe dire tenere quella di prima.
  */
-const VISTE_TENUTE = ["brani", "preferiti", "album", "artisti"] as const;
+const VISTE_TENUTE = ["brani", "preferiti", "album", "artisti", "raccolta"] as const;
 type VistaTenuta = (typeof VISTE_TENUTE)[number];
 
 /** Chi ha il fuoco adesso, se non è il `<body>`: lì torna chiudendo. */
@@ -354,6 +393,18 @@ const RIPENSATO = Symbol("ripensato");
 
 /** Nessun brano: un elenco vuoto con un'identità sola, per le dipendenze. */
 const NESSUN_BRANO: Brano[] = [];
+
+/** Come la pagina di una playlist o di un disco mostra i brani: vedi `vistaPagina`. */
+interface VistaPagina {
+  chiave: string;
+  ordine: OrdinePagina;
+  frase: string;
+  riordino: boolean;
+}
+
+function vistaDiSerie(chiave: string): VistaPagina {
+  return { chiave, ordine: "personalizzato", frase: "", riordino: false };
+}
 
 /** Nessuna scelta: la selezione delle viste nascoste, con un'identità sola. */
 const NESSUNA_SCELTA: ReadonlySet<number> = new Set();
@@ -463,31 +514,43 @@ export function App() {
    * fascia è metà del suo messaggio, e riusare il canale sbagliato è il modo
    * più economico di dire la cosa opposta.
    */
-  const [notizia, setNotizia] = useStatoPresente<string | null>(null);
+  const [notizia, impostaNotizia] = useStatoPresente<Notizia | null>(null);
+  /*
+   * Ogni notizia e ogni avviso portano un numero suo: due «In coda» di fila
+   * hanno lo stesso testo e sono due avvisi, e il secondo deve tornare in cima
+   * e far ripartire il conto. Quanto restano lo decide la riga degli avvisi
+   * (`durataDi` in `avvisi.ts`): qui c'è solo cosa dire.
+   */
+  const volte = useRef(0);
+  const setNotizia = useCallback(
+    (testo: string | null) => {
+      if (testo === null) {
+        impostaNotizia(null);
+        return;
+      }
+      volte.current += 1;
+      impostaNotizia({ testo, id: volte.current });
+    },
+    [impostaNotizia],
+  );
   /**
    * Un avviso neutro: una cosa da sapere che non è né un successo né un guasto —
    * un dispositivo che non risponde. Un canale suo, con la sua icona: nella
    * notizia sarebbe comparso con la spunta del successo, e nella fascia rossa
    * sarebbe sembrato un errore. Si legge e se ne va, come la notizia.
    */
-  const [avviso, setAvviso] = useStatoPresente<AvvisoNeutro | null>(null);
-  useEffect(() => {
-    if (avviso === null) return;
-    const conto = window.setTimeout(() => setAvviso(null), 8_000);
-    return () => window.clearTimeout(conto);
-  }, [avviso]);
-  /*
-   * E se ne va da sola. Restava a schermo finché qualcuno non premeva la X —
-   * cioè, per chi non la premeva, per sempre, in cima a ogni pagina, a dire
-   * «5 brani scritti» di un'esportazione di un'ora prima. Otto secondi: una
-   * notizia riuscita si legge e basta, e l'errore invece resta, perché quello
-   * chiede di fare qualcosa.
-   */
-  useEffect(() => {
-    if (notizia === null) return;
-    const conto = window.setTimeout(() => setNotizia(null), 8_000);
-    return () => window.clearTimeout(conto);
-  }, [notizia]);
+  const [avviso, impostaAvviso] = useStatoPresente<AvvisoInVista | null>(null);
+  const setAvviso = useCallback(
+    (nuovo: AvvisoNeutro | null) => {
+      if (nuovo === null) {
+        impostaAvviso(null);
+        return;
+      }
+      volte.current += 1;
+      impostaAvviso({ ...nuovo, id: volte.current });
+    },
+    [impostaAvviso],
+  );
   /**
    * L'ultima playlist cancellata, finché il suo «Annulla» è a schermo.
    *
@@ -530,6 +593,18 @@ export function App() {
   const [confermaScarico, setConfermaScarico] = useStatoPresente<DomandaDiConferma | null>(null);
   const [vista, setVista] = useState<Vista>("home");
   /**
+   * Aprire un disco, un artista o una playlist esce dalla pagina di servizio
+   * in cui si è — Esplora, Impostazioni, Importazioni, Recenti —: `corpo()`
+   * guarda la vista per prima (`paginaCorrente`), e senza questo la pagina
+   * aperta restava sotto quella di servizio. «Vai all'album» da Impostazioni,
+   * una playlist della barra cliccata da Esplora, non facevano niente di
+   * visibile. Si atterra sulla Libreria del telefono, o sui Brani del
+   * computer: è lì che si torna chiudendo.
+   */
+  const esciDalServizio = useCallback(() => {
+    setVista((adesso) => (diServizio(adesso) ? (MOBILE ? "raccolta" : "brani") : adesso));
+  }, []);
+  /**
    * Quel che Esplora ha trovato l'ultima volta che era aperta.
    *
    * Sta qui e non dentro il componente perché il componente si smonta a ogni
@@ -546,6 +621,8 @@ export function App() {
   /** L'album la cui copertina vola verso la sua pagina: vedi `presenza.tsx`. */
   const [inVolo, setInVolo] = useState<string | null>(null);
   const [artistaAperto, setArtistaAperto] = useState<Artista | null>(null);
+  /** Il genere aperto, dai riquadri di Cerca o dalla griglia dei recenti. */
+  const [genereAperto, setGenereAperto] = useState<Genere | null>(null);
   /**
    * L'artista aperto dal nome in «In riproduzione», se è lui quello aperto:
    * chiudere la sua pagina riapre «In riproduzione» (`tornaAInRiproduzione`).
@@ -566,9 +643,9 @@ export function App() {
   /** I dispositivi collegati, per sapere se quello scelto c'è ancora. */
   const chiaviCollegate = useArchivio(archivioLontano, chiaviDiLibreria);
   /**
-   * «Dati mobili» di adesso. La fascia con «sei sui dati mobili» ha una frase per
-   * «Chiedi» e una per «Solo Wi-Fi»: App si ridisegna quando la scelta cambia, e la
-   * fascia — già aperta — dice quella di adesso (AVD-2).
+   * «Dati mobili» di adesso. La fascia con «sei sui dati mobili» dice che
+   * «Download con rete mobile» è spento: App si ridisegna quando la scelta cambia,
+   * e con «Sì» la fascia — già aperta — si ritira (AVD-2).
    */
   const datiMobili = useArchivio(archivioLontano, (stato) => stato?.datiMobili ?? null);
   const origine = useMemo(
@@ -727,6 +804,28 @@ export function App() {
   const [rimozioniInAttesa, setRimozioniInAttesa] =
     useStatoPresente<RimozioniDaConfermare | null>(null);
   const [menu, setMenu] = useStatoPresente<Apertura | null>(null);
+  /** Il pannello laterale del telefono è aperto: vedi `PannelloLaterale`. */
+  const [pannelloAperto, setPannelloAperto] = useStatoPresente(false);
+  /** Connect aperto dal pannello laterale del telefono: vedi `PannelloConnect`. */
+  const [connectAperto, setConnectAperto] = useState(false);
+  /** Attività in una finestrella, sul computer: vedi `Attivita.tsx`. */
+  const [attivitaAperta, setAttivitaAperta] = useState(false);
+  /** La cartella di playlist aperta nella Libreria del telefono. */
+  const [cartellaAperta, setCartellaAperta] = useState<{ chiave: string; nome: string } | null>(
+    null,
+  );
+  /** Cresce quando fissate o cartelle cambiano: la Libreria si rilegge. */
+  const [giroRaccolta, setGiroRaccolta] = useState(0);
+  /**
+   * Una domanda col nome di una cartella di playlist: nuova o rinominata.
+   * `fai` la applica; un errore lo dice la fascia.
+   */
+  const [chiediNome, setChiediNome] = useStatoPresente<{
+    titolo: string;
+    conferma: string;
+    iniziale?: string;
+    fai: (nome: string) => Promise<unknown>;
+  } | null>(null);
   const [grande, setGrande] = useState(false);
   /** La skin aperta nello Studio, o `null`. */
   const [studioAperto, setStudioAperto] = useState<string | null>(null);
@@ -787,6 +886,14 @@ export function App() {
    * `aspettoFinestra.ts`). Vedi «Lo stato, fuori da React» in `riproduzione.ts`.
    */
   const conBrano = useArchivio(riproduzione.archivio, (s) => s.brano !== null);
+  /** Si ascolta insieme: Connect non si offre (vedi `parti/Connect.tsx`). */
+  const inSessione = useArchivio(riproduzione.archivio, (s) => Boolean(s.insieme));
+  /**
+   * Si può mettere in coda: fuori da una sessione sempre, dentro solo con i
+   * diritti che la sessione dà (`gestoPermesso`). Spegne la strisciata «in
+   * coda» delle righe, che prima vibrava anche quando il nucleo avrebbe detto no.
+   */
+  const codaPermessa = useArchivio(riproduzione.archivio, (s) => gestoPermesso(s.insieme, "coda"));
   /*
    * Quel che suonava è finito — la coda svuotata, o arrivata a nessun brano —
    * e lo schermo intero si chiude davvero, non solo smette di disegnarsi:
@@ -963,6 +1070,7 @@ export function App() {
     playlist: playlistAperta,
     album: aperto,
     artista: artistaAperto,
+    genere: genereAperto,
   });
 
   /*
@@ -970,18 +1078,27 @@ export function App() {
    *
    * La scheda accesa si ricava dalla pagina, non si tiene: vedi
    * `schedeTelefono.ts`. Quel che si tiene è la **memoria** delle schede, perché
-   * tornarci vuol dire ritrovarle com'erano: l'ultima pillola della Libreria,
-   * l'ultimo segmento di Cerca e l'ultima frase cercata. Tre riferimenti scritti
-   * durante il disegno e non tre stati: si leggono solo al tocco su una scheda,
-   * e cambiarli non deve ridisegnare niente.
+   * tornarci vuol dire ritrovarle com'erano: l'ultimo segmento di Cerca,
+   * l'ultima frase cercata, e la vista da cui si è aperto il pannello laterale
+   * (`rientro`: le pagine del pannello lasciano accesa quella scheda, e
+   * Indietro ci torna). Riferimenti scritti durante il disegno e non stati: si
+   * leggono solo al tocco su una scheda o su Indietro, e cambiarli non deve
+   * ridisegnare niente.
    *
    * Sul computer ci sono anche loro e non servono a nessuno: un `if (MOBILE)`
    * attorno a degli hook non si può scrivere, e tre riferimenti costano meno
    * della regola che si romperebbe.
    */
-  const scheda = schedaDi(pagina, vista);
-  const pillola = useRef<VistaLibreria>("playlist");
-  if (eDellaLibreria(vista)) pillola.current = vista;
+  const rientro = useRef<Vista>("home");
+  if (!eDelPannello(vista)) rientro.current = vista;
+  // «Brani preferiti» o una cartella aperti da un riquadro della Home
+  // (`apriContesto`): la Home resta accesa finché si resta lì, o in una pagina
+  // aperta sopra, o nel pannello. Qualunque altra vista lo dimentica.
+  const daCasa = useRef(false);
+  if (vista === "raccolta" || (!eDellaLibreria(vista) && !eDelPannello(vista))) {
+    daCasa.current = false;
+  }
+  const scheda = schedaDi(pagina, vista, rientro.current, daCasa.current);
   const segmentoCerca = useRef<SegmentoCerca>("cerca");
   if (vista === "cerca" || vista === "esplora") segmentoCerca.current = vista;
   // Si ricorda finché la si svuota a mano o con Indietro: cambiare scheda la
@@ -1031,6 +1148,15 @@ export function App() {
     chiedi: (offset, limite) => ipc.brani(ordine, offset, limite, origineIpc),
     onErrore: segnalaErrore,
   });
+  const radaGenere = useRada<Brano>({
+    chiave: `genere:${genereAperto?.nome ?? ""}:${chiaveOrigine}`,
+    totale: genereAperto?.brani ?? 0,
+    chiedi: (offset, limite) =>
+      genereAperto === null
+        ? Promise.resolve([])
+        : ipc.braniDelGenere(genereAperto.nome, offset, limite, origineIpc),
+    onErrore: segnalaErrore,
+  });
   const radaPreferiti = useRada<Brano>({
     chiave: `preferiti:${chiaveOrigine}`,
     totale: numeriDelFiltro?.liked ?? 0,
@@ -1045,6 +1171,20 @@ export function App() {
   const ricerca = useRicerca(query, segnalaErrore, origine);
   const { queryPigra, risultatiAdesso, contandoRisultati } = ricerca;
   const radaRicerca = ricerca.rada;
+  /** Le ricerche recenti della scheda Cerca del telefono: `ricercheRecenti.ts`. */
+  const [ricerche, setRicerche] = useState<readonly string[]>([]);
+  /** Il chip acceso dei risultati del telefono. */
+  const [schedaRisultati, setSchedaRisultati] = useState<SchedaRisultati>("tutto");
+  useEffect(() => {
+    if (!MOBILE) return;
+    ipc.ricercheRecenti().then(setRicerche).catch(segnalaErrore);
+  }, [segnalaErrore]);
+  const scriviRicerche = useStabile((nuove: readonly string[]) => {
+    setRicerche(nuove);
+    ipc.ricercheRecentiScrivi([...nuove]).then(setRicerche).catch(segnalaErrore);
+  });
+  /** La frase nel campo si ricorda: un risultato è stato toccato, o l'Invio. */
+  const ricordaRicerca = useStabile(() => scriviRicerche(ricorda(ricerche, query)));
 
   /**
    * Gli album: la griglia intera, e quelli di un artista.
@@ -1446,14 +1586,15 @@ export function App() {
   );
   /*
    * L'avviso del salto resta in vista qualche secondo. Se in quei secondi cambia
-   * «Dati mobili» — «Solo Wi-Fi» scelto dalle Impostazioni —, il motivo si rilegge
-   * con l'impostazione nuova, come fa la fascia d'errore (`guastoAdesso`): restava
-   * «premi play e ti chiederà» (D-5 della ripresa di AVD-2). Un avviso che nel
-   * frattempo è cambiato, o se n'è andato, non si tocca.
+   * «Dati mobili» — «Download con rete mobile» acceso dalle Impostazioni —, il
+   * motivo si rilegge con l'impostazione nuova, come fa la fascia d'errore
+   * (`guastoAdesso`): con «Sì» i dati mobili non sono più un motivo (D-5 della
+   * ripresa di AVD-2). Un avviso che nel frattempo è cambiato, o se n'è andato,
+   * non si tocca.
    */
   useEffect(() => {
     const salto = ultimoSalto.current;
-    if (salto === null || notizia !== salto.testo) return;
+    if (salto === null || notizia?.testo !== salto.testo) return;
     const testo = fraseDelSalto(salto.titolo, salto.codice, datiMobili);
     if (testo === salto.testo) return;
     ultimoSalto.current = { ...salto, testo };
@@ -1517,6 +1658,7 @@ export function App() {
       // con lei il ritorno a «In riproduzione».
       setArtistaDaInRiproduzione(null);
       setPlaylistAperta(null);
+      setGenereAperto(null);
       setVista(dove);
     });
   }, []);
@@ -1819,18 +1961,24 @@ export function App() {
    * cambio di pagina quanto passare da Album a Brani, e senza questo sarebbe
    * l'unico che avviene di scatto.
    */
-  const apriAlbum = useCallback((quale: Album | null) => {
-    // Il nome del volo va alla scheda premuta **prima** della transizione, in
-    // un aggiornamento suo: React lo applica subito, e la fotografia di prima
-    // la trova già col nome. Tornando indietro resta dov'è, e la copertina
-    // rientra nella sua scheda.
-    if (quale !== null) setInVolo(quale.albumKey);
-    fuocoDopo.current =
-      quale !== null
-        ? { verso: "testata", daChi: daChi(), livello: daChiAlbum }
-        : { verso: "ritorno", livello: daChiAlbum };
-    cambiandoVista(() => setAperto(quale));
-  }, []);
+  const apriAlbum = useCallback(
+    (quale: Album | null) => {
+      // Il nome del volo va alla scheda premuta **prima** della transizione, in
+      // un aggiornamento suo: React lo applica subito, e la fotografia di prima
+      // la trova già col nome. Tornando indietro resta dov'è, e la copertina
+      // rientra nella sua scheda.
+      if (quale !== null) setInVolo(quale.albumKey);
+      fuocoDopo.current =
+        quale !== null
+          ? { verso: "testata", daChi: daChi(), livello: daChiAlbum }
+          : { verso: "ritorno", livello: daChiAlbum };
+      cambiandoVista(() => {
+        if (quale !== null) esciDalServizio();
+        setAperto(quale);
+      });
+    },
+    [esciDalServizio],
+  );
 
   /**
    * Apre un artista, o chiude la sua pagina se è `null`.
@@ -1850,7 +1998,10 @@ export function App() {
     }
     setArtistaDaInRiproduzione(null);
     if (torna) setGrande(true);
-    cambiandoVista(() => setArtistaAperto(quale));
+    cambiandoVista(() => {
+      if (quale !== null) esciDalServizio();
+      setArtistaAperto(quale);
+    });
   });
 
   /**
@@ -2127,6 +2278,18 @@ export function App() {
    * grigia — il nucleo sceglie la copia quando il dispositivo tace (D1 del
    * collaudo del 18/11).
    */
+  /**
+   * Ricorda da quale contesto è partita la musica: vedi `contesti.ts`. Non
+   * durante Ascolta insieme, dove la coda è della sessione; e un ricordo perso
+   * non si dice — la musica è partita, ed è quel che conta.
+   */
+  const ricordaContesto = useStabile((contesto: ContestoAscoltato | null) => {
+    if (contesto === null || riproduzione.archivio.leggi().insieme !== null) return;
+    ipc.contestoAscoltato(contesto.tipo, contesto.chiave).catch(() => undefined);
+  });
+  /** Il contesto della pagina che si guarda, ricordato dopo che è partita. */
+  const ricordaDaQui = useStabile(() => ricordaContesto(contestoDellaPagina(pagina)));
+
   const suonaDa = useCallback(
     async (elenco: Brano[], indice: number, daUnaRiga = true) => {
       const pannello = archivioLontano.leggi();
@@ -2150,9 +2313,6 @@ export function App() {
         return;
       }
       const ids = brani.map((b) => b.id);
-      // Una riga di un altro dispositivo sui dati mobili, con «Chiedi»: il gesto
-      // aspetta il sì della finestrella invece di fallire — lo fa `ipc.suona`,
-      // come ogni comando che apre una riga (S11-4).
       await ipc.suona(ids, da);
     },
     [avvisaNonRaggiungibile],
@@ -2162,21 +2322,12 @@ export function App() {
    * Mette in coda le righe, a blocchi dei più grandi che il nucleo accetta.
    *
    * Un artista con la discografia intera supera il tetto di una chiamata
-   * (`PER_VOLTA_SCARICO`), e prima il nucleo rifiutava tutto. «Dati mobili:
-   * Chiedi» rifà il gesto dopo il sì: `fatti` sta fuori dal gesto, così il
-   * secondo giro riparte dal blocco dove si era fermato e non rimette in coda
-   * quelli già partiti.
+   * (`PER_VOLTA_SCARICO`), e prima il nucleo rifiutava tutto.
    */
   const accodaRighe = useCallback(async (ids: readonly number[]) => {
-    const blocchi = inBlocchi(ids, PER_VOLTA_SCARICO);
-    let fatti = 0;
-    await conIlSiDeiDatiMobili(async () => {
-      while (fatti < blocchi.length) {
-        const stato = await ipc.lontanoScaricaRighe(blocchi[fatti] ?? []);
-        fatti += 1;
-        archivioScarico.scrivi(stato);
-      }
-    });
+    for (const blocco of inBlocchi(ids, PER_VOLTA_SCARICO)) {
+      archivioScarico.scrivi(await ipc.lontanoScaricaRighe(blocco));
+    }
   }, []);
 
   /**
@@ -2286,6 +2437,56 @@ export function App() {
   );
 
   /**
+   * I download come Spotify, sul telefono: le raccolte con «Scarica» acceso
+   * (`scaricati.ts`). Si rileggono a ogni elenco nuovo delle playlist, perché è
+   * il nucleo a spostarle: una playlist rinominata, qui o dalla sincronia, porta
+   * «Scarica» sulla sua chiave nuova, e una cancellata lo spegne. Prima si
+   * leggevano una volta, e dopo una rinomina il tasto restava spento su una
+   * playlist che scaricava ancora. Per il resto le dice ogni tocco del tasto.
+   */
+  const [scaricate, setScaricate] = useState<ReadonlySet<string>>(NESSUNA_SCARICATA);
+  useEffect(() => {
+    if (!MOBILE) return;
+    let vivo = true;
+    // Una lettura che non riesce lascia i tasti com'erano: non è un guasto da
+    // fascia, e il primo tocco riprova.
+    ipc
+      .raccolteScaricate()
+      .then((raccolte) => {
+        if (vivo) setScaricate(insiemeDelle(raccolte));
+      })
+      .catch(() => {});
+    return () => {
+      vivo = false;
+    };
+  }, [playlist]);
+
+  /**
+   * «Scarica» su una raccolta (`TastoScarica`). Accenderlo è subito, come su
+   * Spotify; spegnerlo chiede prima, perché toglie i file scritti per lei.
+   */
+  const cambiaScarica = useStabile((tipo: TipoScaricabile, chiave: string, nome: string) => {
+    const scrivi = (accesa: boolean) =>
+      ipc
+        .raccoltaScarica(tipo, chiave, accesa)
+        .then((raccolte) => {
+          setScaricate(insiemeDelle(raccolte));
+          if (accesa) setAvviso({ testo: t("download.on.toast"), icona: "i-import" });
+        })
+        .catch(segnalaErrore);
+    if (!eScaricata(scaricate, tipo, chiave)) {
+      void scrivi(true);
+      return;
+    }
+    setConfermaScarico({
+      titolo: t("download.off.title", { nome }),
+      descrizione: t("download.off.body"),
+      conferma: t("download.off.confirm"),
+      fai: () => void scrivi(false),
+    });
+  });
+
+  /**
    * Fa partire **un** brano, da solo.
    *
    * Non è `suonaDa` con un elenco di uno: quella prende righe di libreria e qui
@@ -2309,9 +2510,11 @@ export function App() {
    * perché non è il casuale del lettore.
    */
   const suonaElenco = useCallback(
-    (elenco: Brano[], casuale: boolean) => {
+    (elenco: Brano[], casuale: boolean, contesto: ContestoAscoltato | null = null) => {
       if (elenco.length === 0) return;
-      suonaDa(casuale ? mescolato(elenco) : elenco, 0, false).catch(segnalaErrore);
+      suonaDa(casuale ? mescolato(elenco) : elenco, 0, false)
+        .then(() => ricordaContesto(contesto))
+        .catch(segnalaErrore);
     },
     [suonaDa, segnalaErrore],
   );
@@ -2336,9 +2539,8 @@ export function App() {
           if (scelte.primaSpenta !== null) await avvisaDellaRigaSpenta(scelte.primaSpenta);
           return;
         }
-        // Una riga di un altro dispositivo sui dati mobili, con «Chiedi»: il gesto
-        // aspetta il sì della finestrella (S11-4), come ogni `ipc.suona`.
         await ipc.suona(casuale ? mescolato(scelte.ids) : scelte.ids, 0);
+        ricordaContesto({ tipo: "artista", chiave: nome });
       } catch (e) {
         segnalaErrore(e);
       }
@@ -2462,6 +2664,7 @@ export function App() {
     setArtistaDaInRiproduzione(daInRiproduzione ? suo.name : null);
     fuocoDopo.current = { verso: "testata", daChi: null, livello: daChiArtista };
     cambiandoVista(() => {
+      esciDalServizio();
       setPlaylistAperta(null);
       setAperto(null);
       setArtistaAperto(suo);
@@ -2486,6 +2689,41 @@ export function App() {
    * menù lo usa al clic, quando c'è già.
    */
   const preferitoDalMenu = useRef<(brano: Brano) => Promise<void>>(async () => {});
+  /**
+   * «Condividi» di un brano, sul telefono: il testo o il file, scelti ogni
+   * volta (`condividi.ts`). Il file si spegne, con la ragione, dove non è di
+   * qui o non è tutto suo.
+   */
+  const menuCondividi = useStabile((brano: Brano) => {
+    const titolo = t("share.title");
+    setMenu({
+      x: 0,
+      y: 0,
+      testata: {
+        titolo: brano.title,
+        sottotitolo: nomeArtista(brano.artist),
+        copertina: brano.coverArtHash,
+      },
+      voci: [
+        {
+          etichetta: t("share.asText"),
+          icona: "i-text",
+          azione: () => {
+            ipc.condividiTesto(rigaDiBrano(brano), titolo).catch(segnalaErrore);
+          },
+        },
+        {
+          etichetta: t("share.asFile"),
+          icona: "i-track",
+          azione: () => {
+            ipc.condividiBrano(brano.id, titolo).catch(segnalaErrore);
+          },
+          spenta: fileCondivisibile(brano.path) ? undefined : t("share.asFile.no"),
+        },
+      ],
+    });
+  });
+
   const apriMenu = useCallback(
     (
       e: React.MouseEvent,
@@ -2501,7 +2739,7 @@ export function App() {
        * Le voci che solo chi apre sa offrire: «Togli da questa playlist», che
        * vuole la posizione della riga. Vedi `menuRigaPlaylist`.
        */
-      piu?: Pick<AzioniBrani, "togliDallaPlaylist" | "togliDallaCoda" | "sposta">,
+      piu?: Pick<AzioniBrani, "togliDallaPlaylist" | "togliDallaCoda" | "sposta" | "spegnimento">,
     ) => {
       e.preventDefault();
       // Chi apre il menù da un pannello con le sue righe (le Cartelle) passa
@@ -2588,6 +2826,7 @@ export function App() {
           // aveva aperto era una voce del menù, che non c'è più.
           fuocoDopo.current = { verso: "testata", daChi: null, livello: daChiAlbum };
           cambiandoVista(() => {
+            esciDalServizio();
             setPlaylistAperta(null);
             setAperto({
               albumKey: chiave,
@@ -2623,6 +2862,8 @@ export function App() {
         togliDallaPlaylist: piu?.togliDallaPlaylist,
         togliDallaCoda: piu?.togliDallaCoda,
         sposta: piu?.sposta,
+        spegnimento: piu?.spegnimento,
+        condividi: MOBILE ? conBrano(menuCondividi) : undefined,
       };
       // Su cosa si agisce, per la testata del foglio del telefono: il brano,
       // se è uno solo e lo si ha in mano, o quanti sono.
@@ -2666,20 +2907,38 @@ export function App() {
 
   /** Il menù di una playlist nella barra di navigazione: vedi `vociPlaylist`. */
   const menuPlaylist = useCallback(
-    (e: React.MouseEvent, p: Playlist) => {
+    (
+      e: React.MouseEvent,
+      p: Playlist,
+      /** Le voci della Libreria del telefono (Fissa, Sposta), dopo «Riproduci». */
+      aggiunte: readonly Voce[] = [],
+    ) => {
       e.preventDefault();
-      const voci = vociPlaylist(
+      const conBrani = (comando: (ids: number[]) => Promise<void>) => () => {
+        ipc
+          .playlistBrani(p.id)
+          .then((tracce) => (tracce.length > 0 ? comando(tracce.map((b) => b.id)) : undefined))
+          .catch(segnalaErrore);
+      };
+      // «Riproduci dopo» e «In coda» solo sul telefono, come le altre voci
+      // nuove dei menù: il computer, per scelta, cambia solo dove serve.
+      const conCoda = MOBILE && gestoPermesso(riproduzione.archivio.leggi().insieme, "coda");
+      const [prima, ...dopo] = vociPlaylist(
         p,
         {
+          dopo: conCoda ? conBrani(ipc.codaDopo) : undefined,
+          accoda: conCoda ? conBrani(ipc.codaAccoda) : undefined,
           suona: () => {
             ipc
               .playlistBrani(p.id)
               .then((tracce) =>
                 tracce.length > 0
-                  ? ipc.suona(
-                      tracce.map((b) => b.id),
-                      0,
-                    )
+                  ? ipc
+                      .suona(
+                        tracce.map((b) => b.id),
+                        0,
+                      )
+                      .then(() => ricordaContesto({ tipo: "playlist", chiave: String(p.id) }))
                   : undefined,
               )
               .catch(segnalaErrore);
@@ -2692,6 +2951,7 @@ export function App() {
         },
         t,
       );
+      const voci = prima === undefined ? [...aggiunte, ...dopo] : [prima, ...aggiunte, ...dopo];
       setMenu({
         x: e.clientX,
         y: e.clientY,
@@ -2701,6 +2961,8 @@ export function App() {
           sottotitolo: p.isSmart
             ? `${t("page.playlist.smart")} · ${brani_(p.tracks)}`
             : brani_(p.tracks),
+          // La copertina sua, se gliel'hanno data: senza, il menù non ne mostra.
+          copertina: p.coverArtHash ?? undefined,
         },
       });
     },
@@ -2714,6 +2976,8 @@ export function App() {
       chiave: string,
       /** Il disco, quando chi apre lo ha in mano: la testata del foglio. */
       album?: Album,
+      /** Le voci della Libreria del telefono (Fissa), in cima. */
+      aggiunte: readonly Voce[] = [],
     ) => {
       e.preventDefault();
       const conBrani = (comando: (ids: number[]) => Promise<void>) => () => {
@@ -2728,23 +2992,52 @@ export function App() {
           .then((tracce) => comando(tracce))
           .catch(segnalaErrore);
       };
-      const voci = vociAlbum(
-        {
-          radio: conBrani((ids) => {
-            const primo = ids[0];
-            return primo === undefined ? Promise.resolve() : ipc.radio(primo);
-          }),
-          dopo: conBrani(ipc.codaDopo),
-          accoda: conBrani(ipc.codaAccoda),
-          // Quel che «Sfoglia» offriva sul disco di un altro dispositivo: Casuale
-          // e Scarica qui. Il secondo solo se c'è un dispositivo da cui scaricare.
-          casuale: conRighe((righe) => suonaElenco(righe, true)),
-          scarica: chiaviCollegate ? conRighe(scaricaQui) : undefined,
-        },
-        t,
-        !gestoPermesso(riproduzione.archivio.leggi().insieme, "radio"),
-        !gestoPermesso(riproduzione.archivio.leggi().insieme, "coda"),
-      );
+      const voci = [
+        ...aggiunte,
+        ...vociAlbum(
+          {
+            radio: conBrani((ids) => {
+              const primo = ids[0];
+              return primo === undefined ? Promise.resolve() : ipc.radio(primo);
+            }),
+            dopo: conBrani(ipc.codaDopo),
+            accoda: conBrani(ipc.codaAccoda),
+            // Quel che «Sfoglia» offriva sul disco di un altro dispositivo: Casuale
+            // e Scarica qui. Il secondo solo se c'è un dispositivo da cui scaricare.
+            casuale: conRighe((righe) => suonaElenco(righe, true, { tipo: "album", chiave })),
+            scarica: chiaviCollegate ? conRighe(scaricaQui) : undefined,
+            // Le voci del menù di un disco come su Spotify, solo sul telefono: il
+            // computer, per scelta, cambia solo dove serve.
+            aggiungiAPlaylist: MOBILE
+              ? conRighe((righe) => setDaAggiungere(righe.map((b) => b.id)))
+              : undefined,
+            // Dal primo brano: `apriArtistaDelBrano` sa già l'origine, il ripiego
+            // sul nome che somiglia e la chiusura di «In riproduzione».
+            vaiAllArtista: MOBILE
+              ? conRighe(async (righe) => {
+                  if (righe[0] !== undefined) await apriArtistaDelBrano(righe[0]);
+                })
+              : undefined,
+            condividi:
+              MOBILE && album !== undefined
+                ? () => {
+                    ipc
+                      .condividiTesto(
+                        rigaDiAlbum({
+                          title: album.title,
+                          artist: album.artist,
+                        }),
+                        t("share.title"),
+                      )
+                      .catch(segnalaErrore);
+                  }
+                : undefined,
+          },
+          t,
+          !gestoPermesso(riproduzione.archivio.leggi().insieme, "radio"),
+          !gestoPermesso(riproduzione.archivio.leggi().insieme, "coda"),
+        ),
+      ];
       // In una sessione dove la coda non è concessa a questo PC, con un disco
       // non resta niente da fare: nessun menù, invece di una scatola vuota.
       if (voci.length === 0) return;
@@ -2816,11 +3109,11 @@ export function App() {
     [caricaVista, aggiornaBrani, riproduzione.ritoccaBrano],
   );
 
-  const cambiaPreferito = useCallback(
-    async (brano: Brano) => {
+  /** Il cuore di un brano a un valore: vedi `cambiaPreferito`, che lo inverte. */
+  const scriviPreferito = useCallback(
+    async (brano: Brano, valore: boolean) => {
       // Come per il voto: vedi `cambiaVoto`.
       if (!idDiLibreria(brano.id)) return;
-      const valore = !brano.liked;
       const aggiorna = (elenco: Brano[]) =>
         elenco.map((b) => (b.id === brano.id ? { ...b, liked: valore } : b));
       // Ottimistico: il cuoricino deve rispondere al dito, non al disco. Se la
@@ -2848,13 +3141,61 @@ export function App() {
         );
       } catch (e) {
         segnalaErrore(e);
-        riproduzione.ritoccaBrano(brano.id, { liked: brano.liked });
+        riproduzione.ritoccaBrano(brano.id, { liked: !valore });
         await caricaVista();
       }
     },
     [caricaVista, aggiornaBrani, riproduzione.ritoccaBrano],
   );
+  const cambiaPreferito = useCallback(
+    (brano: Brano) => scriviPreferito(brano, !brano.liked),
+    [scriviPreferito],
+  );
   preferitoDalMenu.current = cambiaPreferito;
+
+  /**
+   * Lo scorrimento a destra su una riga di brano, sul telefono: in coda, come
+   * su Spotify, e l'avviso lo dice. L'unico punto che lo decide: arriva alle
+   * righe da `ContestoScorrimento` (`collegati.tsx`), e non arriva quando la
+   * sessione di «Ascolta insieme» non lascia mettere in coda (`codaPermessa`).
+   */
+  const azioneDelloScorrimento = useStabile((brano: Brano) => {
+    ipc
+      .codaAccoda([brano.id])
+      .then(() => setAvviso({ testo: t("queue.swiped"), icona: "i-queue" }))
+      .catch(segnalaErrore);
+  });
+
+  /** Il brano di cui è aperto «Salvato in» (`parti/SalvatoIn.tsx`). */
+  const [salvando, setSalvando] = useState<Brano | null>(null);
+  /**
+   * Il cuore del computer e il «+» del telefono. Vuoto, salva in «Brani
+   * preferiti»; pieno, apre «Salvato in» — come Spotify, che dal cuore pieno
+   * non toglie: si toglie da lì, con una spunta. Il ⋮ resta un interruttore
+   * (`preferitoDalMenu`). Sul telefono l'avviso dice dov'è finito, con
+   * «Cambia».
+   */
+  const salvaBrano = useStabile((brano: Brano) => {
+    if (!idDiLibreria(brano.id)) return;
+    if (brano.liked) {
+      setSalvando(brano);
+      return;
+    }
+    void scriviPreferito(brano, true);
+    if (MOBILE) {
+      setAvviso({
+        testo: t("savedIn.added"),
+        icona: "i-heart-f",
+        azione: {
+          etichetta: t("savedIn.change"),
+          onClick: () => {
+            setAvviso(null);
+            setSalvando({ ...brano, liked: true });
+          },
+        },
+      });
+    }
+  });
 
   /**
    * La lista rada della pagina che si guarda, quando è un elenco della libreria
@@ -2869,6 +3210,8 @@ export function App() {
   const radaCorrente: ArchivioRado<Brano> | null =
     pagina.tipo === "ricerca"
       ? radaRicerca
+      : pagina.tipo === "genere"
+        ? radaGenere
       : // La pagina di un artista: la sezione «Brani» è l'elenco su cui agiscono
         // selezione e riproduzione. Le partecipazioni, sotto, hanno il loro.
         pagina.tipo === "artista"
@@ -2878,11 +3221,14 @@ export function App() {
           : pagina.tipo === "libreria" && pagina.vista === "preferiti"
             ? radaPreferiti
             : null;
+  const nomeGenereCorrente = pagina.tipo === "genere" ? pagina.genere.nome : null;
   const tipoVista = radaCorrente === null ? null : pagina.tipo === "ricerca" ? "ricerca" : vista;
   const nomeArtistaCorrente = pagina.tipo === "artista" ? pagina.artista.name : null;
   const vistaBraniCorrente: VistaBrani | null = useMemo(
     () =>
-      nomeArtistaCorrente !== null
+      nomeGenereCorrente !== null
+        ? { tipo: "genere", nome: nomeGenereCorrente }
+        : nomeArtistaCorrente !== null
         ? { tipo: "artista", nome: nomeArtistaCorrente, ordine: ordineArtista }
         : tipoVista === "ricerca"
           ? { tipo: "ricerca", query: queryPigra }
@@ -2891,15 +3237,49 @@ export function App() {
             : tipoVista === "preferiti"
               ? { tipo: "preferiti" }
               : null,
-    [nomeArtistaCorrente, ordineArtista, tipoVista, queryPigra, ordine],
+    [nomeGenereCorrente, nomeArtistaCorrente, ordineArtista, tipoVista, queryPigra, ordine],
   );
   /** Le righe della pagina, quando arrivano intere. */
-  const braniPieni: Brano[] =
+  /**
+   * Come la pagina di una playlist o di un disco mostra i suoi brani, sul
+   * telefono: l'ordine scelto con «Ordina», la frase di «Cerca nella
+   * playlist», e se si sta riordinando. Vale per una visita: cambiata la
+   * pagina riparte da capo, e tornando sulla stessa playlist non la si ritrova
+   * ordinata, filtrata o in Riordina. L'azzeramento si fa durante il disegno,
+   * quando la chiave della pagina non è più la sua: un effetto mostrerebbe per
+   * un fotogramma la pagina nuova con la vista della vecchia.
+   */
+  const [vistaPagina, setVistaPagina] = useState(() => vistaDiSerie(""));
+  const chiavePagina = chiaveDiPagina(pagina);
+  if (vistaPagina.chiave !== chiavePagina) setVistaPagina(vistaDiSerie(chiavePagina));
+  const comePagina =
+    vistaPagina.chiave === chiavePagina ? vistaPagina : vistaDiSerie(chiavePagina);
+  const cambiaVistaPagina = useStabile((cambio: Partial<Omit<VistaPagina, "chiave">>) =>
+    setVistaPagina((prima) => ({
+      ...(prima.chiave === chiavePagina ? prima : vistaDiSerie(chiavePagina)),
+      ...cambio,
+    })),
+  );
+  /** I fogli «Aggiungi» e «Modifica» della playlist aperta, sul telefono. */
+  const [aggiungendo, setAggiungendo] = useState<Playlist | null>(null);
+  const [modificando, setModificando] = useState<Playlist | null>(null);
+  const braniDellaPagina: Brano[] =
     pagina.tipo === "playlist"
       ? braniPlaylist
       : pagina.tipo === "album"
         ? braniAperto
         : NESSUN_BRANO;
+  // Sul computer le due cose non ci sono: le due liste sono quella della pagina.
+  const braniOrdinati = useMemo(
+    () => (MOBILE ? ordinaBrani(braniDellaPagina, comePagina.ordine) : braniDellaPagina),
+    [braniDellaPagina, comePagina.ordine],
+  );
+  const braniPieni = useMemo(
+    () => (MOBILE ? filtraBrani(braniOrdinati, comePagina.frase) : braniOrdinati),
+    [braniOrdinati, comePagina.frase],
+  );
+  /** L'elenco si mostra nell'ordine vero della playlist: le posizioni sono le sue. */
+  const nellOrdineVero = braniPieni === braniDellaPagina;
 
   /**
    * L'elenco che si sta guardando: quello su cui agiscono selezione e
@@ -3130,7 +3510,9 @@ export function App() {
             premuto !== undefined && ids[indice] !== premuto.id
               ? ids.indexOf(premuto.id)
               : indice;
-          return ids.length > 0 ? ipc.suona(ids, Math.max(dove, 0)) : undefined;
+          return ids.length > 0
+            ? ipc.suona(ids, Math.max(dove, 0)).then(ricordaDaQui)
+            : undefined;
         })
         .catch(segnalaErrore);
     },
@@ -3139,12 +3521,27 @@ export function App() {
   const suonaQui = useCallback(
     (indice: number) => {
       if (radaCorrente === null || vistaBraniCorrente === null) {
-        void suonaDa(braniPieni, indice).catch(segnalaErrore);
+        // Una riga trovata con «Cerca nella playlist» suona la playlist
+        // intera, nell'ordine scelto, da quella riga: come Spotify. Le righe
+        // filtrate sono gli stessi oggetti, e lo stesso brano due volte resta
+        // due righe distinte.
+        const riga = braniPieni[indice];
+        const da =
+          riga === undefined || braniOrdinati === braniPieni ? indice : braniOrdinati.indexOf(riga);
+        void suonaDa(braniOrdinati, da).then(ricordaDaQui).catch(segnalaErrore);
         return;
       }
       suonaDaUnaLista(radaCorrente, vistaBraniCorrente, indice);
     },
-    [suonaDa, braniPieni, radaCorrente, vistaBraniCorrente, segnalaErrore, suonaDaUnaLista],
+    [
+      suonaDa,
+      braniPieni,
+      braniOrdinati,
+      radaCorrente,
+      vistaBraniCorrente,
+      segnalaErrore,
+      suonaDaUnaLista,
+    ],
   );
 
   /*
@@ -3248,7 +3645,15 @@ export function App() {
   const menuRigaPlaylist = useCallback(
     (e: React.MouseEvent, elenco: number[]) => {
       const riga = (e.target as Element).closest<HTMLElement>("[data-indice]");
-      const indice = riga === null ? Number.NaN : Number(riga.dataset["indice"]);
+      const mostrato = riga === null ? Number.NaN : Number(riga.dataset["indice"]);
+      // In un ordine scelto con «Ordina», o col filtro, la riga a schermo non
+      // è alla stessa posizione nella playlist: la si ritrova per oggetto.
+      const presa = braniPieni[mostrato];
+      const indice = nellOrdineVero
+        ? mostrato
+        : presa === undefined
+          ? Number.NaN
+          : braniPlaylist.indexOf(presa);
       const brano = elenco.length === 1 ? elenco[0] : undefined;
       const suPiuRighe = elenco.some((id) => selezione.has(id)) && selezionati.length > 1;
       if (!Number.isInteger(indice) || brano === undefined || suPiuRighe) {
@@ -3260,13 +3665,16 @@ export function App() {
       const vai = (a: number) => () => spostaNellaPlaylist(indice, a, brano);
       menuSuSelezione(e, elenco, undefined, {
         togliDallaPlaylist: MOBILE ? () => togliDallaPlaylist(indice, brano) : undefined,
-        sposta: {
-          inCoda: false,
-          su: indice > 0 ? vai(indice - 1) : undefined,
-          giu: indice < braniPlaylist.length - 1 ? vai(indice + 1) : undefined,
-          // Dalla seconda riga «in cima» è «su»: una voce sola basta.
-          inCima: indice > 1 ? vai(0) : undefined,
-        },
+        // Su e giù vogliono dire qualcosa solo nell'ordine vero.
+        sposta: nellOrdineVero
+          ? {
+              inCoda: false,
+              su: indice > 0 ? vai(indice - 1) : undefined,
+              giu: indice < braniPlaylist.length - 1 ? vai(indice + 1) : undefined,
+              // Dalla seconda riga «in cima» è «su»: una voce sola basta.
+              inCima: indice > 1 ? vai(0) : undefined,
+            }
+          : undefined,
       });
     },
     [
@@ -3275,9 +3683,38 @@ export function App() {
       selezionati.length,
       togliDallaPlaylist,
       spostaNellaPlaylist,
-      braniPlaylist.length,
+      braniPlaylist,
+      braniPieni,
+      nellOrdineVero,
     ],
   );
+
+  /** «Ordina» di una playlist o di un disco, sul telefono: cambia solo la vista. */
+  const menuOrdinePagina = useStabile(() => {
+    const etichette: Record<OrdinePagina, string> = {
+      personalizzato: t("playlist.sort.custom"),
+      titolo: t("playlist.sort.title"),
+      artista: t("playlist.sort.artist"),
+      album: t("playlist.sort.album"),
+      aggiunti: t("playlist.sort.added"),
+    };
+    setMenu({
+      x: 0,
+      y: 0,
+      testata: { titolo: t("playlist.sort") },
+      voci: ORDINI_PAGINA.map((ordine) => ({
+        etichetta: etichette[ordine],
+        scelta: ordine === comePagina.ordine,
+        azione: () => cambiaVistaPagina({ ordine }),
+      })),
+    });
+  });
+
+  /** Un brano dei consigliati o del foglio «Aggiungi», nella playlist aperta. */
+  const aggiungiAllaPlaylist = useStabile(async (id: number, brano: Brano) => {
+    const { playlist: cambiata } = await ipc.playlistAggiungi(id, [brano.id]);
+    aggiornaPlaylist(cambiata);
+  });
 
   /** Il ⋮ della barra della selezione, sul telefono: il menù di tutti i scelti. */
   const menuDellaSelezione = useCallback(
@@ -3306,7 +3743,14 @@ export function App() {
         // là l'intestazione non è disegnata, quindi il campo dove atterrare non
         // esiste e il fuoco cadrebbe sul `<body>`.
         setGrande(false);
-        window.requestAnimationFrame(() => campoRicerca()?.focus());
+        // Su Esplora il campo è il suo, dentro la pagina: l'intestazione lì non
+        // ne ha (vedi la sua), e «/» non trovava dove atterrare. Cerca fuori,
+        // ed è quel che chi lo preme su quella pagina sta chiedendo.
+        const campo = () =>
+          (vista === "esplora"
+            ? document.querySelector<HTMLInputElement>("[data-cerca-esplora]")
+            : null) ?? campoRicerca();
+        window.requestAnimationFrame(() => campo()?.focus());
       },
       vaiA: (ms) => {
         ipc.vaiA(ms).catch(segnalaErrore);
@@ -3380,6 +3824,12 @@ export function App() {
           ultimaRicerca.current = "";
           return true;
         }
+        // Riordina e «Cerca nella playlist» sono un modo della pagina, come su
+        // Spotify: Indietro ne esce, e la pagina resta.
+        if (MOBILE && (comePagina.riordino || comePagina.frase !== "")) {
+          cambiaVistaPagina({ riordino: false, frase: "" });
+          return true;
+        }
         // I livelli della libreria (il disco, l'artista, la ricerca) si chiudono
         // con Escape come l'album in libreria. Sul telefono li chiude Indietro,
         // che li trova da sé nella pila prima di arrivare qui (R13-5).
@@ -3400,13 +3850,19 @@ export function App() {
         if (aperto) {
           fuocoDopo.current = { verso: "ritorno", livello: daChiAlbum };
           setAperto(null);
-          if (artistaAperto === null) tornaAllaRicerca();
+          if (artistaAperto === null && genereAperto === null) tornaAllaRicerca();
           return true;
         }
         if (artistaAperto) {
           // Dalla stessa strada del tasto della pagina: se l'ha aperta il nome di
           // «In riproduzione», Escape e Indietro tornano lì.
           apriArtista(null);
+          if (genereAperto === null) tornaAllaRicerca();
+          return true;
+        }
+        // Il genere sta sotto il disco e l'artista: si chiude dopo di loro.
+        if (genereAperto) {
+          cambiandoVista(() => setGenereAperto(null));
           tornaAllaRicerca();
           return true;
         }
@@ -3417,11 +3873,19 @@ export function App() {
           const passo = passoIndietroTelefono({
             vista,
             playlistAperta: playlistAperta !== null,
+            cartellaAperta: cartellaAperta !== null,
             dentroLaSezione,
             sezioneDaFuori: sezioneDaFuori.current,
+            rientro: rientro.current,
+            daCasa: daCasa.current,
           });
           if (passo === "playlist") {
             cambiandoVista(() => setPlaylistAperta(null));
+            tornaAllaRicerca();
+            return true;
+          }
+          if (passo === "cartella") {
+            cambiandoVista(() => setCartellaAperta(null));
             return true;
           }
           if (passo === "sezioni") {
@@ -3545,7 +4009,30 @@ export function App() {
     () => mappaPresenze(skinAttiva?.presenze),
     [skinAttiva],
   );
-  const guasto = guastoAdesso(errore ?? guastoDa(riproduzione.errore), datiMobili);
+  const guastoDelLettore = guastoDa(riproduzione.errore);
+  const guasto = guastoAdesso(errore ?? guastoDelLettore, datiMobili);
+  /*
+   * Quale volta del guasto, per la riga degli avvisi: un guasto nuovo torna in
+   * cima anche con le stesse parole. Quello della finestra è un oggetto nuovo a
+   * ogni `segnalaErrore`; quello del lettore si riconosce dal codice e dalle
+   * parole, perché lo stato del lettore si rifà a ogni passo e l'oggetto con
+   * lui — un numero nuovo a ogni secondo lo terrebbe in cima per sempre.
+   */
+  const fonteDelGuasto: unknown =
+    errore ?? (guastoDelLettore === null ? null : `${guastoDelLettore.codice}|${guastoDelLettore.testo}`);
+  const voltaDelGuasto = useRef<{ da: unknown; id: number }>({ da: null, id: 0 });
+  if (!Object.is(voltaDelGuasto.current.da, fonteDelGuasto)) {
+    voltaDelGuasto.current = { da: fonteDelGuasto, id: voltaDelGuasto.current.id + 1 };
+  }
+  const idGuasto = voltaDelGuasto.current.id;
+  // Ogni guasto che passa dalla riga resta fra gli errori di poco fa, in
+  // Attività: la riga se ne va, il guasto si ritrova.
+  const guastoDaRicordare = useRef(guasto);
+  guastoDaRicordare.current = guasto;
+  useEffect(() => {
+    const ora = guastoDaRicordare.current;
+    if (ora !== null) ricordaErrore(ora.testo, ora.dettaglio ?? null);
+  }, [idGuasto]);
   const messaggio = guasto?.testo ?? null;
   /**
    * Il guasto in fascia si può riprovare.
@@ -3675,30 +4162,20 @@ export function App() {
         setAperto(null);
         setArtistaAperto(null);
         // Da una pagina che non è una destinazione bisogna anche **uscire**:
-        // `corpo()` guarda `vista` per prima, quindi senza questa riga la
-        // playlist si accendeva nella barra e la pagina restava quella delle
-        // impostazioni. Si atterra sui Brani perché è la vista che una
-        // playlist somiglia di più, ed è quella che si ritrova chiudendola.
-        if (vista === "impostazioni" || vista === "importazioni") {
-          setVista(MOBILE ? "playlist" : "brani");
-        }
-        // Sul telefono le pagine da cui uscire sono anche Altro ed Esplora, e
-        // si atterra sulla pillola Playlist: è da lì che le playlist si
-        // aprono, ed è lì che si torna chiudendola.
-        if (MOBILE && (vista === "altro" || vista === "esplora" || vista === "cerca")) {
-          setVista("playlist");
-        }
+        // vedi `esciDalServizio`. Da Cerca no: la playlist trovata sta sopra la
+        // scheda Cerca, come un disco, e chiudendola si torna ai risultati.
+        esciDalServizio();
         setPlaylistAperta(p);
       });
     },
-    [vista],
+    [esciDalServizio],
   );
 
   /**
    * Il tocco su una scheda del telefono.
    *
-   * Su un'altra scheda: ci si va, e la si ritrova com'era — la Libreria
-   * sull'ultima pillola, Cerca sull'ultimo segmento e sull'ultima frase. Sulla
+   * Su un'altra scheda: ci si va, e la si ritrova com'era — Cerca sull'ultimo
+   * segmento e sull'ultima frase; la Libreria riparte dalla lista unica. Sulla
    * scheda in cui si è già: se sopra c'è aperto qualcosa si torna alla sua
    * prima pagina, se si è già lì si torna in cima. È il gesto di ogni app con
    * le schede in basso, e la mano lo prova prima di cercare una freccia.
@@ -3723,12 +4200,13 @@ export function App() {
   const scegliSezione = useCallback((quale: Sezione) => apriSezione(quale, false), [apriSezione]);
 
   const scegliScheda = useStabile((dove: SchedaTelefono) => {
-    const radice = radiceDellaScheda(dove, pillola.current, segmentoCerca.current);
+    const radice = radiceDellaScheda(dove, segmentoCerca.current);
     const allaRadice =
       vista === radice &&
       aperto === null &&
       artistaAperto === null &&
       playlistAperta === null &&
+      cartellaAperta === null &&
       !cercando;
     if (dove === scheda && allaRadice) {
       contenuto.current?.scrollTo({ top: 0, behavior: comeScorrere("smooth") });
@@ -3739,6 +4217,8 @@ export function App() {
       document.querySelector<HTMLInputElement>("[data-cerca]")?.focus();
       return;
     }
+    // Una cartella aperta si chiude: la Libreria riparte dalla lista unica.
+    setCartellaAperta(null);
     vaiA(radice);
     if (radice === "cerca" && ultimaRicerca.current !== "") {
       setQuery(ultimaRicerca.current);
@@ -3754,6 +4234,468 @@ export function App() {
   }, [segnalaErrore]);
   const apriGrande = useCallback(() => setGrande(true), []);
   const chiudiGrande = useCallback(() => setGrande(false), []);
+
+  /*
+   * ── la Libreria del telefono ───────────────────────────────────────────────
+   *
+   * La lista unica (`schermate/Raccolta.tsx`) disegna e raccoglie i gesti; qui
+   * c'è quel che i gesti fanno: aprire una voce, fissarla, spostare una
+   * playlist in una cartella, creare, rinominare e togliere le cartelle. Il
+   * foglio «Crea» della barra delle schede sta qui per la stessa ragione: le
+   * sue voci aprono le finestrelle di `App`.
+   */
+  const rileggiRaccolta = useCallback(() => setGiroRaccolta((n) => n + 1), []);
+  /**
+   * Una passata di sincronia ha portato playlist, cartelle di playlist o voci
+   * fissate da un altro dispositivo: l'elenco delle playlist e la raccolta si
+   * rileggono, e con loro la barra laterale del computer e la Libreria del
+   * telefono. Il resoconto arriva con `sincronia:stato` dopo ogni passata; se
+   * ne guarda uno solo per passata, dal suo `quandoMs`.
+   */
+  const passataVista = useRef<number | null>(null);
+  useAscolto<StatoSincronia>("sincronia:stato", ({ resoconto }) => {
+    if (resoconto === null || resoconto.quandoMs === passataVista.current) return;
+    passataVista.current = resoconto.quandoMs;
+    const c = resoconto.cambiamenti;
+    if (c.playlist + c.playlist_tolte + (c.raccolta ?? 0) === 0) return;
+    void ricaricaPlaylist();
+    rileggiRaccolta();
+  });
+  /**
+   * Sul computer, le cartelle e le voci fissate della barra laterale: si
+   * rileggono quando cambiano le playlist (anche per la sincronia) e dopo ogni
+   * gesto sulla raccolta. Sul telefono le legge la Libreria, intera.
+   */
+  const [raccoltaBarra, setRaccoltaBarra] = useState<
+    Pick<RaccoltaLibreria, "cartelle" | "fissati"> | undefined
+  >(undefined);
+  useEffect(() => {
+    if (MOBILE) return;
+    let annullato = false;
+    ipc
+      .raccoltaFissati()
+      .then((letta) => {
+        if (!annullato) setRaccoltaBarra(letta);
+      })
+      .catch(segnalaErrore);
+    return () => {
+      annullato = true;
+    };
+  }, [playlist, giroRaccolta, segnalaErrore]);
+  const fissaVoce = useStabile((voce: VoceRaccolta, fissare: boolean) => {
+    const { tipo, chiave } = fissatoDi(voce);
+    (fissare ? ipc.raccoltaFissa(tipo, chiave) : ipc.raccoltaSfissa(tipo, chiave))
+      .then(rileggiRaccolta)
+      .catch(segnalaErrore);
+  });
+  /** Chiede il nome di una cartella nuova; `poi` ci mette dentro qualcosa. */
+  const nuovaCartella = useStabile(
+    (poi?: (cartella: CartellaDiPlaylist) => Promise<unknown>, portaLaLibreria = false) => {
+      setChiediNome({
+        titolo: t("dialog.newFolder"),
+        conferma: t("addTo.create"),
+        fai: (nome) =>
+          ipc.playlistCartellaCrea(nome).then(async (cartella) => {
+            if (poi !== undefined) {
+              await poi(cartella);
+              await ricaricaPlaylist();
+            }
+            rileggiRaccolta();
+            // Creata da «Crea» fuori dalla Libreria: la si va a vedere.
+            if (portaLaLibreria) {
+              setCartellaAperta(null);
+              vaiA("raccolta");
+            }
+          }),
+      });
+    },
+  );
+  const spostaInCartella = useStabile((p: Playlist, cartella: string | null) => {
+    ipc
+      .playlistInCartella(p.id, cartella)
+      .then(() => ricaricaPlaylist())
+      .catch(segnalaErrore);
+  });
+  /** Il foglio «Sposta nella cartella»: le cartelle, la radice, e una nuova. */
+  const menuSposta = useStabile(
+    (x: number, y: number, p: Playlist, cartelle: readonly CartellaDiPlaylist[]) => {
+      const voci: Voce[] = cartelle.map((c) => ({
+        etichetta: c.nome,
+        icona: "i-folder",
+        scelta: p.cartella === c.chiave,
+        azione: () => spostaInCartella(p, c.chiave),
+      }));
+      if (p.cartella !== null) {
+        voci.push({
+          etichetta: t("library.folder.none"),
+          icona: "i-libreria",
+          azione: () => spostaInCartella(p, null),
+        });
+      }
+      voci.push({
+        etichetta: t("library.folder.new"),
+        icona: "i-plus",
+        azione: () => nuovaCartella((c) => ipc.playlistInCartella(p.id, c.chiave)),
+      });
+      setMenu({ x, y, voci, testata: { titolo: t("library.moveToFolder"), sottotitolo: p.name } });
+    },
+  );
+  const rinominaCartella = useStabile((c: CartellaDiPlaylist) => {
+    setChiediNome({
+      titolo: t("dialog.renameFolder"),
+      conferma: t("dialog.rename"),
+      iniziale: c.nome,
+      fai: (nome) =>
+        ipc.playlistCartellaRinomina(c.chiave, nome).then((rinominata) => {
+          setCartellaAperta((aperta) =>
+            aperta?.chiave === rinominata.chiave
+              ? { chiave: rinominata.chiave, nome: rinominata.nome }
+              : aperta,
+          );
+          rileggiRaccolta();
+        }),
+    });
+  });
+  // Senza domanda: le playlist dentro tornano alla radice, non se ne perde
+  // nessuna. La fascia dice cos'è successo.
+  const cancellaCartella = useStabile((c: CartellaDiPlaylist) => {
+    ipc
+      .playlistCartellaCancella(c.chiave)
+      .then(async () => {
+        setCartellaAperta((aperta) => (aperta?.chiave === c.chiave ? null : aperta));
+        await ricaricaPlaylist();
+        rileggiRaccolta();
+        setNotizia(t("library.folder.deleted", { nome: c.nome }));
+      })
+      .catch(segnalaErrore);
+  });
+  const apriVoceRaccolta = useStabile((voce: VoceRaccolta) => {
+        switch (voce.tipo) {
+          case "preferiti":
+            vaiA("preferiti");
+            return;
+          case "playlist":
+            apriPlaylist(voce.playlist);
+            return;
+          case "cartella":
+            setCartellaAperta({ chiave: voce.cartella.chiave, nome: voce.cartella.nome });
+            contenuto.current?.scrollTo({ top: 0 });
+            return;
+          case "album":
+            apriAlbum(voce.album);
+            return;
+          case "artista":
+            apriArtista(voce.artista);
+            return;
+        }
+  });
+  /** «Fissa» e «Sposta nella cartella» di una playlist, dopo «Riproduci». */
+  const vociDiRaccoltaPlaylist = useStabile(
+    (
+      p: Playlist,
+      fissata: boolean,
+      cartelle: readonly CartellaDiPlaylist[],
+      x: number,
+      y: number,
+    ): Voce[] => [
+      {
+        etichetta: fissata ? t("library.unpin") : t("library.pin"),
+        icona: "i-mark",
+        azione: () => fissaVoce({ tipo: "playlist", playlist: p }, !fissata),
+      },
+      {
+        etichetta: t("library.moveToFolder"),
+        icona: "i-folder",
+        azione: () => menuSposta(x, y, p, cartelle),
+      },
+    ],
+  );
+  /**
+   * Il ⋮ della pagina di una playlist, sul telefono: lo stesso della Libreria,
+   * che sa già se è fissata e quali cartelle ci sono. Qui lo si chiede al
+   * nucleo, con una lettura piccola (`raccolta_fissati`).
+   */
+  const menuPlaylistDellaPagina = useStabile((e: React.MouseEvent, p: Playlist) => {
+    e.preventDefault();
+    const x = e.clientX;
+    const y = e.clientY;
+    ipc
+      .raccoltaFissati()
+      .then(({ fissati, cartelle }) => {
+        const fissata = eFissata(fissati, { tipo: "playlist", playlist: p });
+        menuPlaylist(e, p, vociDiRaccoltaPlaylist(p, fissata, cartelle, x, y));
+      })
+      .catch(segnalaErrore);
+  });
+  /**
+   * Il ⋮ di una cartella di playlist: nella Libreria del telefono, con «Apri»
+   * in testa, e nella barra laterale del computer, dove la cartella si apre
+   * col clic.
+   */
+  const menuCartella = useStabile(
+    (x: number, y: number, c: CartellaDiPlaylist, fissata: boolean, apri?: Voce) => {
+      setMenu({
+        x,
+        y,
+        voci: [
+          ...(apri === undefined ? [] : [apri]),
+          {
+            etichetta: fissata ? t("library.unpin") : t("library.pin"),
+            icona: "i-mark",
+            azione: () => fissaVoce({ tipo: "cartella", cartella: c }, !fissata),
+          },
+          { etichetta: t("menu.rename"), icona: "i-text", azione: () => rinominaCartella(c) },
+          {
+            etichetta: t("library.folder.delete"),
+            icona: "i-trash",
+            azione: () => cancellaCartella(c),
+          },
+        ],
+        testata: {
+          titolo: c.nome,
+          sottotitolo: t("library.folder.count", { n: c.playlist }),
+        },
+      });
+    },
+  );
+  /** Il menù di una playlist nella barra laterale del computer, con Fissa e Sposta. */
+  const menuPlaylistDellaBarra = useStabile((e: React.MouseEvent, p: Playlist) => {
+    if (raccoltaBarra === undefined) {
+      menuPlaylist(e, p);
+      return;
+    }
+    const fissata = eFissata(raccoltaBarra.fissati, { tipo: "playlist", playlist: p });
+    menuPlaylist(
+      e,
+      p,
+      vociDiRaccoltaPlaylist(p, fissata, raccoltaBarra.cartelle, e.clientX, e.clientY),
+    );
+  });
+  const menuCartellaDellaBarra = useStabile(
+    (e: React.MouseEvent, c: CartellaDiPlaylist, fissata: boolean) => {
+      e.preventDefault();
+      menuCartella(e.clientX, e.clientY, c, fissata);
+    },
+  );
+  const maniDellaRaccolta: ManiDellaRaccolta = useMemo(
+    () => ({
+      onApri: apriVoceRaccolta,
+      onMenu: (e, voce, fissata, cartelle) => {
+        e.preventDefault();
+        const x = e.clientX;
+        const y = e.clientY;
+        const fissa: Voce = {
+          etichetta: fissata ? t("library.unpin") : t("library.pin"),
+          icona: "i-mark",
+          azione: () => fissaVoce(voce, !fissata),
+        };
+        const apri: Voce = {
+          etichetta: t("menu.open"),
+          icona: "i-chev-r",
+          azione: () => apriVoceRaccolta(voce),
+        };
+        switch (voce.tipo) {
+          case "playlist":
+            menuPlaylist(e, voce.playlist, vociDiRaccoltaPlaylist(voce.playlist, fissata, cartelle, x, y));
+            return;
+          case "album":
+            menuAlbum(e, voce.album.albumKey, voce.album, [fissa]);
+            return;
+          case "artista":
+            setMenu({
+              x,
+              y,
+              voci: [apri, fissa],
+              testata: { titolo: nomeArtista(voce.artista.name) },
+            });
+            return;
+          case "preferiti":
+            setMenu({ x, y, voci: [apri, fissa], testata: { titolo: t("nav.favorites") } });
+            return;
+          case "cartella":
+            menuCartella(x, y, voce.cartella, fissata, apri);
+            return;
+        }
+      },
+      onFissa: fissaVoce,
+    }),
+    [
+      apriVoceRaccolta,
+      menuPlaylist,
+      menuAlbum,
+      menuSposta,
+      fissaVoce,
+      rinominaCartella,
+      cancellaCartella,
+      setMenu,
+    ],
+  );
+  /**
+   * Quel che fanno i risultati a gruppi del telefono. Ogni tocco ricorda la
+   * ricerca; un disco o un artista si aprono sopra la scheda Cerca col campo
+   * svuotato, e Indietro rimette la frase (`ultimaRicerca`).
+   */
+  const maniDeiRisultati: ManiDeiRisultati = useMemo(
+    () => ({
+      onArtista: (trovato) => {
+        ricordaRicerca();
+        ipc
+          .artista(trovato.nome, origineIpc)
+          .then(({ artista }) => {
+            if (artista === null) return;
+            setQuery("");
+            apriArtista(artista);
+          })
+          .catch(segnalaErrore);
+      },
+      onAlbum: (album) => {
+        ricordaRicerca();
+        setQuery("");
+        apriAlbum(album);
+      },
+      onPlaylist: (p) => {
+        ricordaRicerca();
+        apriPlaylist(p);
+      },
+      onBrano: (brani, indice) => {
+        ricordaRicerca();
+        void suonaDa([...brani], indice).catch(segnalaErrore);
+      },
+    }),
+    [ricordaRicerca, origineIpc, segnalaErrore, apriArtista, apriAlbum, apriPlaylist, suonaDa],
+  );
+
+  /**
+   * Apre la pagina di un genere: dal suo riquadro, che lo ha intero, o dal suo
+   * nome (la griglia dei recenti), cercandolo fra i generi della libreria —
+   * col filtro che c'è, e con le grafie che il nucleo ha già messo insieme.
+   */
+  const apriGenere = useStabile((quale: Genere | string) => {
+    void (async () => {
+      const genere =
+        typeof quale !== "string"
+          ? quale
+          : (await ipc.generiDellaLibreria(origineIpc)).find(
+              (uno) => piega(uno.nome) === piega(quale),
+            );
+      if (genere === undefined) {
+        setNotizia(t("genre.none"));
+        return;
+      }
+      setQuery("");
+      cambiandoVista(() => {
+        setAperto(null);
+        setArtistaAperto(null);
+        setPlaylistAperta(null);
+        setGenereAperto(genere);
+      });
+      contenuto.current?.scrollTo({ top: 0 });
+    })().catch(segnalaErrore);
+  });
+  /** «Riproduci» e «Casuale» di un genere: tutti i suoi brani, dal nucleo. */
+  const suonaIlGenere = useStabile((nome: string, casuale: boolean) => {
+    ipc
+      .vistaBraniId({ tipo: "genere", nome }, origineIpc)
+      .then((ids) =>
+        ids.length > 0
+          ? ipc.suona(casuale ? mescolato(ids) : ids, 0).then(ricordaDaQui)
+          : undefined,
+      )
+      .catch(segnalaErrore);
+  });
+
+  /**
+   * Il tocco su una tessera della griglia dei recenti: apre il contesto. Un
+   * disco si apre come da «Vai all'album», con i brani letti al momento — la
+   * tessera sa titolo e copertina, non l'anno e quanti brani ha.
+   */
+  const apriContesto = useStabile((contesto: Contesto) => {
+    void (async () => {
+      switch (contesto.tipo) {
+        case "album": {
+          const tracce = await ipc.braniAlbum(contesto.chiave);
+          const primo = tracce[0];
+          apriAlbum({
+            albumKey: contesto.chiave,
+            title: contesto.titolo ?? primo?.album ?? "",
+            artist: contesto.sottotitolo ?? primo?.artist ?? "",
+            year: primo?.year ?? null,
+            genre: null,
+            totalTracks: tracce.length,
+            coverArtHash: contesto.copertina ?? primo?.coverArtHash ?? null,
+          });
+          return;
+        }
+        case "playlist": {
+          // A freddo, da una scorciatoia, l'elenco può non esserci ancora.
+          const p =
+            playlist.find((una) => String(una.id) === contesto.chiave) ??
+            (await ipc.raccoltaVoci()).playlist.find((una) => String(una.id) === contesto.chiave);
+          // Una scorciatoia fissata può sopravvivere alla sua playlist.
+          if (p !== undefined) apriPlaylist(p);
+          else scegliScheda("libreria");
+          return;
+        }
+        case "artista": {
+          const { artista } = await ipc.artista(contesto.chiave, origineIpc);
+          if (artista !== null) apriArtista(artista);
+          else scegliScheda("libreria");
+          return;
+        }
+        // Viste della Libreria: aperte da qui restano nella Home (`daCasa`).
+        case "preferiti":
+          daCasa.current = vista === "home";
+          vaiA("preferiti");
+          return;
+        case "cartella":
+          daCasa.current = vista === "home";
+          vaiA("cartelle");
+          return;
+        case "genere":
+          apriGenere(contesto.chiave);
+          return;
+      }
+    })().catch(segnalaErrore);
+  });
+
+  /**
+   * Una scorciatoia dell'icona del telefono: «Cerca», o una playlist o un
+   * artista ascoltati di recente. Vedi `scorciatoie.ts`.
+   */
+  const prendiLaScorciatoia = useStabile(() => {
+    ipc
+      .telefonoScorciatoiaInAttesa()
+      .then((voce) => {
+        const dove = voce === null ? null : doveApre(voce);
+        if (dove === null) return;
+        if (dove.tipo === "cerca") scegliScheda("cerca");
+        else apriContesto(dove.contesto);
+      })
+      .catch(segnalaErrore);
+  });
+  useAscolto<number>("telefono:apri", prendiLaScorciatoia, MOBILE, prendiLaScorciatoia);
+
+  /** Il foglio «Crea» della barra delle schede. */
+  const menuCrea = useStabile(() => {
+    setMenu({
+      x: 0,
+      y: 0,
+      testata: { titolo: t("nav.create") },
+      voci: [
+        { etichetta: t("playlist.new"), icona: "i-list", azione: nuovaPlaylist },
+        { etichetta: t("playlist.newSmart"), icona: "i-wand", azione: nuovaSmart },
+        {
+          etichetta: t("create.folder"),
+          icona: "i-folder",
+          azione: () => nuovaCartella(undefined, true),
+        },
+        // Un extra di Rymembra: sul telefono stava in testa all'elenco delle
+        // playlist, che adesso è la lista unica.
+        { etichetta: t("playlist.importFile"), icona: "i-import", azione: importaFile },
+        { etichetta: t("together.title"), icona: "i-insieme", azione: apriFinestra },
+      ],
+    });
+  });
   /**
    * Il menù di una riga della coda — il ⋮ del telefono, il tasto destro del
    * computer: il menù del brano, più «Togli dalla coda», che è quel che la ×
@@ -3791,14 +4733,63 @@ export function App() {
     [apriMenu, segnalaErrore, riproduzione.archivio],
   );
   /** Il ⋮ di «In riproduzione» sul telefono: il menu del brano che suona. */
+  /**
+   * Il timer di spegnimento del telefono, dal ⋮ di «In riproduzione»: le
+   * durate di Spotify e la fine del brano, in un foglio, e «Spegni il timer»
+   * quando corre. In sessione di «Ascolta insieme» non c'è (`gestoPermesso`):
+   * il foglio lo dice invece di offrire voci che il nucleo rifiuterebbe.
+   */
+  const menuSpegnimento = useStabile(() => {
+    const { spegnimentoMs, insieme } = riproduzione.archivio.leggi();
+    const imposta = (minuti: number) => () => {
+      ipc.spegnimento(minuti).catch(segnalaErrore);
+    };
+    const voci: Voce[] = gestoPermesso(insieme, "timer")
+      ? [
+          ...DURATE_FOGLIO.map((n) => ({
+            etichetta: t("settings.sleep.minutes", { n }),
+            azione: imposta(n),
+          })),
+          {
+            etichetta: t("settings.sleep.endOfTrack"),
+            scelta: spegnimentoMs === 0,
+            azione: imposta(FINE_DEL_BRANO),
+          },
+          ...(spegnimentoMs === null
+            ? []
+            : [{ etichetta: t("sleep.turnOff"), icona: "i-x" as const, azione: imposta(0) }]),
+        ]
+      : [
+          {
+            etichetta: t("settings.sleep.title"),
+            azione: () => undefined,
+            spenta: t("together.sleep.off"),
+          },
+        ];
+    setMenu({
+      x: 0,
+      y: 0,
+      testata: {
+        titolo: t("settings.sleep.title"),
+        sottotitolo:
+          spegnimentoMs === null
+            ? undefined
+            : spegnimentoMs === 0
+              ? t("settings.sleep.atEnd")
+              : t("settings.sleep.left", { tempo: durata(spegnimentoMs) }),
+      },
+      voci,
+    });
+  });
   const menuDelBranoGrande = useCallback(
-    (e: React.MouseEvent, brano: Brano) => apriMenu(e, [brano.id], brano),
-    [apriMenu],
+    (e: React.MouseEvent, brano: Brano) =>
+      apriMenu(e, [brano.id], brano, MOBILE ? { spegnimento: menuSpegnimento } : undefined),
+    [apriMenu, menuSpegnimento],
   );
   // Il cuore e le stelle dei widget: `cambiaPreferito` e `cambiaVoto` cambiano
   // identità con la vista (passano da `caricaVista`), e il lettore non deve
   // ridisegnarsi per essere passati da Album a Brani.
-  const preferitoDelLettore = useStabile(cambiaPreferito);
+  const preferitoDelLettore = useStabile(salvaBrano);
   const votoDelLettore = useStabile(cambiaVoto);
   const selezioneRiproduci = useCallback(() => {
     // `selezionati` è già nell'ordine della vista, anche per le righe che
@@ -3835,6 +4826,17 @@ export function App() {
    * volume. Vedi «Lo stato del motore non passa dal contesto» in
    * `Impaginazione.tsx`.
    */
+  /** La voce «Attività» in fondo alla barra laterale del computer. */
+  const voceAttivita = useCallback(
+    (stretta: boolean) => (
+      <VoceAttivita
+        stretta={stretta}
+        onApri={() => setAttivitaAperta(true)}
+        onErrore={segnalaErrore}
+      />
+    ),
+    [segnalaErrore],
+  );
   const contesto: ContestoScafale = useMemo(
     () => ({
       vista,
@@ -3849,11 +4851,14 @@ export function App() {
       tuttiSelezionati: selezionati.length === elencoCorrente.totale,
       onVista: vaiA,
       onPlaylist: apriPlaylist,
-      onMenuPlaylist: menuPlaylist,
+      onMenuPlaylist: MOBILE ? menuPlaylist : menuPlaylistDellaBarra,
+      raccoltaBarra,
+      onMenuCartella: menuCartellaDellaBarra,
       onNuovaPlaylist: nuovaPlaylist,
       onNuovaSmart: nuovaSmart,
       onImportaFile: importaFile,
       onDona: dona,
+      attivita: voceAttivita,
       onColonna: colonnaAMano,
       onCoda: setCodaAperta,
       onGrande: apriGrande,
@@ -3869,6 +4874,7 @@ export function App() {
       onSelezioneMenu: menuDellaSelezione,
       scheda,
       onScheda: scegliScheda,
+      onCrea: menuCrea,
       origine,
       onDispositivo: apriDispositivo,
       onArtista: apriArtistaDalNome,
@@ -3881,6 +4887,7 @@ export function App() {
       artistaAperto,
       conteggi,
       playlist,
+      raccoltaBarra,
       colonnaAperta,
       codaAperta,
       grande,
@@ -3893,6 +4900,7 @@ export function App() {
       nuovaSmart,
       importaFile,
       dona,
+      voceAttivita,
       colonnaAMano,
       setCodaAperta,
       apriGrande,
@@ -3908,6 +4916,7 @@ export function App() {
       menuDellaSelezione,
       scheda,
       scegliScheda,
+      menuCrea,
       origine,
       apriDispositivo,
       apriArtistaDalNome,
@@ -3929,6 +4938,10 @@ export function App() {
    */
   const testaTelefono = () => {
     const torna = () => void indietro();
+    // Il segno di Rymembra delle tre pagine di partenza: apre il pannello.
+    const pannello = (
+      <TastoPannello onApri={() => setPannelloAperto(true)} onErrore={segnalaErrore} />
+    );
     const cerca = (
       <TastoBarra
         icona="i-search"
@@ -3942,6 +4955,8 @@ export function App() {
       case "esplora":
         return (
           <BarraCerca
+            inizio={pannello}
+            onInvio={ricordaRicerca}
             query={query}
             onQuery={(testo) => {
               // Svuotato a mano: tornando su Cerca il campo resta vuoto.
@@ -3971,13 +4986,36 @@ export function App() {
         );
       case "home":
         return (
-          <BarraAlta grande {...testaDellaHome} azioni={cerca} />
+          <BarraAlta grande {...testaDellaHome} inizio={pannello} azioni={cerca} />
         );
-      case "libreria":
+      case "libreria": {
+        // La lista unica: il segno del pannello, «Crea», e il filtro per
+        // dispositivo. Dentro una cartella, il suo nome e la freccia.
+        if (pagina.vista === "raccolta") {
+          return (
+            <BarraAlta
+              grande
+              inizio={cartellaAperta === null ? pannello : undefined}
+              indietro={cartellaAperta === null ? undefined : torna}
+              titolo={cartellaAperta?.nome ?? t("nav.library")}
+              azioni={
+                <TastoBarra icona="i-plus" etichetta={t("nav.create")} onClick={menuCrea} />
+              }
+              sotto={<PilloleOrigine origine={origine} onOrigine={setOrigine} />}
+            />
+          );
+        }
+        // Le viste che si aprono dalla lista unica: la freccia ci torna.
+        const testa = testaLibreria({
+          vista: pagina.vista,
+          numeri: numeriDelFiltro,
+          cartelle: avvio?.cartelle.length ?? 0,
+        });
         return (
           <BarraAlta
-            grande
-            titolo={t("nav.library")}
+            indietro={torna}
+            titolo={testa.titolo}
+            sottotitolo={testa.sottotitolo}
             azioni={
               <>
                 {pagina.vista === "brani" && (
@@ -3991,20 +5029,27 @@ export function App() {
               </>
             }
             sotto={
-              <>
-                <PilloleLibreria vista={pagina.vista} onVista={vaiA} />
-                {/* Il filtro per dispositivo, solo sulle viste che ne dipendono: le
-                    playlist nominano le loro righe una per una, e le cartelle sono di
-                    questa macchina. */}
-                {eFiltrabile(pagina.vista) && (
-                  <PilloleOrigine origine={origine} onOrigine={setOrigine} />
-                )}
-              </>
+              /* Il filtro per dispositivo, solo sulle viste che ne dipendono: le
+                 playlist nominano le loro righe una per una, e le cartelle sono di
+                 questa macchina. */
+              eFiltrabile(pagina.vista) ? (
+                <PilloleOrigine origine={origine} onOrigine={setOrigine} />
+              ) : undefined
             }
           />
         );
-      case "altro":
-        return <BarraAlta grande titolo={t("nav.more")} />;
+      }
+      case "cronologia":
+        return <BarraAlta indietro={torna} titolo={t("more.recents")} />;
+      case "genere":
+        return (
+          <BarraAlta
+            indietro={torna}
+            ritirato
+            titolo={pagina.genere.nome}
+            sottotitolo={brani_(pagina.genere.brani)}
+          />
+        );
       case "impostazioni":
         // Dentro una sezione la barra dice quale, e la freccia torna
         // all'elenco (`passoIndietroTelefono`, «sezioni»).
@@ -4041,7 +5086,9 @@ export function App() {
               <TastoBarra
                 icona="i-dots-v"
                 etichetta={t("row.more", { titolo: pagina.playlist.name })}
-                onClick={(e) => menuPlaylist(e, pagina.playlist)}
+                onClick={(e) =>
+                  MOBILE ? menuPlaylistDellaPagina(e, pagina.playlist) : menuPlaylist(e, pagina.playlist)
+                }
               />
             }
           />
@@ -4169,6 +5216,19 @@ export function App() {
               ? ` · ${durata(pagina.playlist.durationMs)}`
               : ""
           }`}
+          // La copertina che le hanno dato, se c'è: senza, nessuna — un
+          // mosaico di copertine di altri non è l'immagine della playlist.
+          copertina={
+            pagina.playlist.coverArtHash !== null ? (
+              <Copertina
+                hash={pagina.playlist.coverArtHash}
+                titolo={pagina.playlist.name}
+                classe="hero-art"
+                piena
+                accanto
+              />
+            ) : undefined
+          }
           query={query}
           onQuery={setQuery}
           azioni={
@@ -4176,7 +5236,7 @@ export function App() {
               type="button"
               className="pillola btn-accent"
               disabled={braniPlaylist.length === 0 || !riproduzione.disponibile}
-              onClick={() => void suonaDa(braniPlaylist, 0, false).catch(segnalaErrore)}
+              onClick={() => suonaElenco(braniPlaylist, false, contestoDellaPagina(pagina))}
             >
               <Icona nome="i-play" dim={14} />
               {t("action.play")}
@@ -4193,7 +5253,8 @@ export function App() {
           sottotitolo={`${nomeArtista(pagina.album.artist)}${pagina.album.year ? ` · ${pagina.album.year}` : ""} · ${brani_(
             pagina.album.totalTracks,
           )}${pagina.album.genre ? ` · ${pagina.album.genre}` : ""}`}
-          /* L'unica pagina che ha un'immagine sua, e per questo la porta:
+          /* Una delle due pagine con un'immagine sua (l'altra è la playlist
+             che ne ha avuta una), e per questo la porta:
              «Album» senza la copertina è un titolo, con la copertina è un
              disco. Piena, non miniatura — a novantasei pixel su uno schermo a
              150% la miniatura da 160 è già al limite. */
@@ -4234,7 +5295,7 @@ export function App() {
                 type="button"
                 className="pillola btn-accent"
                 disabled={braniAperto.length === 0 || !riproduzione.disponibile}
-                onClick={() => void suonaDa(braniAperto, 0, false).catch(segnalaErrore)}
+                onClick={() => suonaElenco(braniAperto, false, contestoDellaPagina(pagina))}
               >
                 <Icona nome="i-play" dim={14} />
                 {t("action.play")}
@@ -4245,7 +5306,7 @@ export function App() {
                 type="button"
                 className="pillola btn-ghost"
                 disabled={braniAperto.length === 0 || !riproduzione.disponibile}
-                onClick={() => suonaElenco(braniAperto, true)}
+                onClick={() => suonaElenco(braniAperto, true, contestoDellaPagina(pagina))}
               >
                 <Icona nome="i-shuffle" dim={14} />
                 {t("action.shuffle")}
@@ -4339,7 +5400,9 @@ export function App() {
     }
     // Le due pagine del solo telefono: sul computer non ci si arriva, e la
     // testata del telefono le ha già prese sopra.
-    if (pagina.tipo === "altro" || pagina.tipo === "cerca") return null;
+    if (pagina.tipo === "cronologia" || pagina.tipo === "cerca" || pagina.tipo === "genere") {
+      return null;
+    }
     return (
       <Intestazione
         {...testaLibreria({
@@ -4443,34 +5506,22 @@ export function App() {
       );
     }
 
-    // Le due pagine del solo telefono che non guardano la libreria: ci sono
-    // anche con la libreria vuota, come le Impostazioni.
-    if (pagina.tipo === "altro") {
-      return (
-        <Altro
-          onInsieme={apriFinestra}
-          onImportazioni={() => vaiA("importazioni")}
-          onIncollaLink={() => setImportandoLink(true)}
-          onCartelle={() => {
-            apriSezione("cartelle", true);
-          }}
-          onImpostazioni={() => {
-            vaiA("impostazioni");
-            setDentroLaSezione(false);
-            sezioneDaFuori.current = false;
-          }}
-          onDona={dona}
-          onDispositivo={apriDispositivo}
-          onCollega={() => apriSezione("dispositivi", true)}
-        />
-      );
+    // «Recenti», dal pannello del telefono: gli ascolti, anche con la
+    // libreria vuota, come le Impostazioni.
+    if (pagina.tipo === "cronologia") {
+      return <Cronologia onErrore={segnalaErrore} />;
     }
+    // La scheda Cerca col campo vuoto: le ricerche recenti e i generi.
     if (pagina.tipo === "cerca") {
       return (
-        <StatoVuoto
-          icona="i-search"
-          titolo={t("search.landing.title")}
-          testo={t("search.landing.body")}
+        <ArrivoCerca
+          recenti={ricerche}
+          onCerca={setQuery}
+          onDimentica={(frase) => scriviRicerche(dimentica(ricerche, frase))}
+          onSvuota={() => scriviRicerche([])}
+          origine={origineIpc}
+          onGenere={apriGenere}
+          onErrore={segnalaErrore}
         />
       );
     }
@@ -4502,6 +5553,68 @@ export function App() {
       );
     }
 
+    // La ricerca del telefono: i chip, il risultato principale e i gruppi
+    // (`schermate/CercaTelefono.tsx`). Il chip Brani è l'elenco di sempre.
+    if (MOBILE && pagina.tipo === "ricerca") {
+      return (
+        <RisultatiTelefono
+          query={queryPigra}
+          origine={origineIpc}
+          scheda={schedaRisultati}
+          onScheda={setSchedaRisultati}
+          mani={maniDeiRisultati}
+          onErrore={segnalaErrore}
+          elencoBrani={
+            contandoRisultati ? (
+              <ElencoFinto />
+            ) : risultatiAdesso === 0 ? (
+              <StatoVuoto
+                icona="i-search"
+                titolo={t("empty.search.title")}
+                testo={t("empty.search.body")}
+              />
+            ) : (
+              <ElencoBraniCollegato
+                key="cerca"
+                rada={radaRicerca}
+                scorrevole={contenuto}
+                suonabile={riproduzione.disponibile}
+                selezione={selezione}
+                onSuona={(indice) => {
+                  ricordaRicerca();
+                  suonaQui(indice);
+                }}
+                onPreferito={salvaBrano}
+                onVoto={cambiaVoto}
+                onMenu={menuSuSelezione}
+                onSeleziona={seleziona}
+                onAlternaSelezione={alternaSelezione}
+                inSelezione={selezionati.length > 0}
+                onSelezionaTutto={selezionaTutto}
+              />
+            )
+          }
+          braniInCima={(brani) => (
+            // I primi brani dei gruppi: si suonano e hanno il menu, ma non si
+            // selezionano — la selezione è dell'elenco intero, dietro il chip.
+            <ElencoBraniCollegato
+              key="cerca-in-cima"
+              righe={brani}
+              scorrevole={contenuto}
+              suonabile={riproduzione.disponibile}
+              selezione={selezione}
+              onSuona={(indice) => maniDeiRisultati.onBrano(brani, indice)}
+              onPreferito={salvaBrano}
+              onVoto={cambiaVoto}
+              onMenu={menuSuSelezione}
+              onSeleziona={() => undefined}
+              onAlternaSelezione={() => undefined}
+            />
+          )}
+        />
+      );
+    }
+
     if (pagina.tipo === "ricerca") {
       // I segnaposto finché non si sa quanti sono: fra un tasto premuto e la
       // richiesta c'è il ritardo dei 140 ms, e il conteggio è una chiamata sua.
@@ -4523,7 +5636,7 @@ export function App() {
             suonabile={riproduzione.disponibile}
             selezione={selezione}
             onSuona={suonaQui}
-            onPreferito={cambiaPreferito}
+            onPreferito={salvaBrano}
             onVoto={cambiaVoto}
             onMenu={menuSuSelezione}
             onSeleziona={seleziona}
@@ -4538,7 +5651,8 @@ export function App() {
     if (
       pagina.tipo === "playlist" &&
       playlistCaricata === pagina.playlist.id &&
-      braniPlaylist.length === 0
+      braniPlaylist.length === 0 &&
+      !(MOBILE && !pagina.playlist.isSmart)
     ) {
       // Una playlist vuota mostrava l'intestazione di colonna dell'elenco e
       // sotto niente, cioè una tabella senza righe che sembra non caricata.
@@ -4558,8 +5672,25 @@ export function App() {
     }
 
     if (pagina.tipo === "playlist") {
+      const aMano = !pagina.playlist.isSmart;
+      const vuota = playlistCaricata === pagina.playlist.id && braniPlaylist.length === 0;
+      const riordinando = MOBILE && aMano && comePagina.riordino;
+      // Riordinare e togliere vogliono le posizioni vere: con un ordine scelto
+      // o col filtro le righe a schermo non sono quelle della playlist.
+      const mosse = aMano && nellOrdineVero;
       return (
         <>
+          {/* Dopo che i brani sono arrivati: prima la pagina è troppo corta per
+              scorrere, e il campo resterebbe in vista. */}
+          {MOBILE && playlistCaricata === pagina.playlist.id && braniPlaylist.length > 0 && (
+            <CercaNellaPagina
+              key={`cerca-${pagina.playlist.id}`}
+              frase={comePagina.frase}
+              onFrase={(frase) => cambiaVistaPagina({ frase })}
+              segnaposto={t("page.find.playlist")}
+              scorrevole={contenuto}
+            />
+          )}
           {MOBILE && (
             <TestataDettaglio
               occhiello={
@@ -4569,12 +5700,89 @@ export function App() {
               sottotitolo={`${brani_(pagina.playlist.tracks)}${
                 pagina.playlist.durationMs > 0 ? ` · ${durata(pagina.playlist.durationMs)}` : ""
               }`}
-              // Le prime copertine diverse dei suoi brani: una playlist una
-              // copertina sua non ce l'ha.
-              copertine={[...new Set(braniPlaylist.map((b) => b.coverArtHash))].slice(0, 4)}
+              // La copertina sua, se gliel'hanno data; se no le prime copertine
+              // diverse dei suoi brani.
+              copertine={
+                pagina.playlist.coverArtHash !== null
+                  ? [pagina.playlist.coverArtHash]
+                  : [...new Set(braniPlaylist.map((b) => b.coverArtHash))].slice(0, 4)
+              }
               spento={braniPlaylist.length === 0 || !riproduzione.disponibile}
-              onRiproduci={() => suonaElenco(braniPlaylist, false)}
-              onCasuale={() => suonaElenco(braniPlaylist, true)}
+              onRiproduci={() => suonaElenco(braniOrdinati, false, contestoDellaPagina(pagina))}
+              onCasuale={() => suonaElenco(braniOrdinati, true, contestoDellaPagina(pagina))}
+              // «Scarica» su una playlist fatta a mano che ha brani di un altro
+              // dispositivo, o che è già scaricata: le intelligenti non hanno
+              // un'appartenenza salvata da tenere in pari.
+              accanto={
+                !pagina.playlist.isSmart &&
+                (eScaricata(scaricate, "playlist", pagina.playlist.key) ||
+                  braniPlaylist.some((b) => dispositivoDellaRiga(b.path) !== null)) ? (
+                  <TastoScarica
+                    acceso={eScaricata(scaricate, "playlist", pagina.playlist.key)}
+                    nome={pagina.playlist.name}
+                    onCambia={() =>
+                      cambiaScarica("playlist", pagina.playlist.key, pagina.playlist.name)
+                    }
+                  />
+                ) : undefined
+              }
+              sotto={
+                <>
+                  {pagina.playlist.description !== null && (
+                    <p className="descrizione-dettaglio" dir="auto">
+                      {pagina.playlist.description}
+                    </p>
+                  )}
+                  <div className="azioni">
+                    {riordinando ? (
+                      <button
+                        type="button"
+                        className="bottone minuto btn-accent"
+                        onClick={() => cambiaVistaPagina({ riordino: false })}
+                      >
+                        <Icona nome="i-check" dim={14} />
+                        {t("playlist.reorder.done")}
+                      </button>
+                    ) : (
+                      <>
+                        {aMano && (
+                          <button
+                            type="button"
+                            className="bottone minuto btn-ghost"
+                            aria-haspopup="dialog"
+                            onClick={() => setAggiungendo(pagina.playlist)}
+                          >
+                            <Icona nome="i-plus" dim={14} />
+                            {t("playlist.add")}
+                          </button>
+                        )}
+                        {aMano && (
+                          <button
+                            type="button"
+                            className="bottone minuto btn-ghost"
+                            aria-haspopup="dialog"
+                            onClick={() => setModificando(pagina.playlist)}
+                          >
+                            <Icona nome="i-text" dim={14} />
+                            {t("playlist.edit")}
+                          </button>
+                        )}
+                        {!vuota && (
+                          <button
+                            type="button"
+                            className="bottone minuto btn-ghost"
+                            aria-haspopup="dialog"
+                            onClick={menuOrdinePagina}
+                          >
+                            <Icona nome="i-sort" dim={14} />
+                            {t("playlist.sort")}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </>
+              }
             />
           )}
           {pagina.playlist.isSmart && (
@@ -4585,39 +5793,60 @@ export function App() {
               />
             </p>
           )}
-          <ElencoBraniCollegato
-            key="playlist"
-            righe={braniPlaylist}
-            scorrevole={contenuto}
-            suonabile={riproduzione.disponibile}
-            selezione={selezione}
-            onSuona={suonaQui}
-            onPreferito={cambiaPreferito}
-            onVoto={cambiaVoto}
-            onMenu={!pagina.playlist.isSmart ? menuRigaPlaylist : menuSuSelezione}
-            onSeleziona={seleziona}
-            onAlternaSelezione={alternaSelezione}
-            inSelezione={MOBILE && selezionati.length > 0}
-            onSelezionaTutto={selezionaTutto}
-            /* Lo stesso brano può stare due volte in una playlist: la chiave
-               porta anche la posizione, o React accoppierebbe le due righe. */
-            chiaveConIndice
-            conTogli={!pagina.playlist.isSmart}
-            /* Solo in una playlist a mano: l'appartenenza di una automatica la
-               decidono le sue regole, e un ordine deciso qui sarebbe cancellato
-               dal primo ricalcolo. */
-            {...(pagina.playlist.isSmart
-              ? {}
-              : {
-                  onTogli: togliDallaPlaylist,
-                  onRiordina: spostaNellaPlaylist,
-                  onPresa: presa,
-                  onMira: mira,
-                  onLascia: lascia,
-                  mirata,
-                  trascinata,
-                })}
-          />
+          {vuota ? (
+            <StatoVuoto
+              icona="i-list"
+              titolo={t("empty.playlist.title")}
+              testo={t("empty.playlist.body")}
+            />
+          ) : braniPieni.length === 0 && comePagina.frase.trim() !== "" ? (
+            <p className="vuoto-raccolta">{t("page.find.none")}</p>
+          ) : (
+            <ElencoBraniCollegato
+              key="playlist"
+              righe={braniPieni}
+              scorrevole={contenuto}
+              suonabile={riproduzione.disponibile}
+              selezione={selezione}
+              // Mentre si riordina un tocco non suona: il dito cerca la maniglia.
+              onSuona={riordinando ? () => undefined : suonaQui}
+              onPreferito={salvaBrano}
+              onVoto={cambiaVoto}
+              onMenu={aMano ? menuRigaPlaylist : menuSuSelezione}
+              onSeleziona={seleziona}
+              onAlternaSelezione={alternaSelezione}
+              inSelezione={MOBILE && selezionati.length > 0}
+              onSelezionaTutto={selezionaTutto}
+              /* Lo stesso brano può stare due volte in una playlist: la chiave
+                 porta anche la posizione, o React accoppierebbe le due righe. */
+              chiaveConIndice
+              conTogli={mosse}
+              maniglia={riordinando}
+              /* Solo in una playlist a mano: l'appartenenza di una automatica la
+                 decidono le sue regole, e un ordine deciso qui sarebbe cancellato
+                 dal primo ricalcolo. */
+              {...(!mosse
+                ? {}
+                : {
+                    onTogli: togliDallaPlaylist,
+                    onRiordina: spostaNellaPlaylist,
+                    onPresa: presa,
+                    onMira: mira,
+                    onLascia: lascia,
+                    mirata,
+                    trascinata,
+                  })}
+            />
+          )}
+          {/* I consigliati, sotto i brani di una playlist fatta a mano. */}
+          {MOBILE && aMano && !vuota && !riordinando && comePagina.frase.trim() === "" && (
+            <Consigliati
+              key={`consigliati-${pagina.playlist.id}`}
+              playlist={pagina.playlist.id}
+              onAggiungi={(brano) => aggiungiAllaPlaylist(pagina.playlist.id, brano)}
+              onErrore={segnalaErrore}
+            />
+          )}
         </>
       );
     }
@@ -4625,6 +5854,15 @@ export function App() {
     if (pagina.tipo === "album") {
       return (
         <>
+          {MOBILE && braniAperto.length > 0 && (
+            <CercaNellaPagina
+              key={`cerca-${pagina.album.albumKey}`}
+              frase={comePagina.frase}
+              onFrase={(frase) => cambiaVistaPagina({ frase })}
+              segnaposto={t("page.find.album")}
+              scorrevole={contenuto}
+            />
+          )}
           {MOBILE && (
             <TestataDettaglio
               occhiello={t("page.album")}
@@ -4634,8 +5872,22 @@ export function App() {
               } · ${brani_(pagina.album.totalTracks)}`}
               copertine={[pagina.album.coverArtHash]}
               spento={braniAperto.length === 0 || !riproduzione.disponibile}
-              onRiproduci={() => suonaElenco(braniAperto, false)}
-              onCasuale={() => suonaElenco(braniAperto, true)}
+              onRiproduci={() => suonaElenco(braniAperto, false, contestoDellaPagina(pagina))}
+              onCasuale={() => suonaElenco(braniAperto, true, contestoDellaPagina(pagina))}
+              // «Scarica» su un disco che ha brani di un altro dispositivo, o che
+              // è già scaricato.
+              accanto={
+                eScaricata(scaricate, "album", pagina.album.albumKey) ||
+                braniAperto.some((b) => dispositivoDellaRiga(b.path) !== null) ? (
+                  <TastoScarica
+                    acceso={eScaricata(scaricate, "album", pagina.album.albumKey)}
+                    nome={titoloAlbum(pagina.album.title)}
+                    onCambia={() =>
+                      cambiaScarica("album", pagina.album.albumKey, titoloAlbum(pagina.album.title))
+                    }
+                  />
+                ) : undefined
+              }
               sotto={
                 braniAperto.some((b) => dispositivoDellaRiga(b.path) !== null) ? (
                   <div className="azioni">
@@ -4652,14 +5904,17 @@ export function App() {
               }
             />
           )}
+          {MOBILE && braniPieni.length === 0 && comePagina.frase.trim() !== "" && (
+            <p className="vuoto-raccolta">{t("page.find.none")}</p>
+          )}
           <ElencoBraniCollegato
             key="album-aperto"
-            righe={braniAperto}
+            righe={braniPieni}
             scorrevole={contenuto}
             suonabile={riproduzione.disponibile}
             selezione={selezione}
             onSuona={suonaQui}
-            onPreferito={cambiaPreferito}
+            onPreferito={salvaBrano}
             onVoto={cambiaVoto}
             onMenu={menuSuSelezione}
             onSeleziona={seleziona}
@@ -4669,6 +5924,40 @@ export function App() {
             /* L'unico posto in cui `#` è il numero del disco: qui la colonna dice
                dove sta il pezzo sulla custodia. */
             numeroTraccia
+          />
+        </>
+      );
+    }
+
+    // La pagina di un genere, solo sul telefono: la testata coi due tasti, e
+    // i suoi brani in una lista rada, come quelli di un artista.
+    if (pagina.tipo === "genere") {
+      const { nome } = pagina.genere;
+      return (
+        <>
+          <TestataDettaglio
+            occhiello={t("page.genre")}
+            titolo={nome}
+            sottotitolo={brani_(pagina.genere.brani)}
+            copertine={[pagina.genere.copertina]}
+            spento={pagina.genere.brani === 0 || !riproduzione.disponibile}
+            onRiproduci={() => suonaIlGenere(nome, false)}
+            onCasuale={() => suonaIlGenere(nome, true)}
+          />
+          <ElencoBraniCollegato
+            key={`genere:${nome}`}
+            rada={radaGenere}
+            scorrevole={contenuto}
+            suonabile={riproduzione.disponibile}
+            selezione={selezione}
+            onSuona={suonaQui}
+            onPreferito={salvaBrano}
+            onVoto={cambiaVoto}
+            onMenu={menuSuSelezione}
+            onSeleziona={seleziona}
+            onAlternaSelezione={alternaSelezione}
+            inSelezione={MOBILE && selezionati.length > 0}
+            onSelezionaTutto={selezionaTutto}
           />
         </>
       );
@@ -4766,7 +6055,7 @@ export function App() {
                 suonabile={riproduzione.disponibile}
                 selezione={selezione}
                 onSuona={suonaQui}
-                onPreferito={cambiaPreferito}
+                onPreferito={salvaBrano}
                 onVoto={cambiaVoto}
                 onMenu={menuSuSelezione}
                 onSeleziona={seleziona}
@@ -4790,7 +6079,7 @@ export function App() {
                 suonabile={riproduzione.disponibile}
                 selezione={NESSUNA_SCELTA}
                 onSuona={suonaEsatte}
-                onPreferito={cambiaPreferito}
+                onPreferito={salvaBrano}
                 onVoto={cambiaVoto}
                 onMenu={menuEsatte}
                 onSeleziona={senzaSelezione}
@@ -4812,7 +6101,7 @@ export function App() {
                 suonabile={riproduzione.disponibile}
                 selezione={NESSUNA_SCELTA}
                 onSuona={suonaEuristiche}
-                onPreferito={cambiaPreferito}
+                onPreferito={salvaBrano}
                 onVoto={cambiaVoto}
                 onMenu={menuEuristiche}
                 onSeleziona={senzaSelezione}
@@ -4872,6 +6161,7 @@ export function App() {
           onMenu={(e, brano) => menuSuSelezione(e, [brano.id], brano)}
           onApriAlbum={apriAlbum}
           onMenuAlbum={(e, album) => menuAlbum(e, album.albumKey, album)}
+          onApriContesto={MOBILE ? apriContesto : undefined}
         />
       );
     }
@@ -4879,21 +6169,6 @@ export function App() {
     // Le Cartelle non sono una lista rada e non restano montate: l'albero se lo
     // chiede da sé, un livello alla volta, e uno scheletro di righe di brani
     // sopra un albero sarebbe l'attesa di qualcos'altro.
-    // La pillola Playlist del telefono: l'elenco che sul computer sta nella
-    // barra laterale.
-    if (pagina.tipo === "libreria" && pagina.vista === "playlist") {
-      return (
-        <ElencoPlaylist
-          playlist={playlist}
-          onApri={apriPlaylist}
-          onMenu={menuPlaylist}
-          onNuova={nuovaPlaylist}
-          onNuovaSmart={nuovaSmart}
-          onImportaFile={importaFile}
-        />
-      );
-    }
-
     if (vista === "cartelle") {
       // Senza `avvio` le radici non si sanno: un elenco vuoto qui farebbe dire
       // alla pagina «nessuna cartella», che non è vero. Vedi `CartelleFinte`.
@@ -4909,7 +6184,7 @@ export function App() {
              stessa finestrella delle playlist. */
           mani={{
             suonabile: riproduzione.disponibile,
-            onPreferito: cambiaPreferito,
+            onPreferito: salvaBrano,
             onVoto: cambiaVoto,
             onMenu: apriMenu,
             onAggiungiAPlaylist: (brani) => setDaAggiungere(brani),
@@ -4923,9 +6198,31 @@ export function App() {
   };
 
   /**
+   * La Libreria del telefono, la lista unica: vedi `schermate/Raccolta.tsx`.
+   * Una vista tenuta montata, come le quattro del computer.
+   */
+  const disegnaRaccolta = () => (
+    <Raccolta
+      playlist={playlist}
+      preferiti={avvio?.numeri.liked ?? 0}
+      origine={origineIpc}
+      cartellaAperta={cartellaAperta?.chiave ?? null}
+      giro={giroRaccolta}
+      versioneLibreria={`${avvio?.numeri.tracks ?? 0}:${avvio?.numeri.albums ?? 0}:${avvio?.numeri.artists ?? 0}`}
+      scaricate={scaricate}
+      onBrani={() => vaiA("brani")}
+      onCartelle={() => vaiA("cartelle")}
+      apriMenu={setMenu}
+      onErrore={segnalaErrore}
+      mani={maniDellaRaccolta}
+      scorrevole={contenuto}
+    />
+  );
+
+  /**
    * Una vista tenuta montata, disegnata: vedi `VISTE_TENUTE`.
    *
-   * `memoria` su tutte e quattro: lo scorrimento si ricorda e torna con lei. La
+   * `memoria` su tutte: lo scorrimento si ricorda e torna con lei. La
    * nascosta riceve una selezione vuota e non quella di adesso, che è della
    * vista che si guarda — senza, ogni Ctrl+clic nei Preferiti ridisegnerebbe,
    * dietro le quinte, anche i Brani.
@@ -4933,6 +6230,8 @@ export function App() {
   const disegnaTenuta = (v: VistaTenuta, attiva: boolean): React.ReactNode => {
     const scelti = attiva ? selezione : NESSUNA_SCELTA;
     switch (v) {
+      case "raccolta":
+        return disegnaRaccolta();
       case "brani":
       case "preferiti":
         // Un filtro per dispositivo che non ha niente: dice perché (sta ancora
@@ -4958,25 +6257,41 @@ export function App() {
           );
         }
         return (
-          <ElencoBraniCollegato
-            rada={v === "brani" ? radaBrani : radaPreferiti}
-            /* Un altro ordinamento, o un altro filtro per dispositivo, è un altro
+          <>
+            {/* «Scarica» sui Brani preferiti, sul telefono: non hanno una
+                testata, e il tasto sta da solo sopra l'elenco. Solo con un
+                dispositivo collegato, o se sono già scaricati. */}
+            {MOBILE &&
+              v === "preferiti" &&
+              (chiaviCollegate || eScaricata(scaricate, "preferiti", "")) && (
+                <div className="scarica-preferiti">
+                  <TastoScarica
+                    acceso={eScaricata(scaricate, "preferiti", "")}
+                    nome={t("nav.favorites")}
+                    onCambia={() => cambiaScarica("preferiti", "", t("nav.favorites"))}
+                  />
+                </div>
+              )}
+            <ElencoBraniCollegato
+              rada={v === "brani" ? radaBrani : radaPreferiti}
+              /* Un altro ordinamento, o un altro filtro per dispositivo, è un altro
                elenco: in cima (S9-7). Solo scelte dell'utente: un totale che
                cresce leggendo un catalogo non deve riportare in cima. */
-            chiave={v === "brani" ? `${ordine}:${chiaveOrigine}` : chiaveOrigine}
-            memoria
-            scorrevole={contenuto}
-            suonabile={riproduzione.disponibile}
-            selezione={scelti}
-            onSuona={suonaQui}
-            onPreferito={cambiaPreferito}
-            onVoto={cambiaVoto}
-            onMenu={menuSuSelezione}
-            onSeleziona={seleziona}
-            onAlternaSelezione={alternaSelezione}
-            inSelezione={MOBILE && selezionati.length > 0}
-            onSelezionaTutto={selezionaTutto}
-          />
+              chiave={v === "brani" ? `${ordine}:${chiaveOrigine}` : chiaveOrigine}
+              memoria
+              scorrevole={contenuto}
+              suonabile={riproduzione.disponibile}
+              selezione={scelti}
+              onSuona={suonaQui}
+              onPreferito={salvaBrano}
+              onVoto={cambiaVoto}
+              onMenu={menuSuSelezione}
+              onSeleziona={seleziona}
+              onAlternaSelezione={alternaSelezione}
+              inSelezione={MOBILE && selezionati.length > 0}
+              onSelezionaTutto={selezionaTutto}
+            />
+          </>
         );
       case "album":
         if (origine.tipo !== "tutti" && numeriDelFiltro !== undefined && numeriDelFiltro.albums === 0) {
@@ -5113,10 +6428,8 @@ export function App() {
   );
   /*
    * «Sei sui dati mobili e non si può» non descrive più niente quando chi legge
-   * risponde «Sì» alla finestrella «Usare i dati mobili?»: nessuna delle due frasi
-   * — «Solo Wi-Fi è attivo», «premi play e ti chiederà» — dice più il vero. Il
-   * gesto che aspettava il sì si rifà da sé, e se fallisce di nuovo il suo
-   * errore arriva per la strada di sempre (AVD-2).
+   * accende «Download con rete mobile» nelle Impostazioni: la frase dice che è
+   * spento, e non è più vero (AVD-2).
    */
   useEffect(() => {
     if (fasciaDaRitirarePerDatiMobili(guasto?.codice, datiMobili)) chiudiErrore();
@@ -5197,6 +6510,7 @@ export function App() {
       avviso={avviso}
       onChiudiAvviso={() => setAvviso(null)}
       messaggio={messaggio}
+      idErrore={idGuasto}
       dettaglio={guasto?.dettaglio ?? null}
       onRiprova={
         ritentabile
@@ -5251,26 +6565,26 @@ export function App() {
       .catch(segnalaErrore);
   };
   const avvisoCancellata = cancellata !== null && (
-    <div className="notizia toast-card" {...annulloPlaylist.presa}>
-      <Icona nome="i-check" dim={16} />
-      <span>{t("playlist.deleted", { nome: cancellata.nome })}</span>
-      <button
-        type="button"
-        className="bottone minuto btn-ghost"
-        aria-label={t("playlist.deleted.undo.aria", { nome: cancellata.nome })}
-        onClick={annulloPlaylist.annulla}
-      >
-        {t("playlist.deleted.undo")}
-      </button>
-      <button
-        type="button"
-        className="tasto icon-btn"
-        aria-label={t("common.close")}
-        onClick={() => annulloPlaylist.mostra(null)}
-      >
-        <Icona nome="i-x" dim={14} />
-      </button>
-    </div>
+    <RigaAvviso
+      chiave="playlist-cancellata"
+      identita={String(cancellata.gettone)}
+      tono="fatto"
+      icona="i-check"
+      testo={t("playlist.deleted", { nome: cancellata.nome })}
+      durata={null}
+      presa={annulloPlaylist.presa}
+      onVia={() => annulloPlaylist.mostra(null)}
+      azioni={
+        <button
+          type="button"
+          className="bottone minuto btn-ghost"
+          aria-label={t("playlist.deleted.undo.aria", { nome: cancellata.nome })}
+          onClick={annulloPlaylist.annulla}
+        >
+          {t("playlist.deleted.undo")}
+        </button>
+      }
+    />
   );
 
   /*
@@ -5301,27 +6615,77 @@ export function App() {
     </>
   );
 
-  /**
-   * Le notizie sopra «In riproduzione»: vedi `avvisi` in `InRiproduzione`.
-   * Una costante sola per le due forme della schermata, che non sono mai
-   * montate insieme.
+  /*
+   * Gli stati della riga degli avvisi: restano finché la cosa dura. Gli stessi
+   * componenti nella riga e in Attività, dove si disegnano fermi: chi ne ha
+   * scorso via uno lo ritrova lì, col suo tasto. `chiudi` è per i tasti che
+   * portano altrove, che da Attività devono anche chiuderla.
    */
-  const avvisiGrande = (
+  const avvisiDiStato = (chiudi: () => void) => (
     <>
-      {/* Una seconda copia, montata solo qui: quella nella pagina è sotto,
-          `inert`. Vede gli avvisi che nascono a schermo intero; quelli di
-          prima erano già a schermo. */}
-      <AvvisoCoda onErrore={segnalaErrore} />
-      {/* Gli inviti e la sessione, per la stessa ragione: chi ascolta a
-          schermo intero è proprio chi può ricevere un invito senza guardare
-          altro. Qui senza contenitore aderente: la pila sta già ferma da sé. */}
+      <AvvisoDatabase
+        onVaiAiDati={() => {
+          chiudi();
+          apriSezione("dati", true);
+        }}
+      />
+      <AvvisoConti onNotizia={setNotizia} />
+      <AvvisoAudioCollegato dove="fascia" onErrore={segnalaErrore} />
       <InvitiInsieme onErrore={segnalaErrore} />
-      <AvvisiInsieme onErrore={segnalaErrore} />
-      {avvisoCancellata}
-      {avvisoSostituita}
-      {notizieDiFascia}
     </>
   );
+
+  /** Il contenuto di Attività: nel pannello del telefono, nella finestrella del computer. */
+  const contenutoAttivita = (chiudi: () => void, conVuoto: boolean) => (
+    <ContenutoAttivita
+      conVuoto={conVuoto}
+      onErrore={segnalaErrore}
+      lavori={
+        <>
+          <ConScansione>
+            {(scansione) => (
+              <SchedaScansione
+                scansione={scansione}
+                onApriScansione={() => {
+                  chiudi();
+                  apriSezione("cartelle", true);
+                }}
+                onAnnullaScansione={() => {
+                  // Come «Annulla» nelle Impostazioni: la scheda resta finché
+                  // il nucleo non risponde, alla fine del lotto in corso.
+                  ipc.annullaScansione().catch(segnalaErrore);
+                }}
+              />
+            )}
+          </ConScansione>
+          <ConImportazioni>
+            {(importazioni) => (
+              <ToastImportazioni
+                dove="attivita"
+                stato={importazioni.stato}
+                rientro={null}
+                giaLì={false}
+                onApri={() => {
+                  chiudi();
+                  vaiA("importazioni");
+                }}
+                onChiudiRientro={importazioni.dimenticaRientro}
+              />
+            )}
+          </ConImportazioni>
+        </>
+      }
+      stati={
+        <>
+          {avvisiDiStato(chiudi)}
+          <ErroriSpecchio onErrore={segnalaErrore} />
+          <FasciaInsieme onErrore={segnalaErrore} />
+        </>
+      }
+    />
+  );
+  /** «Vedi» dell'aggiornamento: dove Attività sta. */
+  const apriAttivita = () => (MOBILE ? setPannelloAperto(true) : setAttivitaAperta(true));
 
   return (
     <Fornitori
@@ -5375,33 +6739,33 @@ export function App() {
             lasciate cadere sul primo avvio — non ce n'è uno per ognuna: le alza
             una regola sola, `.velo.scuro` accanto a `.primo` in
             `finestrelle.css`. */}
-        {aggiunta !== null &&
-          (aggiunta === "primo" ? (
-            <div className="sopra-primo">
+          {aggiunta !== null &&
+            (aggiunta === "primo" ? (
+              <div className="sopra-primo">
+                <AggiungiCartella
+                  onQuestoPC={async () => {
+                    const scelta = await primoScegli();
+                    if (scelta === null) return false;
+                    setLasciateAlPrimo((prima) => [...new Set([...prima, scelta])]);
+                    return true;
+                  }}
+                  onUsa={async (conto, id, nomi) => {
+                    const nuove = await aggiungiNuvola(conto, id, nomi);
+                    setLasciateAlPrimo((prima) => [...new Set([...prima, ...nuove])]);
+                  }}
+                  onChiudi={() => setAggiunta(null)}
+                />
+              </div>
+            ) : (
               <AggiungiCartella
-                onQuestoPC={async () => {
-                  const scelta = await primoScegli();
-                  if (scelta === null) return false;
-                  setLasciateAlPrimo((prima) => [...new Set([...prima, scelta])]);
-                  return true;
-                }}
+                onQuestoPC={scegliCartella}
                 onUsa={async (conto, id, nomi) => {
-                  const nuove = await aggiungiNuvola(conto, id, nomi);
-                  setLasciateAlPrimo((prima) => [...new Set([...prima, ...nuove])]);
+                  await aggiungiNuvola(conto, id, nomi);
                 }}
                 onChiudi={() => setAggiunta(null)}
               />
-            </div>
-          ) : (
-            <AggiungiCartella
-              onQuestoPC={scegliCartella}
-              onUsa={async (conto, id, nomi) => {
-                await aggiungiNuvola(conto, id, nomi);
-              }}
-              onChiudi={() => setAggiunta(null)}
-            />
-          ))}
-        {/* La copia del Microsoft Store, al primo avvio, propone la libreria
+            ))}
+          {/* La copia del Microsoft Store, al primo avvio, propone la libreria
             che c'era: vedi `parti/LibreriaDiPrima.tsx`.
 
             Proprio al primo avvio serve, e proprio allora `.primo` copre la
@@ -5442,11 +6806,11 @@ export function App() {
                   >
                     <InRiproduzioneCollegata
                       onChiudi={() => setGrande(false)}
-                      onPreferito={cambiaPreferito}
+                      onPreferito={salvaBrano}
                       onVoto={cambiaVoto}
                       onArtista={apriArtistaDalNome}
                       onErrore={segnalaErrore}
-                      avvisi={avvisiGrande}
+                      avvisi={null}
                     />
                   </RecintoErrori>
                 ) : null}
@@ -5459,66 +6823,18 @@ export function App() {
                     ref={contenuto}
                     inert={grande && conBrano}
                   >
-                    {/* Prima di tutto: un database danneggiato è l'unica fascia
-                        che parla di qualcosa che si può ancora perdere. Si
-                        disegna da sé quando il controllo del nucleo lo dice, e
-                        non se ne va: vedi `AvvisoDatabase` in `parti/Avvisi.tsx`. */}
-                    <AvvisoDatabase
-                      onVaiAiDati={() => {
-                        apriSezione("dati", true);
-                      }}
-                    />
-                    {/* Subito dopo: un conto cloud da ricollegare è l'altro
-                        guasto che dura finché qualcuno non fa qualcosa. Vedi
-                        `parti/AvvisoConti.tsx`. */}
-                    <AvvisoConti onNotizia={setNotizia} />
-                    {/* Qui e non solo nella terza colonna: la colonna si può
-                        chiudere, e il lettore flottante sparisce quando non c'è un
-                        brano — cioè proprio nei due casi in cui il dispositivo
-                        manca da prima che si provasse a suonare qualcosa. Una
-                        fascia che si può non vedere non è una fascia.
-
-                        Il componente decide da sé se disegnarsi, e cosa: il rosso
-                        di «non c'è audio», l'avviso che passa da sé quando il
-                        suono si è spostato su un'altra uscita, o niente. */}
-                    <AvvisoAudioCollegato
-                      dove="fascia"
-                      onErrore={segnalaErrore}
-                    />
-                    {/* Gli avvisi che restano in vista a elenco scorso, in un
-                        contenitore aderente solo: ognuno aderente per conto suo,
-                        si fermavano tutti nello stesso punto uno sopra l'altro,
-                        e di tre se ne leggeva uno. */}
-                    <div className="aderenti-pagina">
-                      {/* «Coda sostituita — Annulla»: si disegna da sé quando il
-                          nucleo manda `coda:sostituita`, e passa da sé. */}
-                      <AvvisoCoda onErrore={segnalaErrore} />
-                      {/* «Ascolta insieme»: gli inviti che scadono in un
-                          minuto. Dopo l'«Annulla» della coda e non prima:
-                          quello vale dieci secondi e riguarda un gesto appena
-                          fatto, gli inviti aspettano un minuto. */}
-                      <InvitiInsieme onErrore={segnalaErrore} />
-                      {/* «Playlist eliminata — Annulla», gemello del primo. */}
-                      {avvisoCancellata}
-                      {/* «Skin sostituita — Rimettila», gemello dei due. */}
-                      {avvisoSostituita}
-                    </div>
-                    {/* «Ascolta insieme»: l'ultimo avviso, e la sessione in
-                        corso col suo «Esci», che vale tutta la sessione. Si
-                        disegna da sé, e quasi sempre non c'è. */}
-                    <AvvisiInsieme onErrore={segnalaErrore} />
-                    {/* Le notizie, gli avvisi e i guasti della fascia non stanno
-                        più nel flusso della pagina, né sul computer né sul
-                        telefono: stanno nella pila dei toast (più sotto), perché
-                        nel flusso spingevano giù la pagina — titolo, indice,
-                        filtro — proprio mentre si stava per cliccarci (R18-17).
-                        Sul telefono c'era anche di peggio: nelle pagine d'album
-                        la tinta sale fin sotto la barra di stato, il contenuto
-                        parte dal bordo dello schermo e la fascia, prima di tutto,
-                        copriva l'orologio. La pila rispetta il riquadro di sotto
-                        (`--riquadro-basso`), e non ce n'è uno di sopra da
-                        rispettare. */}
-                    {corpo()}
+                    {/* Nessun avviso nel flusso della pagina, né sul computer
+                        né sul telefono: stanno tutti nella riga in basso (più
+                        sotto), una alla volta. Nel flusso spingevano giù la
+                        pagina — titolo, indice, filtro — proprio mentre si
+                        stava per cliccarci (R18-17); aderenti in cima ne
+                        coprivano le prime righe, e scorrendo se ne andavano
+                        proprio quelli che dovevano restare. */}
+                    <ContestoScorrimento.Provider
+                      value={MOBILE && codaPermessa ? azioneDelloScorrimento : undefined}
+                    >
+                      {corpo()}
+                    </ContestoScorrimento.Provider>
                   </div>
                 </PresenzaPagina>
               </>
@@ -5528,402 +6844,391 @@ export function App() {
         {/* «In riproduzione» del telefono: dopo lo scafale e fuori da lui,
             perché copre tutto, schede comprese, e prima delle finestrelle e
             del menu, che gli si aprono sopra. Vedi `InRiproduzioneTelefono`. */}
-        {MOBILE && grande && conBrano && (
-          <RecintoErrori
-            dove="in riproduzione"
-            uscita={{ etichetta: t("common.close"), fai: () => setGrande(false) }}
-          >
-            <InRiproduzioneTelefonoCollegata
-              onChiudi={chiudiGrande}
-              onPreferito={cambiaPreferito}
-              onVoto={cambiaVoto}
-              onMenu={menuDelBranoGrande}
-              onMenuCoda={menuDellaCoda}
-              onArtista={apriArtistaDalNome}
-              onErrore={segnalaErrore}
-              avvisi={avvisiGrande}
-            />
-          </RecintoErrori>
-        )}
-
-        {filePlaylist !== null && (
-          <ImportaPlaylist
-            percorso={filePlaylist}
-            onChiudi={() => setFilePlaylist(null)}
-            onImportato={() => {
-              void ricaricaPlaylist();
-            }}
-            onErrore={segnalaErrore}
-          />
-        )}
-
-        {regoleAperte !== null && (
-          <Regole
-            playlist={regoleAperte.playlist}
-            onChiudi={() => setRegoleAperte(null)}
-            onFatto={() => {
-              setRegoleAperte(null);
-              void ricaricaPlaylist();
-            }}
-            onErrore={segnalaErrore}
-          />
-        )}
-
-        {daImportare && (
-          <Importa
-            percorso={daImportare}
-            onChiudi={() => setDaImportare(null)}
-            onImportato={() => {
-              // Conteggi, preferiti e playlist sono cambiati sotto i piedi della
-              // vista aperta: ricaricare è l'unico modo perché la navigazione non
-              // continui a mostrare i numeri di prima.
-              void ricarica();
-              void caricaVista();
-              void ricaricaPlaylist();
-            }}
-          />
-        )}
-
-        {importandoLink && (
-          <ConImportazioni>
-            {(importazioni) => (
-              <ImportaLink
-                onChiudi={() => setImportandoLink(false)}
-                onImportato={(esito) => {
-                  // Il rapporto va all'elenco prima di tutto il resto: la finestrella
-                  // sta per chiudersi, e da lì in poi è quello l'unico posto che sa
-                  // che questa importazione esiste.
-                  importazioni.registra(esito);
-                  // Come sopra: può aver creato una playlist, riempito la sua, e
-                  // scritto identificativi che rifondono gli album.
-                  void ricarica();
-                  void caricaVista();
-                  void ricaricaPlaylist();
-                }}
+          {MOBILE && grande && conBrano && (
+            <RecintoErrori
+              dove="in riproduzione"
+              uscita={{
+                etichetta: t("common.close"),
+                fai: () => setGrande(false),
+              }}
+            >
+              <InRiproduzioneTelefonoCollegata
+                onChiudi={chiudiGrande}
+                onPreferito={salvaBrano}
+                onVoto={cambiaVoto}
+                onMenu={menuDelBranoGrande}
+                onMenuCoda={menuDellaCoda}
+                onArtista={apriArtistaDalNome}
+                onErrore={segnalaErrore}
+                avvisi={null}
               />
-            )}
-          </ConImportazioni>
-        )}
-
-        {importandoAccount && (
-          <ConImportazioni>
-            {(importazioni) => (
-              <Account
-                onChiudi={() => setImportandoAccount(false)}
-                onImportato={(esito) => {
-                  // Un rapporto per playlist, e ognuno ha già la forma che l'elenco
-                  // delle importazioni conosce: registrarli tutti è quel che fa
-                  // comparire in coda le playlist appena importate, con il loro nome
-                  // invece di un identificativo.
-                  for (const elenco of [...esito.playlists, ...esito.albums, esito.liked]) {
-                    if (elenco.wantedRows > 0) importazioni.registra(elenco);
-                  }
-                  // Playlist nuove, preferiti segnati, conteggi d'ascolto riscritti,
-                  // album rifusi: è l'importazione che cambia più cose in una volta di
-                  // tutta l'applicazione, e nessuna vista aperta sa che è successo.
-                  void ricarica();
-                  void caricaVista();
-                  void ricaricaPlaylist();
-                }}
-              />
-            )}
-          </ConImportazioni>
-        )}
-
-        {daEliminare && (
-          <ConfermaEliminazione
-            brani={daEliminare.brani}
-            dalDisco={daEliminare.dalDisco}
-            cambiata={daEliminare.cambiata}
-            // Tutte e due le uscite dallo stesso cancello: vedi `risposta`.
-            onChiudi={() => {
-              if (daEliminare.risposta()) setDaEliminare(null);
-            }}
-            onConferma={(definitivi) => {
-              if (!daEliminare.risposta()) return;
-              const cosa = daEliminare;
-              setDaEliminare(null);
-              void elimina(cosa.brani, cosa.dalDisco, definitivi);
-            }}
-          />
-        )}
-
-        {daCancellare && (
-          <ConfermaGesto
-            domanda={{
-              titolo: t("playlist.delete.confirm.title", { nome: daCancellare.playlist.name }),
-              descrizione: t("playlist.delete.confirm.body"),
-              conferma: t("common.delete"),
-              fai: () => {
-                if (daCancellare.risposta()) cancellaPlaylist(daCancellare.playlist);
-              },
-            }}
-            onChiudi={() => setDaCancellare(null)}
-          />
-        )}
-
-        {confermaScarico && (
-          <ConfermaGesto
-            domanda={confermaScarico}
-            onChiudi={() => setConfermaScarico(null)}
-          />
-        )}
-
-        {gemella && (
-          <ConfermaTrasloco
-            gemella={gemella}
-            onChiudi={() => setGemella(null)}
-            onSposta={() => trasloca(gemella)}
-          />
-        )}
-
-        {rimozioniInAttesa && (
-          <ConfermaRimozioni
-            // Una domanda nuova è un'altra finestrella, con la sua risposta:
-            // quella di prima ha già usato la sua (`unaVolta`).
-            key={rimozioniInAttesa.gettone}
-            attesa={rimozioniInAttesa}
-            onChiudi={() => {
-              // «Lasciali»: le righe restano, e il nucleo dimentica l'elenco.
-              // Un errore qui non ha niente da proteggere — la prossima
-              // scansione lo svuota comunque — e non si mostra.
-              setRimozioniInAttesa(null);
-              void ipc.rimozioniScarta().catch(() => undefined);
-            }}
-            onTogli={() => {
-              const gettone = rimozioniInAttesa.gettone;
-              setRimozioniInAttesa(null);
-              void (async () => {
-                try {
-                  const fatto = await ipc.rimozioniConferma(gettone);
-                  setNotizia(t("delete.done", { brani: brani_(fatto.tolti) }));
-                  // L'esito della scansione che si legge nelle Impostazioni
-                  // diceva «rinviate»: adesso sono tolte.
-                  libreria.esito.scrivi((prima) =>
-                    prima === null
-                      ? prima
-                      : {
-                          ...prima,
-                          tolti: prima.tolti + fatto.tolti,
-                          rimozioniRinviate: 0,
-                          daConfermare: null,
-                          numeri: fatto.numeri,
-                        },
-                  );
-                  await ricarica();
-                  await caricaVista();
-                  // Il numero accanto a ogni playlist: un brano tolto esce
-                  // anche dalle playlist.
-                  void ricaricaPlaylist();
-                } catch (e) {
-                  segnalaErrore(e);
-                }
-              })();
-            }}
-          />
-        )}
-
-        {daIndossare?.esame && (
-          <ConfermaSkin
-            // Come per le rimozioni: un'altra skin, un'altra risposta.
-            key={daIndossare.id}
-            nome={daIndossare.nome}
-            esame={daIndossare.esame}
-            onChiudi={skinFinestra.nonOraEsaminata}
-            onIndossa={skinFinestra.indossaEsaminata}
-          />
-        )}
-
-        {skinFinestra.daTenere !== null && (
-          <TieniSkin
-            // Una skin nuova, una domanda nuova col suo conto da quindici.
-            key={chiaveDellApertura(skinFinestra.daTenere)}
-            daTenere={skinFinestra.daTenere}
-            onTieni={skinFinestra.tieniSkin}
-            onTorna={() => void skinFinestra.tornaIndietro()}
-          />
-        )}
-
-        {skinFinestra.daSostituire !== null && (
-          <ConfermaSostituzione
-            // Un'altra domanda, anche sullo stesso file: col percorso come chiave
-            // la stessa domanda rifatta in fretta riusava la finestrella col
-            // cancello già consumato, e non rispondeva più (R04b-7).
-            key={chiaveDellApertura(skinFinestra.daSostituire)}
-            domanda={skinFinestra.daSostituire.domanda}
-            onChiudi={skinFinestra.annullaSostituzione}
-            onSostituisci={() => void skinFinestra.confermaSostituzione()}
-          />
-        )}
-
-        {daAggiungere && (
-          <AggiungiAPlaylist
-            brani={daAggiungere}
-            playlist={playlist}
-            onChiudi={() => setDaAggiungere(null)}
-            onFatto={(fatta) => {
-              // La finestrella si chiude: la notizia della riuscita — e dei
-              // brani che nel frattempo non c'erano più — la dice la fascia.
-              setNotizia(fraseDellAggiunta(fatta));
-              void ricaricaPlaylist();
-            }}
-          />
-        )}
-
-        {creandoPlaylist && (
-          <Chiedi
-            titolo={t("dialog.newPlaylist")}
-            etichetta={t("rules.name")}
-            conferma={t("addTo.create")}
-            onChiudi={() => setCreandoPlaylist(false)}
-            onRispondi={(nome) => {
-              setCreandoPlaylist(false);
-              ipc
-                .playlistCrea(nome)
-                .then((creata) => {
-                  setPlaylistAperta(creata);
-                  return ricaricaPlaylist();
-                })
-                .catch(segnalaErrore);
-            }}
-          />
-        )}
-
-        {daRinominare && (
-          <Chiedi
-            titolo={t("dialog.renamePlaylist")}
-            etichetta={t("rules.name")}
-            iniziale={daRinominare.name}
-            conferma={t("dialog.rename")}
-            onChiudi={() => setDaRinominare(null)}
-            onRispondi={(nome) => {
-              const quale = daRinominare;
-              setDaRinominare(null);
-              ipc
-                .playlistRinomina(quale.id, nome)
-                .then((cambiata) => {
-                  aggiornaPlaylist(cambiata);
-                  return ricaricaPlaylist();
-                })
-                .catch(segnalaErrore);
-            }}
-          />
-        )}
-
-        {!MOBILE && creandoTema && (
-          <NuovoTema
-            skin={skin}
-            baseIniziale={baseTema}
-            onChiudi={() => {
-              setCreandoTema(false);
-              setBaseTema(null);
-            }}
-            onCrea={creaTema}
-          />
-        )}
-
-        {ripristinando && (
-          <Ripristino
-            onChiudi={() => setRipristinando(false)}
-            onFatto={() => {
-              // Ascolti, voti, preferiti, playlist e cartelle sorvegliate sono
-              // cambiati sotto i piedi della vista aperta. Ricaricare è l'unico
-              // modo perché la navigazione non continui a mostrare i numeri di
-              // prima; la scansione la chiede la schermata stessa, perché è una
-              // decisione dell'utente e dura venti secondi. Le playlist hanno
-              // il loro elenco, e la skin scelta può essere quella del backup:
-              // si rilegge e si indossa, come dopo un profilo.
-              void ricarica();
-              void ricaricaPlaylist();
-              void ricaricaSkin();
-              rileggiSkin();
-            }}
-            // Per un ripristino che finisce dopo che la finestrella è stata
-            // chiusa con Escape: l'esito arriva qui invece che a nessuno.
-            onErrore={segnalaErrore}
-            onNotizia={setNotizia}
-          />
-        )}
-
-        {/* Una pila e non due riquadri fissi.
-            Finché il toast era uno, «in basso a destra» bastava a dire dove.
-            Adesso sono due e possono stare in piedi insieme — una scansione parte
-            da sé quando la coda ha finito di scaricare — e due elementi fissi allo
-            stesso angolo si coprono a vicenda. La pila li impila, e ognuno entra
-            ed esce da sé: vedi `Presenza`. */}
-        {/* Inizio e fine della scansione, a chi ascolta lo schermo: con la
-            scansione vera, anche sulla pagina che nasconde il riquadro. */}
-        <ConScansione>
-          {(scansione) => (
-            <>
-              <AnnuncioScansione scansione={scansione} />
-              {/* Nascosto solo in Impostazioni › Cartelle e scansione, che ha
-                  la sua barra: prima spariva in tutte le Impostazioni, e chi
-                  apriva «Aspetto» a scansione in corso non la vedeva da
-                  nessuna parte. */}
-              <PilaToast
-                scansione={
-                  vista !== "impostazioni" || sezione !== "cartelle" ? scansione : null
-                }
-                onApriScansione={() => {
-                  apriSezione("cartelle", true);
-                }}
-                onAnnullaScansione={() => {
-                  // Come «Annulla» nelle Impostazioni: la barra resta finché il
-                  // nucleo non risponde, alla fine del lotto in corso.
-                  ipc.annullaScansione().catch(segnalaErrore);
-                }}
-              >
-                {/* Le fasce di notizia e d'errore, sul computer e sul telefono:
-                    galleggiano qui sopra il lettore (o sopra le schede)
-                    invece di entrare nel flusso della pagina, che spingevano
-                    giù di una fascia (R18-17), e sul telefono coprivano la
-                    barra di stato nelle pagine d'album (D7 del collaudo del
-                    18/11). Una copia viva sola: non col primo avvio, che le
-                    mostra da sé, né a schermo intero, che ha la sua
-                    (`avvisiGrande`); con lo Studio aperto questa è sotto di
-                    lui e inerte, e parla la sua. */}
-                {!primoVisibile && !(grande && conBrano) && notizieDiFascia}
-                {/* La coda segue chi se ne va, per la ragione scritta sopra — e a
-                    maggior ragione: la scansione dura venti secondi, questa un'ora, e
-                    sopravvive alla chiusura dell'applicazione. Sulla pagina stessa il
-                    toast non compare: sarebbe la stessa barra due volte. */}
-                {/* Il primo collegamento di un dispositivo: «Leggo la libreria di <PC>…
-                    12.000/50.000». Nel frattempo la libreria si usa. */}
-                <StrisciaSpecchio onErrore={segnalaErrore} />
-                <StrisciaScarico onErrore={segnalaErrore} />
-                <ConImportazioni>
-                  {(importazioni) => (
-                    <ToastImportazioni
-                      stato={importazioni.stato}
-                      rientro={importazioni.rientro}
-                      giaLì={vista === "importazioni"}
-                      onApri={() => vaiA("importazioni")}
-                      onChiudiRientro={importazioni.dimenticaRientro}
-                    />
-                  )}
-                </ConImportazioni>
-                {/* L'aggiornamento: una scheda nella pila, e non una fascia nel flusso
-                    della pagina, che spingeva giù il titolo, l'indice e il filtro
-                    mentre si stava per cliccarci. Il componente decide da sé se
-                    disegnarsi — non c'è niente da mostrare quasi sempre — e il
-                    «Non ora» dura la sessione, mentre «Salta questa versione» è
-                    scritto nel database. Dopo l'audio perso, che è l'ordine della
-                    fretta: l'audio che non si sente è adesso, una versione nuova
-                    può aspettare che si finisca di ascoltare. */}
-                <AvvisoAggiornamento onErrore={segnalaErrore} />
-                {/* Una volta sola, sul computer e sul telefono: la risposta la
-                    ricorda il nucleo, e il componente ha le parole di tutti e
-                    due. */}
-                <PropostaSottofondo
-                  pronta={propostaPuoMostrarsi}
-                  onErrore={segnalaErrore}
-                  onNotizia={setNotizia}
-                />
-              </PilaToast>
-            </>
+            </RecintoErrori>
           )}
-        </ConScansione>
+
+          {filePlaylist !== null && (
+            <ImportaPlaylist
+              percorso={filePlaylist}
+              onChiudi={() => setFilePlaylist(null)}
+              onImportato={() => {
+                void ricaricaPlaylist();
+              }}
+              onErrore={segnalaErrore}
+            />
+          )}
+
+          {regoleAperte !== null && (
+            <Regole
+              playlist={regoleAperte.playlist}
+              onChiudi={() => setRegoleAperte(null)}
+              onFatto={() => {
+                setRegoleAperte(null);
+                void ricaricaPlaylist();
+              }}
+              onErrore={segnalaErrore}
+            />
+          )}
+
+          {daImportare && (
+            <Importa
+              percorso={daImportare}
+              onChiudi={() => setDaImportare(null)}
+              onImportato={() => {
+                // Conteggi, preferiti e playlist sono cambiati sotto i piedi della
+                // vista aperta: ricaricare è l'unico modo perché la navigazione non
+                // continui a mostrare i numeri di prima.
+                void ricarica();
+                void caricaVista();
+                void ricaricaPlaylist();
+              }}
+            />
+          )}
+
+          {importandoLink && (
+            <ConImportazioni>
+              {(importazioni) => (
+                <ImportaLink
+                  onChiudi={() => setImportandoLink(false)}
+                  onImportato={(esito) => {
+                    // Il rapporto va all'elenco prima di tutto il resto: la finestrella
+                    // sta per chiudersi, e da lì in poi è quello l'unico posto che sa
+                    // che questa importazione esiste.
+                    importazioni.registra(esito);
+                    // Come sopra: può aver creato una playlist, riempito la sua, e
+                    // scritto identificativi che rifondono gli album.
+                    void ricarica();
+                    void caricaVista();
+                    void ricaricaPlaylist();
+                  }}
+                />
+              )}
+            </ConImportazioni>
+          )}
+
+          {importandoAccount && (
+            <ConImportazioni>
+              {(importazioni) => (
+                <Account
+                  onChiudi={() => setImportandoAccount(false)}
+                  onImportato={(esito) => {
+                    // Un rapporto per playlist, e ognuno ha già la forma che l'elenco
+                    // delle importazioni conosce: registrarli tutti è quel che fa
+                    // comparire in coda le playlist appena importate, con il loro nome
+                    // invece di un identificativo.
+                    for (const elenco of [...esito.playlists, ...esito.albums, esito.liked]) {
+                      if (elenco.wantedRows > 0) importazioni.registra(elenco);
+                    }
+                    // Playlist nuove, preferiti segnati, conteggi d'ascolto riscritti,
+                    // album rifusi: è l'importazione che cambia più cose in una volta di
+                    // tutta l'applicazione, e nessuna vista aperta sa che è successo.
+                    void ricarica();
+                    void caricaVista();
+                    void ricaricaPlaylist();
+                  }}
+                />
+              )}
+            </ConImportazioni>
+          )}
+
+          {daEliminare && (
+            <ConfermaEliminazione
+              brani={daEliminare.brani}
+              dalDisco={daEliminare.dalDisco}
+              cambiata={daEliminare.cambiata}
+              // Tutte e due le uscite dallo stesso cancello: vedi `risposta`.
+              onChiudi={() => {
+                if (daEliminare.risposta()) setDaEliminare(null);
+              }}
+              onConferma={(definitivi) => {
+                if (!daEliminare.risposta()) return;
+                const cosa = daEliminare;
+                setDaEliminare(null);
+                void elimina(cosa.brani, cosa.dalDisco, definitivi);
+              }}
+            />
+          )}
+
+          {daCancellare && (
+            <ConfermaGesto
+              domanda={{
+                titolo: t("playlist.delete.confirm.title", {
+                  nome: daCancellare.playlist.name,
+                }),
+                descrizione: t("playlist.delete.confirm.body"),
+                conferma: t("common.delete"),
+                fai: () => {
+                  if (daCancellare.risposta()) cancellaPlaylist(daCancellare.playlist);
+                },
+              }}
+              onChiudi={() => setDaCancellare(null)}
+            />
+          )}
+
+          {confermaScarico && (
+            <ConfermaGesto domanda={confermaScarico} onChiudi={() => setConfermaScarico(null)} />
+          )}
+
+          {gemella && (
+            <ConfermaTrasloco
+              gemella={gemella}
+              onChiudi={() => setGemella(null)}
+              onSposta={() => trasloca(gemella)}
+            />
+          )}
+
+          {rimozioniInAttesa && (
+            <ConfermaRimozioni
+              // Una domanda nuova è un'altra finestrella, con la sua risposta:
+              // quella di prima ha già usato la sua (`unaVolta`).
+              key={rimozioniInAttesa.gettone}
+              attesa={rimozioniInAttesa}
+              onChiudi={() => {
+                // «Lasciali»: le righe restano, e il nucleo dimentica l'elenco.
+                // Un errore qui non ha niente da proteggere — la prossima
+                // scansione lo svuota comunque — e non si mostra.
+                setRimozioniInAttesa(null);
+                void ipc.rimozioniScarta().catch(() => undefined);
+              }}
+              onTogli={() => {
+                const gettone = rimozioniInAttesa.gettone;
+                setRimozioniInAttesa(null);
+                void (async () => {
+                  try {
+                    const fatto = await ipc.rimozioniConferma(gettone);
+                    setNotizia(t("delete.done", { brani: brani_(fatto.tolti) }));
+                    // L'esito della scansione che si legge nelle Impostazioni
+                    // diceva «rinviate»: adesso sono tolte.
+                    libreria.esito.scrivi((prima) =>
+                      prima === null
+                        ? prima
+                        : {
+                            ...prima,
+                            tolti: prima.tolti + fatto.tolti,
+                            rimozioniRinviate: 0,
+                            daConfermare: null,
+                            numeri: fatto.numeri,
+                          },
+                    );
+                    await ricarica();
+                    await caricaVista();
+                    // Il numero accanto a ogni playlist: un brano tolto esce
+                    // anche dalle playlist.
+                    void ricaricaPlaylist();
+                  } catch (e) {
+                    segnalaErrore(e);
+                  }
+                })();
+              }}
+            />
+          )}
+
+          {daIndossare?.esame && (
+            <ConfermaSkin
+              // Come per le rimozioni: un'altra skin, un'altra risposta.
+              key={daIndossare.id}
+              nome={daIndossare.nome}
+              esame={daIndossare.esame}
+              onChiudi={skinFinestra.nonOraEsaminata}
+              onIndossa={skinFinestra.indossaEsaminata}
+            />
+          )}
+
+          {skinFinestra.daTenere !== null && (
+            <TieniSkin
+              // Una skin nuova, una domanda nuova col suo conto da quindici.
+              key={chiaveDellApertura(skinFinestra.daTenere)}
+              daTenere={skinFinestra.daTenere}
+              onTieni={skinFinestra.tieniSkin}
+              onTorna={() => void skinFinestra.tornaIndietro()}
+            />
+          )}
+
+          {skinFinestra.daSostituire !== null && (
+            <ConfermaSostituzione
+              // Un'altra domanda, anche sullo stesso file: col percorso come chiave
+              // la stessa domanda rifatta in fretta riusava la finestrella col
+              // cancello già consumato, e non rispondeva più (R04b-7).
+              key={chiaveDellApertura(skinFinestra.daSostituire)}
+              domanda={skinFinestra.daSostituire.domanda}
+              onChiudi={skinFinestra.annullaSostituzione}
+              onSostituisci={() => void skinFinestra.confermaSostituzione()}
+            />
+          )}
+
+          {daAggiungere && (
+            <AggiungiAPlaylist
+              brani={daAggiungere}
+              playlist={playlist}
+              onChiudi={() => setDaAggiungere(null)}
+              onFatto={(fatta) => {
+                // La finestrella si chiude: la notizia della riuscita — e dei
+                // brani che nel frattempo non c'erano più — la dice la fascia.
+                setNotizia(fraseDellAggiunta(fatta));
+                void ricaricaPlaylist();
+              }}
+            />
+          )}
+
+          {creandoPlaylist && (
+            <Chiedi
+              titolo={t("dialog.newPlaylist")}
+              etichetta={t("rules.name")}
+              conferma={t("addTo.create")}
+              onChiudi={() => setCreandoPlaylist(false)}
+              onRispondi={(nome) => {
+                setCreandoPlaylist(false);
+                ipc
+                  .playlistCrea(nome)
+                  .then((creata) => {
+                    // Da `apriPlaylist` e non dritta: «Crea» si tocca anche da
+                    // Esplora, dalle Impostazioni, da Recenti, e la playlist
+                    // nuova restava nascosta sotto di loro.
+                    apriPlaylist(creata);
+                    return ricaricaPlaylist();
+                  })
+                  .catch(segnalaErrore);
+              }}
+            />
+          )}
+
+          {chiediNome && (
+            <Chiedi
+              titolo={chiediNome.titolo}
+              etichetta={t("rules.name")}
+              {...(chiediNome.iniziale !== undefined ? { iniziale: chiediNome.iniziale } : {})}
+              conferma={chiediNome.conferma}
+              onChiudi={() => setChiediNome(null)}
+              onRispondi={(nome) => {
+                setChiediNome(null);
+                chiediNome.fai(nome).catch(segnalaErrore);
+              }}
+            />
+          )}
+
+          {daRinominare && (
+            <Chiedi
+              titolo={t("dialog.renamePlaylist")}
+              etichetta={t("rules.name")}
+              iniziale={daRinominare.name}
+              conferma={t("dialog.rename")}
+              onChiudi={() => setDaRinominare(null)}
+              onRispondi={(nome) => {
+                const quale = daRinominare;
+                setDaRinominare(null);
+                ipc
+                  .playlistRinomina(quale.id, nome)
+                  .then((cambiata) => {
+                    aggiornaPlaylist(cambiata);
+                    return ricaricaPlaylist();
+                  })
+                  .catch(segnalaErrore);
+              }}
+            />
+          )}
+
+          {!MOBILE && creandoTema && (
+            <NuovoTema
+              skin={skin}
+              baseIniziale={baseTema}
+              onChiudi={() => {
+                setCreandoTema(false);
+                setBaseTema(null);
+              }}
+              onCrea={creaTema}
+            />
+          )}
+
+          {ripristinando && (
+            <Ripristino
+              onChiudi={() => setRipristinando(false)}
+              onFatto={() => {
+                // Ascolti, voti, preferiti, playlist e cartelle sorvegliate sono
+                // cambiati sotto i piedi della vista aperta. Ricaricare è l'unico
+                // modo perché la navigazione non continui a mostrare i numeri di
+                // prima; la scansione la chiede la schermata stessa, perché è una
+                // decisione dell'utente e dura venti secondi. Le playlist hanno
+                // il loro elenco, e la skin scelta può essere quella del backup:
+                // si rilegge e si indossa, come dopo un profilo.
+                void ricarica();
+                void ricaricaPlaylist();
+                void ricaricaSkin();
+                rileggiSkin();
+              }}
+              // Per un ripristino che finisce dopo che la finestrella è stata
+              // chiusa con Escape: l'esito arriva qui invece che a nessuno.
+              onErrore={segnalaErrore}
+              onNotizia={setNotizia}
+            />
+          )}
+
+          {/* Inizio e fine della scansione, a chi ascolta lo schermo: la scheda
+            sta in Attività, che si apre e si chiude, e la regione no. */}
+        <ConScansione>{(scansione) => <AnnuncioScansione scansione={scansione} />}</ConScansione>
+        {/* La riga degli avvisi: una sola, in basso, e se ne vede uno alla
+            volta, il più nuovo (`avvisi.ts`, `RigaAvviso.tsx`). Qui si monta
+            una volta chi ha qualcosa da dire, fuori dalla parte della finestra
+            che lo schermo intero rende `inert`: le notizie, gli «Annulla», gli
+            stati, le conferme di fine lavoro. Quel che dura minuti — la
+            scansione, i download, l'aggiornamento — sta in Attività.
+
+            Prima erano una pila in basso e un contenitore aderente in cima
+            alla pagina, e insieme coprivano mezzo elenco. Con lo Studio aperto
+            questa è sotto di lui e inerte, e parla la sua. */}
+        <PilaToast>
+          {/* Non col primo avvio, che le mostra da sé, né sotto lo Studio, che
+              le mostra sopra di sé: una chiave della riga ha una copia viva
+              sola, o smontandosi l'una toglierebbe l'altra. */}
+          {!primoVisibile && !studioVisibile && notizieDiFascia}
+          <AvvisoCoda onErrore={segnalaErrore} />
+          {avvisoCancellata}
+          {avvisoSostituita}
+          <AvvisiInsieme onErrore={segnalaErrore} />
+          {avvisiDiStato(() => undefined)}
+          <StrisciaSpecchio onErrore={segnalaErrore} />
+          <ConImportazioni>
+            {(importazioni) => (
+              <ToastImportazioni
+                stato={importazioni.stato}
+                rientro={importazioni.rientro}
+                giaLì={vista === "importazioni"}
+                onApri={() => vaiA("importazioni")}
+                onChiudiRientro={importazioni.dimenticaRientro}
+              />
+            )}
+          </ConImportazioni>
+          <AvvisoAggiornamentoBreve onVedi={apriAttivita} onErrore={segnalaErrore} />
+        </PilaToast>
+        {/* Una volta sola, sul computer e sul telefono: la risposta la ricorda
+            il nucleo, e il componente ha le parole di tutti e due. */}
+        <PropostaSottofondo
+          pronta={propostaPuoMostrarsi}
+          onErrore={segnalaErrore}
+          onNotizia={setNotizia}
+        />
+        {attivitaAperta && (
+          <FinestraAttivita onChiudi={() => setAttivitaAperta(false)}>
+            {contenutoAttivita(() => setAttivitaAperta(false), true)}
+          </FinestraAttivita>
+        )}
 
         {/* Un menù per apertura, e ognuno chiude soltanto sé stesso: sul
             telefono un menù aperto mentre il precedente scendeva riusava il
@@ -5936,6 +7241,76 @@ export function App() {
             onChiudi={() => setMenu(chiusuraDi(menu))}
           />
         )}
+
+          {salvando !== null && (
+            <SalvatoIn
+              brano={salvando}
+              playlist={playlist}
+              onFatto={({ preferito, playlist: toccate }) => {
+                if (preferito !== null) void scriviPreferito(salvando, preferito);
+                for (const p of toccate) aggiornaPlaylist(p);
+              }}
+              onCreata={() => void ricaricaPlaylist()}
+              onErrore={segnalaErrore}
+              onChiudi={() => setSalvando(null)}
+            />
+          )}
+          {MOBILE && aggiungendo !== null && (
+            <AggiungiBrani
+              playlist={aggiungendo.id}
+              nome={aggiungendo.name}
+              origine={origineIpc}
+              onAggiungi={(brano) => aggiungiAllaPlaylist(aggiungendo.id, brano)}
+              onErrore={segnalaErrore}
+              onChiudi={() => setAggiungendo(null)}
+            />
+          )}
+          {MOBILE && modificando !== null && (
+            <ModificaPlaylist
+              playlist={modificando}
+              copertine={braniPlaylist.map((b) => b.coverArtHash)}
+              onCambiata={aggiornaPlaylist}
+              onRiordina={
+                braniPlaylist.length > 1
+                  ? () =>
+                      cambiaVistaPagina({
+                        riordino: true,
+                        ordine: "personalizzato",
+                        frase: "",
+                      })
+                  : undefined
+              }
+              onErrore={segnalaErrore}
+              onChiudi={() => setModificando(null)}
+            />
+          )}
+          {MOBILE && pannelloAperto && (
+            <PannelloLaterale
+              onChiudi={() => setPannelloAperto(false)}
+              attivita={(chiudi) => contenutoAttivita(chiudi, false)}
+              onInsieme={apriFinestra}
+              onRecenti={() => vaiA("cronologia")}
+              onImportazioni={() => vaiA("importazioni")}
+              onIncollaLink={() => setImportandoLink(true)}
+              onCartelle={() => apriSezione("cartelle", true)}
+              onImpostazioni={() => {
+                vaiA("impostazioni");
+                setDentroLaSezione(false);
+                sezioneDaFuori.current = false;
+              }}
+              onDona={dona}
+              onDispositivo={apriDispositivo}
+              onCollega={() => apriSezione("dispositivi", true)}
+              onConnect={inSessione ? undefined : () => setConnectAperto(true)}
+            />
+          )}
+          {MOBILE && connectAperto && !inSessione && (
+            <PannelloConnect
+              suonaQui={conBrano}
+              onChiudi={() => setConnectAperto(false)}
+              onErrore={segnalaErrore}
+            />
+          )}
 
         {/* Ultimo figlio, e non per ordine di importanza: il velo del giro copre
             la finestra intera, quindi deve stare **dopo** tutto quel che potrebbe
@@ -5975,9 +7350,8 @@ export function App() {
           `VistaInsieme.guasto`.
 
           `LontanoInApp`: l'ascolto di `lontano:stato` e `lontano:link`, e le
-          tre finestrelle del collegamento via internet — chi chiede di
-          collegarsi, il link aperto da fuori, i dati mobili. Vedi
-          `parti/Dispositivi.tsx`. */}
+          finestrelle del collegamento via internet — chi chiede di
+          collegarsi, il link aperto da fuori. Vedi `parti/Dispositivi.tsx`. */}
       <div className="strato-domande">
         <InsiemeInApp onErrore={segnalaErrore} guasto={guasto} onChiudiGuasto={chiudiErrore} />
         <LontanoInApp onErrore={segnalaErrore} onNotizia={setNotizia} />
@@ -5998,7 +7372,7 @@ export function App() {
           lo Studio la copre: anche lì le notizie si vedono, e vanno dette. E
           fuori dalla fascia, perché nel primo avvio la fascia sta in un
           contenitore che si nasconde quando è vuoto (`.primo-avvisi:empty`). */}
-      <Annuncio testo={notizia} />
+      <Annuncio testo={notizia?.testo ?? null} />
       <Annuncio testo={avviso?.testo ?? null} />
       <Annuncio
         testo={

@@ -34,6 +34,7 @@ import { usePosizioneAlPasso } from "../riproduzione";
 import { statoSuono } from "../segnali";
 import { vibra } from "../vibra";
 import { Icona } from "./Icone";
+import { apriFinestra } from "./Insieme";
 
 /** Quanto in su basta per aprire «In riproduzione» trascinando. */
 const SU_PER_APRIRE = 32;
@@ -142,6 +143,12 @@ export const MiniLettore = memo(function MiniLettore({
   const brano = stato.brano;
   if (brano === null) return null;
   const mostra = branoDaMostrare(brano, stato.insieme, t);
+  const perche =
+    stato.insieme?.diritti === "ascolta"
+      ? t("together.rights.line.listen")
+      : stato.insieme?.diritti === "comanda"
+        ? t("together.rights.line.control")
+        : null;
   const suono = statoSuono(true, stato.inPausa);
 
   return (
@@ -175,6 +182,24 @@ export const MiniLettore = memo(function MiniLettore({
           </span>
         </span>
       </button>
+      {/* La sessione di «Ascolta insieme», qui e non in una fascia sopra la
+          pagina: il segno dove sta la musica, e il tocco apre la finestrella
+          con «Esci». */}
+      {stato.insieme !== null && (
+        <button
+          type="button"
+          className="tasto-mini tasto-insieme-mini"
+          // Perché i tasti accanto sono spenti, se lo sono: lo diceva la
+          // fascia della sessione, che col brano in vista non c'è più.
+          aria-label={
+            perche === null ? t("together.open") : `${t("together.open")}. ${perche}`
+          }
+          title={t("together.inSession")}
+          onClick={apriFinestra}
+        >
+          <Icona nome="i-insieme" dim={20} />
+        </button>
+      )}
       <button
         type="button"
         className="tasto-mini"

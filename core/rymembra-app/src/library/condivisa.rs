@@ -164,8 +164,8 @@ pub(crate) fn assicura_le_radici(connection: &Connection) -> Result<(), AppError
         .map_err(|err| db_error("cartelle sorvegliate di un brano condiviso", &err))
 }
 
-/// Il segno di quel che si ricorda: la generazione della libreria **e** le
-/// cartelle sorvegliate.
+/// Il segno di quel che si ricorda: la generazione della libreria, le
+/// cartelle sorvegliate **e** le misure del volume.
 ///
 /// Togliere una cartella non scrive su `tracks`, quindi non cambia la
 /// generazione, e un elenco ricordato sotto la generazione di prima servirebbe
@@ -173,11 +173,28 @@ pub(crate) fn assicura_le_radici(connection: &Connection) -> Result<(), AppError
 /// chiave fanno ricalcolare quel che le guarda. Restituisce anche la generazione
 /// da sola, che è quella che il catalogo dice a chi lo legge: letta **prima**,
 /// come in `Ricordate`.
+///
+/// Le misure per la stessa ragione: la passata del volume scrive su
+/// `track_intensita`, non su `tracks`, e un riassunto ricordato nasconderebbe
+/// le misure nuove ([`VolumeCatalogo`]) finché un tag o un ascolto non
+/// cambiassero la generazione. Quante sono e l'ultima scritta bastano a dire
+/// che qualcosa è cambiato; quale secchio, lo dicono le impronte. Il ricalcolo
+/// lo chiede al più il giro di chi legge — ogni cinque minuti —, e chi legge
+/// rilegge solo i secchi i cui brani hanno una misura nuova.
 fn segno(connection: &Connection) -> Result<(i64, i64), AppError> {
     let generazione = generazione(connection)?;
     let radici = crate::settings::read(connection, crate::settings::CHIAVE_CARTELLE)?;
+    let (misure, ultima): (i64, i64) = connection
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(tentato_at), 0) FROM track_intensita",
+            [],
+            |riga| Ok((riga.get(0)?, riga.get(1)?)),
+        )
+        .map_err(|err| db_error("misure del volume, per il catalogo", &err))?;
     let mut impronta = blake3::Hasher::new();
     impronta.update(&generazione.to_le_bytes());
+    impronta.update(&misure.to_le_bytes());
+    impronta.update(&ultima.to_le_bytes());
     impronta.update(radici.as_deref().unwrap_or_default().as_bytes());
     let mut otto = [0_u8; 8];
     otto.copy_from_slice(&impronta.finalize().as_bytes()[..8]);
@@ -1052,6 +1069,90 @@ pub struct BranoCatalogo {
     pub versione: String,
     /// Per un brano d'immagine CD, il pezzo.
     pub segmento: Option<Segmento>,
+    /// Quanto forte suona, se il proprietario lo sa: vedi [`VolumeCatalogo`].
+    ///
+    /// **Assente** dal JSON quando non c'è, e non `null` come gli altri campi
+    /// facoltativi: una riga senza volume resta identica, byte per byte, a
+    /// quella di un dispositivo che il campo non lo conosce — e con lei
+    /// l'impronta del suo secchio, che chi riceve confronta così com'è. Letto
+    /// con indulgenza ([`volume_indulgente`]): un valore storto vale «non c'è»,
+    /// non una pagina rifiutata e un secchio che non si chiude mai.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "volume_indulgente"
+    )]
+    pub volume: Option<VolumeCatalogo>,
+}
+
+/// Quanto forte suona un brano, come lo sa il suo proprietario: i tag
+/// ReplayGain del file e la sua misura EBU R128 (`crate::intensita`).
+///
+/// # Perché viaggia col catalogo
+///
+/// Perché chi suona un brano di un altro dispositivo non lo misura: dovrebbe
+/// scaricarlo per intero e decodificarlo, e su un telefono vuol dire batteria
+/// per un numero che il proprietario — un computer, di solito, attaccato alla
+/// corrente — ha già. È quel che fa chi suona musica dalla rete: il volume lo
+/// calcola chi la serve, e arriva col brano. Senza, una riga specchio suonava
+/// senza normalizzazione.
+///
+/// Ogni campo è facoltativo e manca dal JSON quando manca: un tag che il file
+/// non ha, una misura che il proprietario non ha ancora fatto. La misura vale
+/// solo intera — versione, LUFS e picco — e della versione di chi la riceve:
+/// un'altra versione misura un'altra cosa.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeCatalogo {
+    /// Il tag ReplayGain del brano, in dB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_brano_db: Option<f64>,
+    /// Il tag ReplayGain dell'album, in dB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_album_db: Option<f64>,
+    /// La versione della misura (`rymembra_play::intensita::VERSIONE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versione: Option<u32>,
+    /// L'intensità integrata, in LUFS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lufs: Option<f64>,
+    /// Il picco vero, lineare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picco: Option<f64>,
+    /// Quanto audio si è misurato, in millisecondi: pesa il brano nella media
+    /// del disco (`rymembra_play::intensita::dell_album`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durata_ms: Option<i64>,
+}
+
+impl VolumeCatalogo {
+    /// Niente da dire: allora il campo non parte affatto.
+    #[must_use]
+    pub fn e_vuoto(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Il campo `volume` letto con indulgenza: qualunque cosa non sia un oggetto
+/// [`VolumeCatalogo`] — un tipo sbagliato, un `null`, un elenco — vale `None`.
+/// Una pagina rifiutata per un campo che serve solo al volume lascerebbe il
+/// secchio aperto, e il giro dopo lo rileggerebbe uguale: ogni cinque minuti,
+/// per sempre.
+///
+/// Solo un oggetto: `serde` accetterebbe anche un elenco, campo per posizione,
+/// e `[1, 2]` diventerebbe due tag che nessuno ha mandato.
+fn volume_indulgente<'de, D>(entrata: D) -> Result<Option<VolumeCatalogo>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let valore = serde_json::Value::deserialize(entrata)?;
+    if !valore.is_object() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value::<VolumeCatalogo>(valore)
+        .ok()
+        .filter(|volume| !volume.e_vuoto()))
 }
 
 /// Un secchio nel riassunto del catalogo.
@@ -1097,7 +1198,20 @@ const COLONNE_CATALOGO: &str = "t.id, t.title, t.artist, t.album, t.album_key, t
      COALESCE(t.immagine, t.path), t.file_size, t.date_modified, t.inizio_cd, t.fine_cd,
      t.album_artist, t.genre, t.liked_at, t.rating_at, t.date_added, t.last_played_at,
      t.stats_updated_at, t.bitrate, t.sample_rate, t.channels, t.codec, t.track_key,
-     t.content_key, t.mb_recording_id, t.mb_release_group_id, t.mb_release_id";
+     t.content_key, t.mb_recording_id, t.mb_release_group_id, t.mb_release_id,
+     t.replaygain_track_db, t.replaygain_album_db, m.versione, m.lufs, m.picco, m.durata_ms";
+
+/// Da dove si leggono le [`COLONNE_CATALOGO`]: i brani, con la loro misura
+/// riuscita della versione di adesso, se c'è. Vedi [`VolumeCatalogo`].
+fn sorgente_del_catalogo() -> String {
+    format!(
+        "tracks t LEFT JOIN track_intensita m
+           ON m.track_id = t.id AND m.esito = '{}' AND m.versione = {}
+              AND m.lufs IS NOT NULL AND m.picco IS NOT NULL",
+        crate::intensita::OK,
+        rymembra_play::intensita::VERSIONE
+    )
+}
 
 /// Le righe condivise ([`CONDIVISO`]) che il **catalogo** manda: quelle la cui
 /// `track_key` sta nel tetto che chi riceve accetta
@@ -1162,7 +1276,29 @@ fn catalogo_da_riga(row: &Row<'_>) -> rusqlite::Result<BranoCatalogo> {
         dimensione: remoto.dimensione,
         versione: remoto.versione,
         segmento: remoto.segmento,
+        volume: volume_da_riga(row)?,
     })
+}
+
+/// Il volume di una riga del catalogo: le ultime sei [`COLONNE_CATALOGO`].
+/// Un numero che non è finito non parte; una misura a metà nemmeno.
+fn volume_da_riga(row: &Row<'_>) -> rusqlite::Result<Option<VolumeCatalogo>> {
+    let finito = |valore: Option<f64>| valore.filter(|v| v.is_finite());
+    let lufs = finito(row.get(37)?);
+    let picco = finito(row.get(38)?);
+    let versione = row
+        .get::<_, Option<i64>>(36)?
+        .and_then(|v| u32::try_from(v).ok());
+    let intera = versione.is_some() && lufs.is_some() && picco.is_some();
+    let volume = VolumeCatalogo {
+        tag_brano_db: finito(row.get(34)?),
+        tag_album_db: finito(row.get(35)?),
+        versione: versione.filter(|_| intera),
+        lufs: lufs.filter(|_| intera),
+        picco: picco.filter(|_| intera),
+        durata_ms: row.get::<_, Option<i64>>(39)?.filter(|d| intera && *d >= 0),
+    };
+    Ok((!volume.e_vuoto()).then_some(volume))
 }
 
 /// Il catalogo condiviso in riassunto, calcolato una volta per generazione
@@ -1213,7 +1349,8 @@ fn calcola_il_riassunto(
     let cosa = "riassunto del catalogo condiviso";
     let mut statement = connection
         .prepare_cached(&format!(
-            "SELECT {COLONNE_CATALOGO} FROM tracks t WHERE {CONDIVISO} AND {NEL_CATALOGO} ORDER BY t.id"
+            "SELECT {COLONNE_CATALOGO} FROM {} WHERE {CONDIVISO} AND {NEL_CATALOGO} ORDER BY t.id",
+            sorgente_del_catalogo()
         ))
         .map_err(|err| db_error(cosa, &err))?;
     let mut righe = statement.query([]).map_err(|err| db_error(cosa, &err))?;
@@ -1281,9 +1418,10 @@ pub fn pagina_catalogo(
     let generazione = generazione(connection)?;
     let mut statement = connection
         .prepare_cached(&format!(
-            "SELECT {COLONNE_CATALOGO} FROM tracks t
+            "SELECT {COLONNE_CATALOGO} FROM {}
               WHERE t.id BETWEEN ?1 AND ?2 AND {CONDIVISO} AND {NEL_CATALOGO}
-              ORDER BY t.id LIMIT ?3"
+              ORDER BY t.id LIMIT ?3",
+            sorgente_del_catalogo()
         ))
         .map_err(|err| db_error(cosa, &err))?;
     let brani = statement

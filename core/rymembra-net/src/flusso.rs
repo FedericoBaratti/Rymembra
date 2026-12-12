@@ -10,43 +10,68 @@
 //!
 //! # Perché *posizionabile* e non un flusso in avanti
 //!
-//! Perché un decodificatore non legge dall'inizio alla fine. Cerca i tag in
-//! testa, poi in coda — ID3v1 e APE stanno **dopo** l'audio — poi torna al
-//! primo fotogramma; e quando qualcuno sposta il cursore salta a metà. Con un
-//! flusso in avanti ognuno di quei gesti sarebbe il file intero scaricato per
-//! leggerne quattro kilobyte, tre volte prima ancora di sentire una nota.
+//! Perché un decodificatore non legge dall'inizio alla fine. Sonda la testa,
+//! per certi contenitori va a guardare in fondo — un Ogg legge l'ultima pagina
+//! per sapere quanto dura —, poi torna al primo fotogramma; e quando qualcuno
+//! sposta il cursore salta a metà, a volte bisecando. Con un flusso in avanti
+//! ognuno di quei gesti sarebbe il file intero scaricato per leggerne quattro
+//! kilobyte.
 //!
-//! Da qui la forma: una **finestra** di [`FINESTRA`] byte che scorre. Si legge
-//! dentro finché si può, e quando il cursore esce si chiede l'intervallo
-//! successivo con `Range`, che è la cosa per cui quell'intestazione esiste.
+//! # La forma: chi legge non chiede, e chi chiede non legge
 //!
-//! # La finestra dopo si chiede prima
+//! [`FlussoHttp`] è un cursore sopra un deposito ([`deposito`]): `read` prende
+//! quel che c'è e, se non c'è, aspetta che arrivi; `seek` sposta un numero e
+//! non tocca la rete. A chiedere i byte sono dei fili a parte, uno per
+//! richiesta, che li consegnano **mentre arrivano**
+//! ([`Sorgente::pezzo_a_tratti`]): il primo kilobyte di una risposta si usa
+//! senza aspettarne l'ultimo.
 //!
-//! Mentre si legge di fila, la finestra successiva parte su un filo suo
-//! (vedi [`ANTICIPO_DOPO`]). Senza, il decodificatore si fermava ad aspettarla
-//! ogni volta che arrivava in fondo a quella di adesso, e l'anello del motore
-//! vale circa tre secondi: sull'Internet Archive una richiesta costa due
-//! secondi prima del primo byte, più il tempo dei byte, e ogni finestra era un
-//! silenzio in mezzo alla canzone. Misurato su una linea da cinquanta kilobyte
-//! al secondo: fermo quattro secondi e mezzo al terzo secondo di brano, poi
-//! oltre quaranta all'undicesimo.
+//! Prima non era così, e si sentiva. Una finestra si poteva leggere solo
+//! quando era arrivata tutta; in anticipo se ne chiedeva una sola; e le
+//! richieste partivano una alla volta. Su una linea lenta ogni finestra era un
+//! silenzio in mezzo alla canzone — misurato sull'Internet Archive a cinquanta
+//! kilobyte al secondo: fermo quattro secondi e mezzo al terzo secondo di
+//! brano, poi oltre quaranta all'undicesimo.
 //!
 //! Un salto altrove rende inutile quel che si stava chiedendo, e la richiesta
-//! si lascia a metà ([`Sorgente::pezzo_finche`]) invece di contendere la linea
-//! alla finestra che serve.
+//! si lascia a metà invece di contendere la linea a quella che serve. Chi
+//! aspetta dei byte guarda la bandiera del motore ([`FlussoHttp::ascolta_annullo`])
+//! e smette appena qualcuno ha chiesto altro.
+//!
+//! # Due regole, un lettore solo
+//!
+//! Quanto tenere davanti, quante richieste insieme e quanta memoria lo dice la
+//! [`Politica`] con cui il flusso nasce, ed è la sola differenza fra le
+//! sorgenti:
+//!
+//! - **un catalogo di solo ascolto** ([`Politica::catalogo`], quella di
+//!   [`FlussoHttp::nuovo`] e [`FlussoHttp::da`]): una richiesta in volo, e in
+//!   mano due finestre al più, di [`FINESTRA_MASSIMA`] l'una;
+//! - **un file di chi ascolta** — su un altro suo dispositivo, in una sua
+//!   cartella cloud ([`Politica::ampia`], da [`FlussoHttp::da_con`]): più
+//!   richieste insieme, la testa del file tenuta, e davanti al cursore tanti
+//!   secondi di musica quanti la linea ne ha dimostrati necessari, entro un
+//!   massimo e un tetto di byte che sceglie chi apre il brano.
 //!
 //! # Niente disco, e non è un dettaglio implementativo
 //!
-//! Non c'è nessun file temporaneo, e non ci sarà. I termini di Jamendo — che è
-//! il primo catalogo per cui questo modulo esiste — vietano espressamente la
-//! cache e l'accesso fuori linea, e `TERMS.md` § 2 lo dice per iscritto. Quel
-//! che sta in memoria sono al più due finestre — quella che si legge e quella
-//! che sta arrivando — che si sovrascrivono mentre il brano avanza: alla fine
-//! dell'ascolto non ne resta niente, che è precisamente il patto.
+//! Non c'è nessun file temporaneo, e non ci sarà: tutto quel che questo modulo
+//! tiene sta in memoria e se ne va col flusso ([`FlussoHttp`] che cade chiude
+//! il deposito e lascia le richieste in volo).
 //!
-//! Il tetto è quindi un vincolo, non un'ottimizzazione. Un buffer che
+//! Per i cataloghi c'è di più. I termini di Jamendo — che è il primo catalogo
+//! per cui questo modulo esiste — vietano espressamente la cache e l'accesso
+//! fuori linea, e `TERMS.md` § 2 lo dice per iscritto. Quel che sta in memoria
+//! sono al più due finestre — quella che si legge e quella che sta arrivando —
+//! che si sovrascrivono mentre il brano avanza: alla fine dell'ascolto non ne
+//! resta niente, che è precisamente il patto.
+//!
+//! Lì il tetto è quindi un vincolo, non un'ottimizzazione. Un buffer che
 //! crescesse tenendo tutto quel che è passato sarebbe una copia del brano in
-//! memoria, e una copia in memoria è una copia.
+//! memoria, e una copia in memoria è una copia. Una prova lo tiene vero
+//! (`un_catalogo_non_tiene_mai_piu_di_due_finestre`): guarda il massimo dei
+//! byte avuti in mano e delle richieste insieme, salti compresi. Il buffer
+//! largo è solo per i byte che sono già di chi ascolta.
 //!
 //! # Cosa succede quando la rete cade a metà canzone
 //!
@@ -56,21 +81,43 @@
 //!
 //! Prima che succeda, però, si riprova, in due posti e non tre. La richiesta
 //! di un intervallo si ripete da sé per i guasti che passano da soli
-//! (`Rete::intervallo_finche`: tre tentativi con l'attesa che raddoppia, dentro
-//! un bilancio di tempo), e la finestra chiesta **in anticipo** che cade si
-//! richiede sul suo filo dopo una pausa che cresce ([`FlussoHttp`], vedi
-//! `forse_anticipa`), invece di restare spenta fino alla fine della finestra di
-//! adesso. Un terzo ciclo qui, attorno alla lettura in primo piano, no: vorrebbe
-//! dire una canzone che resta ferma per minuti invece di dire che non c'è rete.
+//! (`Rete::intervallo_verso`: tre tentativi con l'attesa che raddoppia, dentro
+//! un bilancio di tempo, ripartendo dal byte a cui si era arrivati), e una
+//! richiesta **in anticipo** che cade si rifà dopo una pausa che cresce
+//! ([`PAUSA_ANTICIPO`]): finché chi legge ha ancora byte davanti il guasto non
+//! lo vede nessuno. Arriva al decodificatore solo quando il byte che manca è
+//! quello che serve adesso. Un terzo ciclo lì, attorno alla lettura in primo
+//! piano, no: vorrebbe dire una canzone che resta ferma per minuti invece di
+//! dire che non c'è rete.
+//!
+//! # Quel che si misura
+//!
+//! Ogni flusso tiene i suoi conti ([`misure`]): richieste, byte, tempo al
+//! primo byte, attese di chi legge, quanto c'è davanti. Numeri soli — nessun
+//! indirizzo, nessun nome — che chi apre il brano può leggere
+//! ([`FlussoHttp::misure`]) per scrivere una riga di riassunto.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-use rymembra_domain::errors::{AppError, ErrorCode, ErrorCodeKind};
+use rymembra_domain::errors::{AppError, ErrorCode};
 
 use crate::http::{Cancello, Pezzo, Rete, Rimandi};
+
+mod deposito;
+pub mod misure;
+pub mod politica;
+
+// La linea finta del banco di prova: nelle prove di questo crate, e in quelle
+// di chi accende la feature per misurare il flusso sotto il motore vero.
+#[cfg(any(test, feature = "banco"))]
+pub mod banco;
+
+use deposito::Deposito;
+use misure::Misure;
+pub use politica::{Ampiezza, Politica};
 
 /// Quanto si chiede alla volta.
 ///
@@ -176,6 +223,34 @@ pub trait Sorgente: Send + Sync + std::fmt::Debug {
         let _ = avanti;
         self.pezzo(da, quanti)
     }
+
+    /// Come [`Self::pezzo_finche`], ma i byte si consegnano mentre arrivano:
+    /// `arriva` riceve ogni tratto, in ordine, con la lunghezza del file
+    /// quando si sa. Torna la lunghezza del file, se la sorgente l'ha detta.
+    ///
+    /// È la forma che [`FlussoHttp`] usa: chi suona mentre scarica usa i
+    /// primi byte di una richiesta senza aspettare gli ultimi. Una sorgente
+    /// che riceve tutto insieme — un blocco chiesto a un altro dispositivo —
+    /// non ha niente da guadagnare a spezzarlo, e tiene quella di serie, che
+    /// consegna un tratto solo a richiesta finita.
+    ///
+    /// Meno byte di `quanti`, in tutto, vuol dire la fine del file.
+    ///
+    /// # Errori
+    ///
+    /// Quelli di [`Self::pezzo_finche`]. I tratti consegnati prima di un
+    /// errore restano buoni.
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        let pezzo = self.pezzo_finche(da, quanti, avanti)?;
+        arriva(&pezzo.byte, pezzo.totale);
+        Ok(pezzo.totale)
+    }
 }
 
 /// Un indirizzo, letto a intervalli.
@@ -268,13 +343,81 @@ impl Sorgente for DaRete {
                 Err(err) => return Err(err),
             },
         };
+        self.ricorda(&pezzo);
+        Ok(pezzo)
+    }
+
+    /// Come [`Self::pezzo_finche`], coi byte consegnati mentre arrivano: lo
+    /// stesso nodo ricordato, lo stesso ritorno all'indirizzo di partenza
+    /// quando il nodo non risponde più.
+    ///
+    /// Se il nodo ricordato cade **dopo** aver consegnato dei byte, quelli
+    /// restano buoni e all'indirizzo di partenza si chiede solo il resto: sono
+    /// gli stessi byte dello stesso file, da un nodo o dall'altro.
+    fn pezzo_a_tratti(
+        &self,
+        da: u64,
+        quanti: u64,
+        avanti: &dyn Fn() -> bool,
+        arriva: &mut dyn FnMut(&[u8], Option<u64>),
+    ) -> Result<Option<u64>, AppError> {
+        let ricordato = self.nodo.lock().map(|n| n.clone()).unwrap_or(None);
+        // In una cella: lo aggiorna la chiusura che conta, e lo legge il ramo
+        // che riparte dall'indirizzo di partenza.
+        let consegnati = std::cell::Cell::new(0_u64);
+        let mut conta = |tratto: &[u8], totale: Option<u64>| {
+            consegnati.set(
+                consegnati
+                    .get()
+                    .saturating_add(u64::try_from(tratto.len()).unwrap_or(0)),
+            );
+            arriva(tratto, totale);
+        };
+        let pezzo = match &ricordato {
+            None => self
+                .rete
+                .intervallo_a_tratti(&self.url, da, quanti, avanti, &mut conta)?,
+            Some(nodo) => match self
+                .rete
+                .intervallo_a_tratti(nodo, da, quanti, avanti, &mut conta)
+            {
+                Ok(pezzo) => pezzo,
+                // Come in `pezzo_finche` (R08-7): il nodo si dimentica, e si
+                // chiede una volta all'indirizzo di partenza. Un annullo no.
+                Err(err) if !matches!(err.code(), ErrorCode::InternalAborted { .. }) => {
+                    if let Ok(mut ricordo) = self.nodo.lock() {
+                        *ricordo = None;
+                    }
+                    let fatti = consegnati.get();
+                    let resta = quanti.saturating_sub(fatti);
+                    if resta == 0 {
+                        return Ok(None);
+                    }
+                    self.rete.intervallo_a_tratti(
+                        &self.url,
+                        da.saturating_add(fatti),
+                        resta,
+                        avanti,
+                        &mut conta,
+                    )?
+                }
+                Err(err) => return Err(err),
+            },
+        };
+        self.ricorda(&pezzo);
+        Ok(pezzo.totale)
+    }
+}
+
+impl DaRete {
+    /// Ricorda il nodo a cui la risposta è arrivata, se è la prima a dirlo.
+    fn ricorda(&self, pezzo: &Pezzo) {
         if let Some(nuovo) = pezzo.url_finale.as_ref()
             && let Ok(mut nodo) = self.nodo.lock()
             && nodo.is_none()
         {
             *nodo = Some(nuovo.clone());
         }
-        Ok(pezzo)
     }
 }
 
@@ -283,136 +426,35 @@ impl Sorgente for DaRete {
 /// Implementa `Read + Seek + Send + Sync`, cioè esattamente quel che
 /// `rymembra_play::Flusso` chiede — e quel che `rymembra_app::files::ReadSeek`
 /// riconosce da sé, avendo un'implementazione generale.
+///
+/// È la parte di chi legge: un cursore e una porta sul [`Deposito`], dove
+/// stanno i byte arrivati e chi decide quali chiedere.
 #[derive(Debug)]
 pub struct FlussoHttp {
-    /// Da dove arrivano i byte. Condivisa, perché la finestra dopo la chiede
-    /// un altro filo: vedi [`Anticipo`].
-    sorgente: Arc<dyn Sorgente>,
-    /// Quanto è lungo il file, quando il servizio lo dichiara.
-    totale: Option<u64>,
+    /// I byte arrivati, quelli in arrivo, e chi li chiede.
+    deposito: Arc<Deposito>,
     /// Dove è il cursore, dal punto di vista di chi legge.
     posizione: u64,
-    /// La finestra in memoria.
-    finestra: Vec<u8>,
-    /// A quale byte del file corrisponde il primo byte della finestra.
-    inizio: u64,
-    /// Quanto si chiederà alla prossima richiesta.
-    ///
-    /// Parte da [`FINESTRA`], raddoppia a ogni riempimento che riprende da dove
-    /// finiva il precedente — cioè mentre si legge di fila — e torna a
-    /// [`FINESTRA`] al primo salto vero. Vedi [`FINESTRA_MASSIMA`].
-    passo: u64,
-    /// La finestra dopo questa, se la si sta già chiedendo.
-    anticipo: Option<Anticipo>,
-    /// Quante finestre anticipate di fila sono cadute.
-    ///
-    /// Torna a zero alla prima che arriva. Decide quanto aspettare prima di
-    /// richiedere la prossima: vedi [`PAUSA_ANTICIPO`].
-    anticipi_caduti: u32,
-    /// Prima di quando non si richiede niente in anticipo, dopo un guasto.
-    anticipo_non_prima: Option<Instant>,
-    /// La prima pausa dopo un anticipo caduto. [`PAUSA_ANTICIPO`], tranne che
-    /// nelle prove, che non aspettano un secondo per vedere succedere una cosa.
-    pausa_anticipo: Duration,
     /// Alzata da chi suona quando la lettura in corso non serve più: un salto
     /// dopo un salto, un altro brano, uno stop. Vedi [`Self::ascolta_annullo`].
     annullo: Option<Arc<AtomicBool>>,
-}
-
-/// La finestra successiva, chiesta mentre si legge quella di adesso.
-///
-/// Un filo e non un compito asincrono perché in questo albero un runtime non
-/// c'è, e un filo per finestra — una ogni decina di secondi di musica, nel
-/// caso più fitto — non è un costo da contare.
-#[derive(Debug)]
-struct Anticipo {
-    /// Da quale byte comincia: è la fine della finestra che l'ha chiesta.
-    da: u64,
-    /// Il filo che la sta portando. `Option` solo per poterlo prendere con
-    /// `join` da un tipo che ha un `Drop`.
-    filo: Option<std::thread::JoinHandle<Result<Pezzo, AppError>>>,
-    /// Com'è andata, quando il filo ha finito e qualcuno l'ha guardato.
-    esito: Option<Result<Pezzo, AppError>>,
-    /// Alzata quando la finestra non serve più.
-    lascia: Arc<AtomicBool>,
-}
-
-impl Anticipo {
-    /// Se il filo ha finito, ne prende l'esito — senza aspettarlo se non ha
-    /// finito.
-    ///
-    /// È la domanda che mancava: fino alla 2.4.0 una finestra anticipata caduta
-    /// si scopriva soltanto arrivandoci, e fino ad allora restava lì a occupare
-    /// il posto, cioè a impedire che se ne chiedesse un'altra. La lettura
-    /// anticipata si spegneva per il resto della finestra, e alla finestra dopo
-    /// si tornava al silenzio che esiste per togliere.
-    fn raccogli(&mut self) {
-        if self
-            .filo
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
-        {
-            self.esito = Some(Self::fine(self.filo.take()));
-        }
-    }
-
-    /// Aspetta il filo, se c'è ancora, e restituisce la finestra se è arrivata.
-    fn aspetta(&mut self) -> Option<Pezzo> {
-        if self.filo.is_some() {
-            self.esito = Some(Self::fine(self.filo.take()));
-        }
-        self.esito.take().and_then(Result::ok)
-    }
-
-    /// L'esito di un filo finito. Un filo caduto in panico vale un guasto di
-    /// lettura: da qui non si distingue, e per chi legge è la stessa cosa.
-    fn fine(
-        filo: Option<std::thread::JoinHandle<Result<Pezzo, AppError>>>,
-    ) -> Result<Pezzo, AppError> {
-        filo.and_then(|filo| filo.join().ok()).unwrap_or_else(|| {
-            Err(lettura_interrotta(
-                "il filo della finestra anticipata è caduto".to_owned(),
-            ))
-        })
-    }
-
-    /// È caduta: il filo ha finito, e con un guasto.
-    fn caduto(&self) -> bool {
-        matches!(self.esito, Some(Err(_)))
-    }
-
-    /// È caduta perché qualcuno ha chiesto di smettere, non per la rete.
-    ///
-    /// Vedi [`FlussoHttp::forse_anticipa`]: un annullo non è un guasto, e non
-    /// deve far crescere la pausa prima della prossima finestra anticipata.
-    fn annullato(&self) -> bool {
-        matches!(
-            &self.esito,
-            Some(Err(err)) if err.code().kind() == ErrorCodeKind::InternalAborted
-        )
-    }
-}
-
-impl Drop for Anticipo {
-    /// Nessuno la aspetta più: che la richiesta si fermi al blocco dopo.
-    ///
-    /// Succede a ogni salto altrove e alla fine del brano. Il filo non si
-    /// aspetta — sarebbe proprio l'attesa da cui questo tipo esiste per
-    /// liberare — e se ne va da solo appena guarda la bandiera.
-    fn drop(&mut self) {
-        self.lascia.store(true, Ordering::Relaxed);
-    }
+    /// Alzata da chi decodifica mentre cerca un punto del brano. Vedi
+    /// [`Self::ascolta_ricerca`].
+    ricerca: Option<Arc<AtomicBool>>,
 }
 
 impl FlussoHttp {
-    /// Apre un indirizzo.
+    /// Apre un indirizzo di catalogo.
     ///
     /// Fa **una** richiesta subito, e non per impazienza: serve a sapere quanto
     /// è lungo il file. Senza quel numero `Seek(End)` non funziona, e
     /// `MediaSource::is_seekable` di symphonia risponde `false` — cioè il
-    /// cursore sparisce dalla finestra prima ancora che il brano cominci. La
-    /// finestra che torna non si butta: è l'inizio del file, che è la prima
-    /// cosa che il decodificatore chiederà.
+    /// cursore sparisce dalla finestra prima ancora che il brano cominci. Torna
+    /// appena il numero si sa, senza aspettare che la prima finestra sia
+    /// arrivata tutta: i suoi byte si leggono mentre arrivano.
+    ///
+    /// La politica è quella dei cataloghi ([`Politica::catalogo`]): una
+    /// richiesta per volta, due finestre in mano al più.
     ///
     /// I rimandi si seguono solo dove `cancello` dice di sì: vedi
     /// [`DaRete::nuova`].
@@ -425,243 +467,106 @@ impl FlussoHttp {
         Self::da(Box::new(DaRete::nuova(rete, url, cancello)))
     }
 
-    /// Come [`Self::nuovo`], da una sorgente qualunque.
+    /// Come [`Self::nuovo`], da una sorgente qualunque, con la politica
+    /// stretta dei cataloghi: chi non sceglie non tiene niente.
     ///
     /// # Errori
     ///
     /// Quelli della sorgente.
     pub fn da(sorgente: Box<dyn Sorgente>) -> Result<Self, AppError> {
-        let primo = sorgente.pezzo(0, FINESTRA)?;
+        Self::da_con(sorgente, Politica::catalogo())
+    }
+
+    /// Apre una sorgente con la politica che chi chiama ha scelto: quante
+    /// richieste insieme, quanto tenere davanti, quanta memoria. Vedi
+    /// [`Politica`].
+    ///
+    /// # Errori
+    ///
+    /// Quelli della sorgente.
+    pub fn da_con(sorgente: Box<dyn Sorgente>, politica: Politica) -> Result<Self, AppError> {
+        Self::aperto(Deposito::nuovo(Arc::from(sorgente), politica, None))
+    }
+
+    /// Come [`Self::da_con`], per chi apre con una scadenza: quando la
+    /// scadenza passa, chi la teneva alza `lasciato`, e il flusso si chiude da
+    /// sé — mentre si apre, mentre si riconosce il contenitore, o dopo —
+    /// lasciando le richieste in volo invece di portarle a termine per
+    /// nessuno.
+    ///
+    /// # Errori
+    ///
+    /// Quelli della sorgente, e una lettura interrotta se `lasciato` si alza
+    /// prima che il flusso sia aperto.
+    pub fn da_con_lasciabile(
+        sorgente: Box<dyn Sorgente>,
+        politica: Politica,
+        lasciato: Arc<AtomicBool>,
+    ) -> Result<Self, AppError> {
+        Self::aperto(Deposito::nuovo(
+            Arc::from(sorgente),
+            politica,
+            Some(lasciato),
+        ))
+    }
+
+    fn aperto(deposito: Arc<Deposito>) -> Result<Self, AppError> {
+        deposito.apri()?;
         Ok(Self {
-            sorgente: Arc::from(sorgente),
-            totale: primo.totale,
+            deposito,
             posizione: 0,
-            finestra: primo.byte,
-            inizio: 0,
-            passo: FINESTRA,
-            anticipo: None,
-            anticipi_caduti: 0,
-            anticipo_non_prima: None,
-            pausa_anticipo: PAUSA_ANTICIPO,
             annullo: None,
+            ricerca: None,
         })
+    }
+
+    /// Le misure di questo flusso: quante richieste, quanto lente, quanto è
+    /// rimasto fermo chi legge. Si possono tenere e leggere anche dopo che il
+    /// flusso è stato chiuso. Vedi [`misure`].
+    #[must_use]
+    pub fn misure(&self) -> Arc<Misure> {
+        self.deposito.misure()
     }
 
     /// Smette di aspettare la rete quando `annullo` si alza.
     ///
-    /// La richiesta della finestra che serve adesso la guarda fra un blocco e
-    /// l'altro del corpo e durante le pause fra un tentativo e l'altro
-    /// ([`Rete::intervallo_finche`]), e restituisce `internal.aborted`: chi
+    /// Chi legge aspetta i byte sul deposito, e mentre aspetta guarda la
+    /// bandiera: alzata, la lettura torna subito con `internal.aborted`, e chi
     /// legge — il decodificatore di `rymembra-play` — riconosce l'annullo per
     /// quel che è, e non mostra «Riprova» per una lettura che nessuno vuole
-    /// più. Solo la connessione stessa non si interrompe: la scadenza di
-    /// [`Rete`] è il suo tetto.
+    /// più. Le richieste in volo non si fermano per questo: quelle che dopo il
+    /// salto non servono più le lascia la prima lettura dal punto nuovo.
     pub fn ascolta_annullo(&mut self, annullo: Arc<AtomicBool>) {
         self.annullo = Some(annullo);
     }
 
-    /// Dove finisce la finestra che si ha in mano.
-    fn fine(&self) -> u64 {
-        self.inizio
-            .saturating_add(u64::try_from(self.finestra.len()).unwrap_or(0))
-    }
-
-    /// Chiede la finestra dopo, se è il momento.
+    /// Chiede poco, e niente in anticipo, finché `in_corso` è alzata.
     ///
-    /// Il momento è quando si sta leggendo di fila da abbastanza byte: vedi
-    /// [`ANTICIPO_DOPO`]. Non lo è quando una richiesta è già in volo, quando la
-    /// finestra è l'ultima, e quando il filo non si riesce a far partire:
-    /// allora si torna a chiedere la finestra quando serve, come prima.
+    /// La alza chi decodifica mentre cerca un punto del brano: un FLAC o un
+    /// Ogg si cercano per bisezione, una decina di letture brevi sparse per il
+    /// file. Trattate come letture di chi suona, ognuna farebbe partire la sua
+    /// lettura anticipata — buttata un istante dopo — e la banda la
+    /// toglierebbe alla sonda successiva. Con la bandiera alzata ogni sonda è
+    /// una richiesta piccola e sola; quando le sonde si stringono intorno al
+    /// punto, una richiesta un po' più larga le copre tutte.
     ///
-    /// # Quando una finestra anticipata cade
-    ///
-    /// Si lascia andare **subito**, e se ne chiede un'altra dopo una pausa che
-    /// raddoppia a ogni guasto di fila ([`PAUSA_ANTICIPO`]). Fino alla 2.4.0 la
-    /// finestra caduta restava in mano fino alla fine di quella di adesso, e
-    /// in quel tempo non se ne chiedeva un'altra: un guasto di un istante
-    /// spegneva la lettura anticipata per dieci secondi di musica, e si
-    /// tornava a fermarsi alla fine di ogni finestra.
-    ///
-    /// # Quando una finestra è l'ultima
-    ///
-    /// Quando la fine è dichiarata e ci si è arrivati. Senza una lunghezza
-    /// dichiarata, quando la sorgente ha dato meno di quel che si era chiesto,
-    /// che è il suo modo di dire che il file è finito. Con la lunghezza
-    /// dichiarata la seconda regola non vale: certi nodi tagliano ogni risposta
-    /// a un tetto loro, e una finestra corta con il file ancora lontano dalla
-    /// fine non vuol dire niente — fino alla 2.4.0 spegneva la lettura
-    /// anticipata per tutto il brano.
-    fn forse_anticipa(&mut self) {
-        if let Some(anticipo) = self.anticipo.as_mut() {
-            anticipo.raccogli();
-            if !anticipo.caduto() {
-                return;
-            }
-            // Lasciata a metà da un annullo: si butta e basta. Non è la rete
-            // che ha detto di no, e contarla fra i guasti farebbe aspettare la
-            // finestra dopo per un salto che qualcuno ha appena chiesto.
-            let annullato = anticipo.annullato();
-            self.anticipo = None;
-            if !annullato {
-                self.anticipi_caduti = self.anticipi_caduti.saturating_add(1);
-                self.anticipo_non_prima = Some(Instant::now() + self.pausa_dopo_un_guasto());
-            }
-        }
-        // Con un annullo in corso non se ne chiede un'altra: nascerebbe già
-        // morta, e a ogni lettura dentro la finestra ne nascerebbe una nuova —
-        // un filo al colpo, buttato via un istante dopo. La chiederà la prima
-        // lettura dopo che il comando l'avrà riabbassato.
-        if self
-            .annullo
-            .as_ref()
-            .is_some_and(|annullo| annullo.load(Ordering::Acquire))
-        {
-            return;
-        }
-        if self
-            .anticipo_non_prima
-            .is_some_and(|non_prima| Instant::now() < non_prima)
-        {
-            return;
-        }
-        let lunghezza = u64::try_from(self.finestra.len()).unwrap_or(0);
-        let fine = self.fine();
-        let ultima = match self.totale {
-            Some(totale) => fine >= totale,
-            None => lunghezza < self.passo,
-        };
-        if ultima {
-            return;
-        }
-        let letti = self.posizione.saturating_sub(self.inizio);
-        if letti < ANTICIPO_DOPO && letti.saturating_mul(2) < lunghezza {
-            return;
-        }
-        // Lo stesso passo che `riempi` sceglierà arrivando qui di fila: la
-        // finestra chiesta prima è quella che si sarebbe chiesta dopo.
-        let quanti = self.passo.saturating_mul(2).min(FINESTRA_MASSIMA);
-        let lascia = Arc::new(AtomicBool::new(false));
-        let bandiera = Arc::clone(&lascia);
-        let sorgente = Arc::clone(&self.sorgente);
-        // Anche l'annullo di chi suona, non soltanto la bandiera di questa
-        // finestra. La finestra anticipata è quella che [`Self::riempi`]
-        // **aspetta** con un `join` quando il cursore ci arriva prima di lei, e
-        // finché il filo guardava soltanto la sua bandiera quell'attesa non la
-        // interrompeva nessuno: il salto, il brano dopo o lo stop premuti
-        // mentre un nodo lento consegnava a goccia restavano in fila dietro
-        // una richiesta che poteva durare fino alla scadenza della rete.
-        let annullo = self.annullo.clone();
-        let filo = std::thread::Builder::new()
-            .name("flusso-anticipo".to_owned())
-            .spawn(move || {
-                sorgente.pezzo_finche(fine, quanti, &|| {
-                    !bandiera.load(Ordering::Relaxed)
-                        && !annullo
-                            .as_ref()
-                            .is_some_and(|annullo| annullo.load(Ordering::Acquire))
-                })
-            })
-            .ok();
-        if filo.is_some() {
-            self.anticipo = Some(Anticipo {
-                da: fine,
-                filo,
-                esito: None,
-                lascia,
-            });
-        }
-    }
-
-    /// Quanto aspettare prima di richiedere una finestra anticipata, dopo
-    /// [`Self::anticipi_caduti`] guasti di fila.
-    fn pausa_dopo_un_guasto(&self) -> Duration {
-        let raddoppi = self.anticipi_caduti.saturating_sub(1).min(8);
-        self.pausa_anticipo
-            .saturating_mul(1_u32 << raddoppi)
-            .min(PAUSA_ANTICIPO_MASSIMA)
+    /// Non vale per la politica dei cataloghi, che resta com'è.
+    pub fn ascolta_ricerca(&mut self, in_corso: Arc<AtomicBool>) {
+        self.ricerca = Some(in_corso);
     }
 
     /// Quanto è lungo, se il servizio lo ha detto.
     #[must_use]
-    pub const fn lunghezza(&self) -> Option<u64> {
-        self.totale
+    pub fn lunghezza(&self) -> Option<u64> {
+        self.deposito.totale()
     }
+}
 
-    /// Il cursore sta dentro la finestra che si ha in mano.
-    fn dentro(&self) -> bool {
-        let fine = self
-            .inizio
-            .saturating_add(u64::try_from(self.finestra.len()).unwrap_or(0));
-        self.posizione >= self.inizio && self.posizione < fine
-    }
-
-    /// Chiede la finestra che contiene il cursore.
-    ///
-    /// Il passo raddoppia quando questa finestra riprende **esattamente** da
-    /// dove finiva quella di prima: è la firma di una lettura di fila, e una
-    /// lettura di fila è o un brano che suona o un decodificatore che sta
-    /// scorrendo per trovare un punto. In tutti e due i casi la prossima
-    /// richiesta si sa già che arriverà, e conviene che sia una invece di
-    /// quattro. Un salto vero riporta il passo a [`FINESTRA`], perché dopo un
-    /// salto quel che il decodificatore vuole sono di solito pochi kilobyte —
-    /// una testa di tag, una coda di indice — e chiederne due megabyte sarebbe
-    /// aspettare per niente.
-    ///
-    /// Se la finestra che serve è quella già chiesta in anticipo, si prende
-    /// quella — aspettandola, se non è ancora arrivata tutta. Se è un'altra,
-    /// l'anticipo si lascia **prima** di chiedere: tenerlo in volo vorrebbe
-    /// dire due richieste che si dividono la linea mentre qualcuno aspetta la
-    /// seconda.
-    fn riempi(&mut self) -> Result<(), AppError> {
-        let di_fila = self.fine() == self.posizione;
-        self.passo = if di_fila {
-            self.passo.saturating_mul(2).min(FINESTRA_MASSIMA)
-        } else {
-            FINESTRA
-        };
-        let posizione = self.posizione;
-        // La finestra anticipata si aspetta **mentre è ancora in mano**: il suo
-        // `Drop` alza la bandiera che la lascia, e lasciarla cadere prima del
-        // `join` voleva dire interrompere da sé la richiesta che si stava per
-        // aspettare — e poi rifarla da capo in primo piano. Una di un altro
-        // posto invece cade qui, prima della richiesta nuova.
-        let pronta = match self.anticipo.take() {
-            Some(mut anticipo) if anticipo.da == posizione => anticipo.aspetta(),
-            altro => {
-                drop(altro);
-                None
-            }
-        };
-        if pronta.is_some() {
-            // Una arrivata: la serie dei guasti è finita, e la prossima pausa
-            // riparte dalla prima.
-            self.anticipi_caduti = 0;
-            self.anticipo_non_prima = None;
-        }
-        // Un anticipo fallito si richiede qui, una volta, e non si racconta:
-        // il suo guasto è arrivato mentre nessuno aspettava, magari decine di
-        // secondi fa, e a decidere se la rete c'è è la richiesta di adesso.
-        let pezzo = match (pronta, self.annullo.as_ref()) {
-            (Some(pezzo), _) => pezzo,
-            (None, Some(annullo)) => {
-                let annullo = Arc::clone(annullo);
-                self.sorgente
-                    .pezzo_finche(self.posizione, self.passo, &|| {
-                        !annullo.load(Ordering::Acquire)
-                    })?
-            }
-            (None, None) => self.sorgente.pezzo(self.posizione, self.passo)?,
-        };
-        self.inizio = self.posizione;
-        self.finestra = pezzo.byte;
-        // La lunghezza si impara alla prima risposta che la dichiara e non si
-        // disimpara più: certi servizi la mettono solo sulla prima risposta, e
-        // un cursore che sparisce a metà brano perché la seconda taceva sarebbe
-        // un difetto invisibile in prova e ovvio in uso.
-        if self.totale.is_none() {
-            self.totale = pezzo.totale;
-        }
-        Ok(())
+impl Drop for FlussoHttp {
+    /// Il brano è chiuso: le richieste in volo si lasciano, e quel che era in
+    /// memoria si butta. Alla fine dell'ascolto non ne resta niente.
+    fn drop(&mut self) {
+        self.deposito.chiudi();
     }
 }
 
@@ -670,37 +575,18 @@ impl Read for FlussoHttp {
         if buf.is_empty() {
             return Ok(0);
         }
-        // Oltre la fine dichiarata non si chiede niente: una richiesta con un
-        // `Range` che comincia dopo l'ultimo byte è un 416. `Rete::intervallo`
-        // lo riconosce come la fine — è così che la scopre un flusso senza
-        // lunghezza dichiarata — ma con la lunghezza in mano è una richiesta
-        // per niente.
-        if self.totale.is_some_and(|t| self.posizione >= t) {
-            return Ok(0);
-        }
-        if !self.dentro() {
-            self.riempi().map_err(da_app)?;
-        }
-        let scarto = usize::try_from(self.posizione.saturating_sub(self.inizio)).unwrap_or(0);
-        let Some(resto) = self.finestra.get(scarto..) else {
-            return Ok(0);
-        };
-        if resto.is_empty() {
-            // La sorgente non ha più niente: è la fine, anche se nessuno aveva
-            // dichiarato una lunghezza.
-            return Ok(0);
-        }
-        let quanti = resto.len().min(buf.len());
-        let (da, a) = (resto.get(..quanti), buf.get_mut(..quanti));
-        if let (Some(da), Some(a)) = (da, a) {
-            a.copy_from_slice(da);
-            self.posizione = self
-                .posizione
-                .saturating_add(u64::try_from(quanti).unwrap_or(0));
-            self.forse_anticipa();
-            return Ok(quanti);
-        }
-        Ok(0)
+        let cercando = self
+            .ricerca
+            .as_ref()
+            .is_some_and(|in_corso| in_corso.load(std::sync::atomic::Ordering::Acquire));
+        let letti = self
+            .deposito
+            .leggi(self.posizione, buf, self.annullo.as_deref(), cercando)
+            .map_err(da_app)?;
+        self.posizione = self
+            .posizione
+            .saturating_add(u64::try_from(letti).unwrap_or(0));
+        Ok(letti)
     }
 }
 
@@ -710,7 +596,7 @@ impl Seek for FlussoHttp {
             SeekFrom::Start(quanto) => i128::from(quanto),
             SeekFrom::Current(scarto) => i128::from(self.posizione) + i128::from(scarto),
             SeekFrom::End(scarto) => {
-                let Some(totale) = self.totale else {
+                let Some(totale) = self.deposito.totale() else {
                     // Senza lunghezza non si sa dov'è la fine, e inventarsela
                     // vorrebbe dire consegnare al decodificatore dei tag letti
                     // dal posto sbagliato.
@@ -728,9 +614,10 @@ impl Seek for FlussoHttp {
                 "posizione negativa",
             ));
         }
-        // Spostarsi non chiede niente alla rete: la finestra si riempirà alla
-        // prima lettura che ne ha bisogno. È quel che rende gratis il `seek`
-        // alla fine e ritorno che ogni lettore di tag fa all'apertura.
+        // Spostarsi non chiede niente alla rete: i byte del punto nuovo si
+        // chiedono alla prima lettura che ne ha bisogno. È quel che rende
+        // gratis il `seek` alla fine e ritorno che ogni lettore di tag fa
+        // all'apertura.
         self.posizione = u64::try_from(nuova).unwrap_or(u64::MAX);
         Ok(self.posizione)
     }
@@ -822,6 +709,8 @@ pub fn lettura_interrotta(perche: String) -> AppError {
 mod prove {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     /// Un file finto in memoria, che conta quante volte gli si chiede qualcosa.
     #[derive(Debug)]
@@ -1138,9 +1027,8 @@ mod prove {
 
     /// Un valore che non si userà mai: le finte non falliscono.
     fn unreachable() -> FlussoHttp {
-        // Costruito da una sorgente vuota invece che con un `panic!`, che i
-        // lint di questo albero vietano — e che in una prova sarebbe comunque
-        // il modo peggiore di dire «qui non ci si arriva».
+        /// Una sorgente vuota: il flusso che ne esce è finito prima di
+        /// cominciare.
         #[derive(Debug)]
         struct Vuota;
         impl Sorgente for Vuota {
@@ -1152,19 +1040,7 @@ mod prove {
                 })
             }
         }
-        FlussoHttp {
-            sorgente: std::sync::Arc::new(Vuota),
-            totale: Some(0),
-            posizione: 0,
-            finestra: Vec::new(),
-            inizio: 0,
-            passo: FINESTRA,
-            anticipo: None,
-            anticipi_caduti: 0,
-            anticipo_non_prima: None,
-            pausa_anticipo: PAUSA_ANTICIPO,
-            annullo: None,
-        }
+        FlussoHttp::da(Box::new(Vuota)).expect("una sorgente vuota si apre")
     }
 
     /// Aspetta che una condizione diventi vera, per due secondi al più.
@@ -1238,28 +1114,38 @@ mod prove {
         );
     }
 
-    /// Una sorgente che la finestra anticipata non la consegna mai da sé.
+    /// Una sorgente che consegna subito solo quel che le si dice, e tutto il
+    /// resto mai da sé.
     ///
-    /// È una linea lenta portata all'estremo: quel che si chiede in anticipo
-    /// arriva solo se qualcuno lo aspetta abbastanza, e intanto la prova
-    /// guarda se viene lasciato.
+    /// È una linea lenta portata all'estremo: una richiesta che non comincia
+    /// da uno dei punti `svelti` arriva solo se qualcuno la aspetta
+    /// abbastanza, e intanto la prova guarda se viene lasciata. Di serie è
+    /// svelta solo la testa del file: l'apertura riesce, e la finestra dopo
+    /// resta in volo.
     #[derive(Debug)]
     struct Lenta {
         byte: Vec<u8>,
+        svelti: Mutex<Vec<u64>>,
         lasciate: std::sync::atomic::AtomicUsize,
     }
 
-    impl Sorgente for Lenta {
-        fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
+    impl Lenta {
+        fn fetta(&self, da: u64, quanti: u64) -> Pezzo {
             let inizio = usize::try_from(da).unwrap_or(usize::MAX);
             let fine = inizio
                 .saturating_add(usize::try_from(quanti).unwrap_or(0))
                 .min(self.byte.len());
-            Ok(Pezzo {
+            Pezzo {
                 byte: self.byte.get(inizio..fine).unwrap_or(&[]).to_vec(),
                 totale: Some(u64::try_from(self.byte.len()).unwrap_or(0)),
                 url_finale: None,
-            })
+            }
+        }
+    }
+
+    impl Sorgente for Lenta {
+        fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
+            self.pezzo_finche(da, quanti, &|| true)
         }
 
         fn pezzo_finche(
@@ -1268,6 +1154,14 @@ mod prove {
             quanti: u64,
             avanti: &dyn Fn() -> bool,
         ) -> Result<Pezzo, AppError> {
+            let svelta = self
+                .svelti
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&da);
+            if svelta {
+                return Ok(self.fetta(da, quanti));
+            }
             for _ in 0..1000 {
                 if !avanti() {
                     self.lasciate
@@ -1276,13 +1170,14 @@ mod prove {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            self.pezzo(da, quanti)
+            Ok(self.fetta(da, quanti))
         }
     }
 
     fn lenta() -> std::sync::Arc<Lenta> {
         std::sync::Arc::new(Lenta {
             byte: vec![3; usize::try_from(FINESTRA).unwrap_or(0) * 8],
+            svelti: Mutex::new(vec![0]),
             lasciate: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -1306,10 +1201,10 @@ mod prove {
 
     #[test]
     fn una_lettura_annullata_smette_di_aspettare_la_rete() {
-        // Con la bandiera, la finestra che serve adesso si chiede con
-        // `pezzo_finche`: alzata a metà attesa, la lettura torna subito invece
-        // di restare appesa alla rete per cinque secondi — il salto dopo un
-        // salto, sul cursore trascinato.
+        // Chi legge aspetta i byte che servono adesso guardando la bandiera:
+        // alzata a metà attesa, la lettura torna subito invece di restare
+        // appesa alla rete per cinque secondi — il salto dopo un salto, sul
+        // cursore trascinato.
         let sorgente = lenta();
         let mut flusso = FlussoHttp::da(Box::new(ALenta(Arc::clone(&sorgente)))).expect("si apre");
         let annullo = Arc::new(AtomicBool::new(false));
@@ -1334,16 +1229,63 @@ mod prove {
             partenza.elapsed()
         );
         filo.join().expect("il filo che alza la bandiera");
-        assert_eq!(sorgente.lasciate.load(Ordering::Relaxed), 1);
+        // La richiesta resta in volo finché serve a qualcuno: se chi legge
+        // torna lì la trova già a metà strada. La lascia il salto altrove, o
+        // la chiusura.
+        drop(flusso);
+        assert!(
+            entro_poco(|| sorgente.lasciate.load(Ordering::Relaxed) == 1),
+            "chiuso il flusso, la richiesta è rimasta in volo"
+        );
+    }
+
+    #[test]
+    fn un_apertura_lasciata_si_chiude_e_lascia_la_richiesta() {
+        // La scadenza di chi apre passa mentre la prima richiesta è ancora in
+        // viaggio. Alzata la bandiera, l'apertura torna con un errore e la
+        // richiesta si lascia, invece di portare a termine per nessuno i byte
+        // di un brano che nessuno aspetta più — e di toglierli, su una linea
+        // lenta, al brano che suona.
+        let sorgente = std::sync::Arc::new(Lenta {
+            byte: vec![3; usize::try_from(FINESTRA).unwrap_or(0) * 2],
+            svelti: Mutex::new(Vec::new()),
+            lasciate: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let lasciato = Arc::new(AtomicBool::new(false));
+        let alza = Arc::clone(&lasciato);
+        let filo = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            alza.store(true, Ordering::Release);
+        });
+        let partenza = Instant::now();
+        let esito = FlussoHttp::da_con_lasciabile(
+            Box::new(ALenta(Arc::clone(&sorgente))),
+            Politica::catalogo(),
+            lasciato,
+        );
+        assert!(
+            esito.is_err(),
+            "un'apertura lasciata non consegna un flusso"
+        );
+        assert!(
+            partenza.elapsed() < Duration::from_secs(2),
+            "ha aspettato {:?}",
+            partenza.elapsed()
+        );
+        filo.join().expect("il filo che alza la bandiera");
+        assert!(
+            entro_poco(|| sorgente.lasciate.load(Ordering::Relaxed) == 1),
+            "la richiesta dell'apertura lasciata è rimasta in volo"
+        );
     }
 
     #[test]
     fn l_annullo_ferma_anche_l_attesa_della_finestra_anticipata() {
         // Il cursore arriva in fondo alla finestra prima che la successiva,
-        // chiesta in anticipo, sia arrivata: `riempi` la aspetta. Il filo
-        // dell'anticipo guardava soltanto la sua bandiera, e l'annullo di chi
-        // suona — il salto, il brano dopo, lo stop — non lo raggiungeva: la
-        // lettura restava appesa per tutta la lentezza della linea.
+        // chiesta in anticipo, sia arrivata, e la aspetta. L'annullo di chi
+        // suona — il salto, il brano dopo, lo stop — deve raggiungere anche
+        // quell'attesa: la lettura restava appesa per tutta la lentezza della
+        // linea.
         let sorgente = lenta();
         let mut flusso = FlussoHttp::da(Box::new(ALenta(Arc::clone(&sorgente)))).expect("si apre");
         let annullo = Arc::new(AtomicBool::new(false));
@@ -1352,8 +1294,9 @@ mod prove {
         flusso
             .read_exact(&mut finestra)
             .expect("la prima finestra è già in mano");
-        assert!(
-            flusso.anticipo.is_some(),
+        assert_eq!(
+            flusso.deposito.in_volo(),
+            1,
             "la finestra dopo doveva essere già stata chiesta"
         );
 
@@ -1374,48 +1317,49 @@ mod prove {
             partenza.elapsed()
         );
         filo.join().expect("il filo che alza la bandiera");
-        assert!(sorgente.lasciate.load(Ordering::Relaxed) >= 1);
+        // E non l'ha chiesta una seconda volta per sé: era quella.
+        assert_eq!(flusso.deposito.in_volo(), 1);
     }
 
     #[test]
-    fn un_anticipo_annullato_non_conta_come_un_guasto() {
-        // Un annullo non è la rete che dice di no: la finestra anticipata
-        // lasciata a metà da un salto non deve far aspettare la prossima.
+    fn un_anticipo_lasciato_non_conta_come_un_guasto() {
+        // Una richiesta lasciata non è la rete che dice di no: la finestra
+        // anticipata lasciata a metà da un salto non deve far aspettare la
+        // prossima.
         let sorgente = lenta();
+        sorgente
+            .svelti
+            .lock()
+            .expect("il lucchetto delle svelte")
+            .push(FINESTRA * 5);
         let mut flusso = FlussoHttp::da(Box::new(ALenta(Arc::clone(&sorgente)))).expect("si apre");
-        let annullo = Arc::new(AtomicBool::new(false));
-        flusso.ascolta_annullo(Arc::clone(&annullo));
         let mut finestra = vec![0_u8; usize::try_from(FINESTRA.div_ceil(2)).unwrap_or(0)];
         flusso.read_exact(&mut finestra).expect("mezza finestra");
-        assert!(flusso.anticipo.is_some());
-        annullo.store(true, Ordering::Release);
-        let partenza = Instant::now();
-        while flusso.anticipo.as_ref().is_some_and(|a| a.filo.is_some())
-            && partenza.elapsed() < Duration::from_secs(2)
-        {
-            flusso.forse_anticipa();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert_eq!(flusso.deposito.in_volo(), 1, "la finestra dopo è in volo");
+        // Il salto altrove la lascia.
+        flusso
+            .seek(SeekFrom::Start(FINESTRA * 5))
+            .expect("il salto non chiede niente");
+        let mut poco = [0_u8; 16];
+        assert_eq!(flusso.read(&mut poco).expect("il punto nuovo arriva"), 16);
         assert!(
-            flusso.anticipo.is_none(),
-            "la finestra anticipata non ha sentito l'annullo"
+            entro_poco(|| sorgente.lasciate.load(Ordering::Relaxed) == 1),
+            "la finestra anticipata non è stata lasciata"
         );
-        annullo.store(false, Ordering::Release);
-        flusso.forse_anticipa();
         assert_eq!(
-            flusso.anticipi_caduti, 0,
-            "l'annullo contato come un guasto"
+            flusso.deposito.guasti(),
+            (0, false),
+            "la richiesta lasciata contata come un guasto"
         );
-        assert!(flusso.anticipo_non_prima.is_none());
     }
 
-    /// Una sorgente in cui la finestra anticipata arriva con un po' di ritardo,
-    /// e che conta quel che si chiede in primo piano.
+    /// Una sorgente in cui tutto, tranne la testa, arriva con un po' di
+    /// ritardo, e che ricorda ogni richiesta.
     #[derive(Debug)]
     struct Tarda {
         byte: Vec<u8>,
         lasciate: std::sync::atomic::AtomicUsize,
-        in_primo_piano: Mutex<Vec<u64>>,
+        chieste: Mutex<Vec<u64>>,
     }
 
     impl Tarda {
@@ -1434,11 +1378,7 @@ mod prove {
 
     impl Sorgente for Tarda {
         fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
-            self.in_primo_piano
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(da);
-            Ok(self.fetta(da, quanti))
+            self.pezzo_finche(da, quanti, &|| true)
         }
 
         fn pezzo_finche(
@@ -1447,6 +1387,13 @@ mod prove {
             quanti: u64,
             avanti: &dyn Fn() -> bool,
         ) -> Result<Pezzo, AppError> {
+            self.chieste
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(da);
+            if da == 0 {
+                return Ok(self.fetta(da, quanti));
+            }
             for _ in 0..60 {
                 if !avanti() {
                     self.lasciate
@@ -1493,7 +1440,7 @@ mod prove {
                 .map(|n| u8::try_from(n % 251).unwrap_or(0))
                 .collect(),
             lasciate: std::sync::atomic::AtomicUsize::new(0),
-            in_primo_piano: Mutex::new(Vec::new()),
+            chieste: Mutex::new(Vec::new()),
         });
         let mut flusso = FlussoHttp::da(Box::new(ATarda(std::sync::Arc::clone(&sorgente))))
             .unwrap_or_else(|_| unreachable());
@@ -1522,13 +1469,16 @@ mod prove {
             0,
             "la finestra in volo è stata lasciata invece di aspettarla"
         );
-        assert!(
-            !sorgente
-                .in_primo_piano
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&FINESTRA),
-            "la finestra anticipata è stata richiesta di nuovo in primo piano"
+        let quante = sorgente
+            .chieste
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|da| **da == FINESTRA)
+            .count();
+        assert_eq!(
+            quante, 1,
+            "la finestra anticipata è stata richiesta una seconda volta"
         );
     }
 
@@ -1539,6 +1489,11 @@ mod prove {
     #[test]
     fn un_salto_lascia_la_finestra_anticipata() {
         let sorgente = lenta();
+        sorgente
+            .svelti
+            .lock()
+            .expect("il lucchetto delle svelte")
+            .push(FINESTRA * 5);
         let mut flusso = FlussoHttp::da(Box::new(ALenta(std::sync::Arc::clone(&sorgente))))
             .unwrap_or_else(|_| unreachable());
         let mut blocco = vec![0_u8; usize::try_from(ANTICIPO_DOPO).unwrap_or(0)];
@@ -1707,30 +1662,17 @@ mod prove {
         );
     }
 
-    /// Una sorgente la cui prima richiesta anticipata cade, e che distingue le
-    /// richieste anticipate da quelle in primo piano.
+    /// Una sorgente in cui la prima richiesta della seconda finestra cade, e
+    /// che ricorda da dove comincia ogni richiesta.
     #[derive(Debug)]
     struct AnticipoCheCade {
         byte: Vec<u8>,
-        /// `(da, anticipata)`, nell'ordine.
-        viste: Mutex<Vec<(u64, bool)>>,
+        chieste: Mutex<Vec<u64>>,
     }
 
     impl AnticipoCheCade {
-        fn fetta(&self, da: u64, quanti: u64) -> Pezzo {
-            let inizio = usize::try_from(da).unwrap_or(usize::MAX);
-            let fine = inizio
-                .saturating_add(usize::try_from(quanti).unwrap_or(0))
-                .min(self.byte.len());
-            Pezzo {
-                byte: self.byte.get(inizio..fine).unwrap_or(&[]).to_vec(),
-                totale: Some(u64::try_from(self.byte.len()).unwrap_or(0)),
-                url_finale: None,
-            }
-        }
-
-        fn viste(&self) -> Vec<(u64, bool)> {
-            self.viste
+        fn chieste(&self) -> Vec<u64> {
+            self.chieste
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
@@ -1739,32 +1681,27 @@ mod prove {
 
     impl Sorgente for AnticipoCheCade {
         fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
-            self.viste
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((da, false));
-            Ok(self.fetta(da, quanti))
-        }
-
-        fn pezzo_finche(
-            &self,
-            da: u64,
-            quanti: u64,
-            _avanti: &dyn Fn() -> bool,
-        ) -> Result<Pezzo, AppError> {
-            let prima = {
-                let mut viste = self
-                    .viste
+            let prima_della_seconda = {
+                let mut chieste = self
+                    .chieste
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let prima = !viste.iter().any(|(_, anticipata)| *anticipata);
-                viste.push((da, true));
+                let prima = da == FINESTRA && !chieste.contains(&FINESTRA);
+                chieste.push(da);
                 prima
             };
-            if prima {
+            if prima_della_seconda {
                 return Err(AppError::new(ErrorCode::NetOffline { url: None }));
             }
-            Ok(self.fetta(da, quanti))
+            let inizio = usize::try_from(da).unwrap_or(usize::MAX);
+            let fine = inizio
+                .saturating_add(usize::try_from(quanti).unwrap_or(0))
+                .min(self.byte.len());
+            Ok(Pezzo {
+                byte: self.byte.get(inizio..fine).unwrap_or(&[]).to_vec(),
+                totale: Some(u64::try_from(self.byte.len()).unwrap_or(0)),
+                url_finale: None,
+            })
         }
     }
 
@@ -1775,81 +1712,76 @@ mod prove {
         fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
             self.0.pezzo(da, quanti)
         }
-        fn pezzo_finche(
-            &self,
-            da: u64,
-            quanti: u64,
-            avanti: &dyn Fn() -> bool,
-        ) -> Result<Pezzo, AppError> {
-            self.0.pezzo_finche(da, quanti, avanti)
-        }
     }
 
     /// Il difetto di WP17: una finestra anticipata caduta restava in mano fino
     /// alla fine di quella di adesso, e intanto non se ne chiedeva un'altra.
-    /// Adesso si lascia, si aspetta la pausa, e si richiede **sul suo filo** —
-    /// il decodificatore non deve arrivarci per scoprirlo.
+    /// Adesso si lascia, si aspetta la pausa, e si richiede **in anticipo** —
+    /// il decodificatore non deve arrivarci per scoprirlo, e il guasto non
+    /// glielo racconta nessuno.
     #[test]
     fn una_finestra_anticipata_caduta_si_richiede_dopo_una_pausa() {
         let sorgente = std::sync::Arc::new(AnticipoCheCade {
             byte: (0..usize::try_from(FINESTRA).unwrap_or(0) * 4)
                 .map(|n| u8::try_from(n % 251).unwrap_or(0))
                 .collect(),
-            viste: Mutex::new(Vec::new()),
+            chieste: Mutex::new(Vec::new()),
         });
         let mut flusso =
             FlussoHttp::da(Box::new(AAnticipoCheCade(std::sync::Arc::clone(&sorgente))))
                 .unwrap_or_else(|_| unreachable());
-        flusso.pausa_anticipo = std::time::Duration::from_millis(20);
+        flusso
+            .deposito
+            .con_pausa(std::time::Duration::from_millis(20));
+        let della_seconda = |sorgente: &AnticipoCheCade| {
+            sorgente
+                .chieste()
+                .iter()
+                .filter(|da| **da == FINESTRA)
+                .count()
+        };
 
         // Abbastanza di fila da far partire la prima richiesta anticipata, che
         // cade.
         let mut blocco = vec![0_u8; usize::try_from(ANTICIPO_DOPO).unwrap_or(0)];
         let _ = std::io::Read::read(&mut flusso, &mut blocco);
         assert!(
-            entro_poco(|| sorgente.viste().iter().any(|(_, anticipata)| *anticipata)),
+            entro_poco(|| della_seconda(&sorgente) == 1),
             "la prima richiesta anticipata doveva partire: {:?}",
-            sorgente.viste()
+            sorgente.chieste()
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            entro_poco(|| flusso.deposito.guasti().0 == 1),
+            "il guasto dell'anticipo si conta"
+        );
 
-        // Si continua a leggere: la prima lettura scopre il guasto e fissa la
-        // pausa, quella dopo la pausa richiede.
+        // Si continua a leggere: passata la pausa, una lettura la richiede.
         let mut poco = [0_u8; 4096];
         let _ = std::io::Read::read(&mut flusso, &mut poco);
         std::thread::sleep(std::time::Duration::from_millis(60));
         let _ = std::io::Read::read(&mut flusso, &mut poco);
         assert!(
-            entro_poco(|| {
-                sorgente
-                    .viste()
-                    .iter()
-                    .filter(|(da, anticipata)| *anticipata && *da == FINESTRA)
-                    .count()
-                    == 2
-            }),
+            entro_poco(|| della_seconda(&sorgente) == 2),
             "dopo la pausa la finestra doveva essere richiesta di nuovo in anticipo: {:?}",
-            sorgente.viste()
+            sorgente.chieste()
         );
 
-        // E arrivati in fondo si usa quella: niente richiesta in primo piano.
+        // E arrivati in fondo si usa quella: nessuna terza richiesta, e
+        // nessun errore per chi legge.
         let mut resto = vec![0_u8; usize::try_from(FINESTRA).unwrap_or(0)];
-        let mut letti = 0;
-        while letti < resto.len() {
-            let n = std::io::Read::read(&mut flusso, resto.get_mut(letti..).unwrap_or(&mut []))
-                .unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            letti += n;
-        }
-        assert!(
-            !sorgente
-                .viste()
-                .iter()
-                .any(|(da, anticipata)| !*anticipata && *da == FINESTRA),
-            "la finestra richiesta in anticipo è stata chiesta di nuovo in primo piano: {:?}",
-            sorgente.viste()
+        flusso
+            .read_exact(&mut resto)
+            .expect("il guasto dell'anticipo non arriva a chi legge");
+        assert_eq!(
+            della_seconda(&sorgente),
+            2,
+            "la finestra richiesta in anticipo è stata chiesta di nuovo: {:?}",
+            sorgente.chieste()
+        );
+        assert_eq!(
+            flusso.deposito.guasti(),
+            (0, false),
+            "arrivata: la serie è finita"
         );
     }
 
@@ -1916,6 +1848,547 @@ mod prove {
                 .load(std::sync::atomic::Ordering::SeqCst)
                 >= 1),
             "con cento kilobyte per risposta e otto finestre di file, l'anticipo doveva partire"
+        );
+    }
+
+    // ── il lettore anticipato: quel che prima non c'era ─────────────────
+
+    /// Un file che arriva a goccia: consegna a tratti di qualche kilobyte, e
+    /// solo fin dove la prova ha aperto.
+    #[derive(Debug)]
+    struct Goccia {
+        byte: Vec<u8>,
+        aperta_fino_a: Mutex<u64>,
+    }
+
+    impl Goccia {
+        fn nuova(quanti: usize, aperta_fino_a: u64) -> Arc<Self> {
+            Arc::new(Self {
+                byte: (0..quanti)
+                    .map(|n| u8::try_from(n % 251).unwrap_or(0))
+                    .collect(),
+                aperta_fino_a: Mutex::new(aperta_fino_a),
+            })
+        }
+
+        fn apri_fino_a(&self, fin_qui: u64) {
+            *self.aperta_fino_a.lock().expect("il rubinetto") = fin_qui;
+        }
+    }
+
+    #[derive(Debug)]
+    struct AGoccia(Arc<Goccia>);
+
+    impl Sorgente for AGoccia {
+        fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
+            let mut byte = Vec::new();
+            let totale = self.pezzo_a_tratti(da, quanti, &|| true, &mut |tratto, _| {
+                byte.extend_from_slice(tratto);
+            })?;
+            Ok(Pezzo {
+                byte,
+                totale,
+                url_finale: None,
+            })
+        }
+
+        fn pezzo_a_tratti(
+            &self,
+            da: u64,
+            quanti: u64,
+            avanti: &dyn Fn() -> bool,
+            arriva: &mut dyn FnMut(&[u8], Option<u64>),
+        ) -> Result<Option<u64>, AppError> {
+            let totale = u64::try_from(self.0.byte.len()).unwrap_or(0);
+            let fine = da.saturating_add(quanti).min(totale);
+            let mut qui = da;
+            let scadenza = Instant::now() + Duration::from_secs(10);
+            while qui < fine {
+                if !avanti() {
+                    return Err(AppError::new(ErrorCode::InternalAborted { what: None }));
+                }
+                let aperta = *self.0.aperta_fino_a.lock().expect("il rubinetto");
+                if aperta <= qui {
+                    assert!(Instant::now() < scadenza, "la prova non apre il rubinetto");
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                let fin_qui = fine.min(aperta).min(qui + 8 * 1024);
+                let (a, b) = (
+                    usize::try_from(qui).unwrap_or(0),
+                    usize::try_from(fin_qui).unwrap_or(0),
+                );
+                arriva(self.0.byte.get(a..b).unwrap_or(&[]), Some(totale));
+                qui = fin_qui;
+            }
+            Ok(Some(totale))
+        }
+    }
+
+    /// Il difetto: una finestra si poteva leggere solo quando era arrivata
+    /// tutta. Su una linea lenta i primi kilobyte c'erano dopo un istante, e si
+    /// aspettava l'ultimo per usare il primo — il silenzio in mezzo alla
+    /// canzone, e un secondo in più prima del primo suono.
+    #[test]
+    fn i_byte_si_usano_mentre_arrivano() {
+        let goccia = Goccia::nuova(usize::try_from(FINESTRA).unwrap_or(0) * 2, 20_000);
+        // Si apre appena si sa quanto è lungo il file: la prima finestra è
+        // ancora quasi tutta per strada.
+        let mut flusso = FlussoHttp::da(Box::new(AGoccia(Arc::clone(&goccia)))).expect("si apre");
+        assert_eq!(flusso.lunghezza(), Some(FINESTRA * 2));
+        let mut primi = vec![0_u8; 16_000];
+        flusso
+            .read_exact(&mut primi)
+            .expect("i byte arrivati si leggono subito");
+        assert_eq!(primi, goccia.byte[..16_000]);
+        assert_eq!(
+            flusso.deposito.in_volo(),
+            1,
+            "e la richiesta che li ha portati è ancora in volo"
+        );
+        // Il resto arriva, e il file è quello.
+        goccia.apri_fino_a(u64::MAX);
+        let mut resto = Vec::new();
+        flusso
+            .read_to_end(&mut resto)
+            .expect("si legge fino in fondo");
+        assert_eq!(resto, goccia.byte[16_000..]);
+    }
+
+    /// Il patto dei cataloghi, in numeri: in mano mai più di due finestre —
+    /// quella che si legge e quella che arriva, due megabyte l'una — e mai più
+    /// di una richiesta in volo. Letture di fila, salti avanti e indietro, la
+    /// coda e di nuovo la testa: qualunque cosa faccia chi legge.
+    ///
+    /// Se questa prova fallisce, `Politica::catalogo` tiene più byte di quanti
+    /// `TERMS.md` § 2 e il `//!` di questo modulo permettono.
+    #[test]
+    fn un_catalogo_non_tiene_mai_piu_di_due_finestre() {
+        let quanti = usize::try_from(FINESTRA_MASSIMA).unwrap_or(0) * 12;
+        let finta = Arc::new(Finta::nuova(quanti, true));
+        let mut flusso = FlussoHttp::da(Box::new(Condivisa(Arc::clone(&finta))))
+            .unwrap_or_else(|_| unreachable());
+        let leggi = |flusso: &mut FlussoHttp, da: u64, quanti: usize| {
+            flusso.seek(SeekFrom::Start(da)).expect("il salto");
+            let mut dove = vec![0_u8; quanti];
+            flusso.read_exact(&mut dove).expect("si legge");
+            let inizio = usize::try_from(da).unwrap_or(0);
+            assert_eq!(dove, finta.byte[inizio..inizio + quanti], "da {da}");
+        };
+        let mega = 1024 * 1024;
+        leggi(&mut flusso, 0, 7 * mega);
+        leggi(&mut flusso, 20 * 1024 * 1024, mega);
+        leggi(&mut flusso, 3 * 1024 * 1024, 5 * mega);
+        leggi(&mut flusso, FINESTRA_MASSIMA * 12 - 128, 128);
+        leggi(&mut flusso, 0, 4096);
+        leggi(&mut flusso, 9 * 1024 * 1024, 6 * mega);
+        let (in_mano, in_volo) = flusso.deposito.massimi();
+        assert!(
+            in_mano <= 2 * FINESTRA_MASSIMA,
+            "in mano fino a {in_mano} byte: più di due finestre"
+        );
+        assert_eq!(in_volo, 1, "mai più di una richiesta in volo");
+        assert_eq!(Politica::catalogo(), Politica::default());
+    }
+
+    /// Una politica ampia, per le prove: tre richieste insieme, blocchi
+    /// piccoli, e davanti quanto basta a volere tutto il file.
+    fn ampia(tetto_byte: u64) -> Politica {
+        Politica::ampia(Ampiezza {
+            in_volo: 3,
+            automatico: false,
+            massimo_s: 600,
+            tetto_byte,
+            durata_ms: 0,
+            primo_blocco: 16 * 1024,
+            blocco: 64 * 1024,
+            alla_linea: false,
+        })
+    }
+
+    /// Un file che arriva subito, a tratti di `tratto` byte: una linea più
+    /// veloce di quanto si misuri. Tiene le richieste.
+    #[derive(Debug)]
+    struct ATratti {
+        byte: Vec<u8>,
+        tratto: usize,
+        richieste: Mutex<Vec<u64>>,
+    }
+
+    impl Sorgente for ATratti {
+        fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
+            let mut byte = Vec::new();
+            let totale = self.pezzo_a_tratti(da, quanti, &|| true, &mut |tratto, _| {
+                byte.extend_from_slice(tratto);
+            })?;
+            Ok(Pezzo {
+                byte,
+                totale,
+                url_finale: None,
+            })
+        }
+
+        fn pezzo_a_tratti(
+            &self,
+            da: u64,
+            quanti: u64,
+            _avanti: &dyn Fn() -> bool,
+            arriva: &mut dyn FnMut(&[u8], Option<u64>),
+        ) -> Result<Option<u64>, AppError> {
+            self.richieste.lock().expect("le richieste").push(quanti);
+            let totale = u64::try_from(self.byte.len()).unwrap_or(0);
+            let inizio = usize::try_from(da).unwrap_or(usize::MAX);
+            let fine = usize::try_from(da.saturating_add(quanti).min(totale)).unwrap_or(0);
+            for tratto in self
+                .byte
+                .get(inizio..fine)
+                .unwrap_or(&[])
+                .chunks(self.tratto)
+            {
+                arriva(tratto, Some(totale));
+            }
+            Ok(Some(totale))
+        }
+    }
+
+    #[derive(Debug)]
+    struct DaATratti(Arc<ATratti>);
+
+    impl Sorgente for DaATratti {
+        fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
+            self.0.pezzo(da, quanti)
+        }
+
+        fn pezzo_a_tratti(
+            &self,
+            da: u64,
+            quanti: u64,
+            avanti: &dyn Fn() -> bool,
+            arriva: &mut dyn FnMut(&[u8], Option<u64>),
+        ) -> Result<Option<u64>, AppError> {
+            self.0.pezzo_a_tratti(da, quanti, avanti, arriva)
+        }
+    }
+
+    /// Una politica che si stringe alla linea: due richieste insieme, blocchi
+    /// da due mebibyte, e davanti tutto il file.
+    fn alla_linea() -> Politica {
+        Politica::ampia(Ampiezza {
+            in_volo: 2,
+            automatico: false,
+            massimo_s: 600,
+            tetto_byte: 64 * 1024 * 1024,
+            durata_ms: 0,
+            primo_blocco: 64 * 1024,
+            blocco: FINESTRA_MASSIMA,
+            alla_linea: true,
+        })
+    }
+
+    /// Il difetto del 1° dicembre: su una linea lenta i blocchi grandi facevano
+    /// coda sulla connessione, e chi chiedeva altro aspettava dietro. Qui la
+    /// linea è una sola, da 400 kB al secondo, e le due richieste in volo se la
+    /// dividono: dopo la prima, ogni richiesta chiede circa un secondo di
+    /// **tutta** la linea — non due mebibyte, e non mezzo secondo, che è quel
+    /// che ognuna delle due vede da sola.
+    #[test]
+    fn su_una_linea_lenta_le_richieste_chiedono_un_secondo_di_linea() {
+        let finta = Arc::new(Finta::nuova(1600 * 1024, true));
+        let linea = banco::Linea::nuova(
+            banco::Profilo {
+                rtt: Duration::from_millis(40),
+                scarto: Duration::ZERO,
+                bit_al_secondo: 3_200_000,
+                stallo: None,
+            },
+            1,
+        );
+        let mut flusso = FlussoHttp::da_con(
+            Box::new(banco::SuLinea::nuova(Condivisa(Arc::clone(&finta)), linea)),
+            alla_linea(),
+        )
+        .expect("si apre");
+        let mut tutto = Vec::new();
+        flusso.read_to_end(&mut tutto).expect("si legge tutto");
+        assert_eq!(tutto, finta.byte, "i byte sono quelli, e in ordine");
+
+        let passi = finta.passi();
+        assert_eq!(
+            passi.first(),
+            Some(&(64 * 1024)),
+            "la prima è quella piccola"
+        );
+        // In mezzo, fra la prima e l'ultima che finisce col file.
+        let in_mezzo = passi.get(1..passi.len().saturating_sub(1)).unwrap_or(&[]);
+        assert!(in_mezzo.len() >= 2, "{passi:?}");
+        assert!(
+            in_mezzo.iter().all(|quanti| *quanti <= 600 * 1024),
+            "nessuna chiede più di un secondo di linea: {passi:?}"
+        );
+        assert!(
+            in_mezzo.iter().any(|quanti| *quanti >= 300 * 1024),
+            "un secondo di tutta la linea, non di metà: {passi:?}"
+        );
+    }
+
+    /// Su una linea veloce non cambia niente, anche se chi legge si ferma fra
+    /// una lettura e l'altra: le pause non sono la linea.
+    #[test]
+    fn su_una_linea_veloce_i_blocchi_restano_interi() {
+        let veloce = Arc::new(ATratti {
+            byte: (0..6 * 1024 * 1024)
+                .map(|n| u8::try_from(n % 251).unwrap_or(0))
+                .collect(),
+            tratto: 16 * 1024,
+            richieste: Mutex::new(Vec::new()),
+        });
+        let mut flusso = FlussoHttp::da_con(Box::new(DaATratti(Arc::clone(&veloce))), alla_linea())
+            .expect("si apre");
+        let mut dove = vec![0_u8; 256 * 1024];
+        let mut letti = 0_usize;
+        while letti < veloce.byte.len() {
+            let quanti = flusso.read(&mut dove).expect("si legge");
+            assert!(quanti > 0, "il file finisce prima del previsto");
+            assert_eq!(dove[..quanti], veloce.byte[letti..letti + quanti]);
+            letti += quanti;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let passi = veloce.richieste.lock().expect("le richieste").clone();
+        // La prima è quella piccola, l'ultima finisce col file: in mezzo,
+        // blocchi interi.
+        let in_mezzo = passi.get(1..passi.len().saturating_sub(1)).unwrap_or(&[]);
+        assert!(!in_mezzo.is_empty(), "{passi:?}");
+        assert!(
+            in_mezzo.iter().all(|quanti| *quanti == FINESTRA_MASSIMA),
+            "{passi:?}"
+        );
+    }
+
+    /// Un file finto in cui ogni richiesta ci mette un po', e che conta quante
+    /// ne ha in mano insieme.
+    #[derive(Debug)]
+    struct Contata {
+        dentro: Finta,
+        insieme: std::sync::atomic::AtomicUsize,
+        massimo: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct AContata(Arc<Contata>);
+
+    impl Sorgente for AContata {
+        fn pezzo(&self, da: u64, quanti: u64) -> Result<Pezzo, AppError> {
+            let adesso = self.0.insieme.fetch_add(1, Ordering::SeqCst) + 1;
+            self.0.massimo.fetch_max(adesso, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            let pezzo = self.0.dentro.pezzo(da, quanti);
+            self.0.insieme.fetch_sub(1, Ordering::SeqCst);
+            pezzo
+        }
+    }
+
+    /// Verso un dispositivo di chi ascolta le richieste partono insieme: in
+    /// fila, ognuna pagava un giro di andata e ritorno a tubo vuoto.
+    #[test]
+    fn una_politica_ampia_tiene_piu_richieste_in_volo() {
+        let contata = Arc::new(Contata {
+            dentro: Finta::nuova(1024 * 1024, true),
+            insieme: std::sync::atomic::AtomicUsize::new(0),
+            massimo: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut flusso = FlussoHttp::da_con(
+            Box::new(AContata(Arc::clone(&contata))),
+            ampia(8 * 1024 * 1024),
+        )
+        .expect("si apre");
+        let mut tutto = Vec::new();
+        flusso.read_to_end(&mut tutto).expect("si legge tutto");
+        assert_eq!(
+            tutto, contata.dentro.byte,
+            "i byte sono quelli, e in ordine"
+        );
+        assert_eq!(
+            contata.massimo.load(Ordering::SeqCst),
+            3,
+            "tre insieme, come dice la politica: né una alla volta né di più"
+        );
+        // La richiesta della testa è quella piccola, che fa partire il suono.
+        // Cercata per posizione: le prime tre partono insieme, e in che ordine
+        // arrivino alla sorgente non lo decide nessuno.
+        let della_testa = contata
+            .dentro
+            .richieste
+            .lock()
+            .expect("le richieste")
+            .iter()
+            .find(|(da, _)| *da == 0)
+            .map(|(_, quanti)| *quanti);
+        assert_eq!(della_testa, Some(16 * 1024));
+    }
+
+    /// La testa del file resta in mano: il decodificatore ci torna — a
+    /// riavvolgere un brano in canna, a rileggere un'intestazione — e
+    /// richiederla ogni volta sarebbe un giro di rete per dei byte già avuti.
+    #[test]
+    fn con_la_politica_ampia_la_testa_non_si_richiede() {
+        let finta = Arc::new(Finta::nuova(4 * 1024 * 1024, true));
+        // Il tetto più piccolo che una politica ampia accetta: la testa e due
+        // blocchi. Il resto del file ci passa attraverso.
+        let mut flusso =
+            FlussoHttp::da_con(Box::new(Condivisa(Arc::clone(&finta))), ampia(0)).expect("si apre");
+        let mut poco = [0_u8; 4096];
+        flusso.read_exact(&mut poco).expect("la testa");
+        flusso
+            .seek(SeekFrom::Start(3 * 1024 * 1024))
+            .expect("il salto");
+        let mut pezzo = vec![0_u8; 600 * 1024];
+        flusso.read_exact(&mut pezzo).expect("lontano dalla testa");
+        flusso.seek(SeekFrom::Start(0)).expect("il ritorno");
+        flusso.read_exact(&mut poco).expect("di nuovo la testa");
+        assert_eq!(poco[..], finta.byte[..4096]);
+        let dalla_testa = finta
+            .richieste
+            .lock()
+            .expect("le richieste")
+            .iter()
+            .filter(|(da, _)| *da == 0)
+            .count();
+        assert_eq!(dalla_testa, 1, "la testa è stata chiesta una volta sola");
+    }
+
+    /// Un salto dentro quel che è già in memoria non chiede niente alla rete.
+    #[test]
+    fn un_salto_dentro_il_buffer_non_chiede_niente() {
+        let finta = Arc::new(Finta::nuova(600 * 1024, true));
+        let mut flusso = FlussoHttp::da_con(
+            Box::new(Condivisa(Arc::clone(&finta))),
+            ampia(8 * 1024 * 1024),
+        )
+        .expect("si apre");
+        let mut poco = [0_u8; 1024];
+        // Abbastanza da dire che qualcuno sta suonando: da lì il flusso si
+        // tiene avanti.
+        let mut inizio = vec![0_u8; 300 * 1024];
+        flusso.read_exact(&mut inizio).expect("l'inizio");
+        // Il file è piccolo, e la politica lo vuole tutto davanti.
+        assert!(
+            entro_poco(|| {
+                flusso.deposito.in_volo() == 0 && flusso.misure().riassunto().byte == 600 * 1024
+            }),
+            "il file doveva arrivare tutto: {:?}",
+            finta.passi()
+        );
+        let prima = finta.quante_richieste();
+        for da in [300_000_u64, 50_000, 590_000, 123_456] {
+            flusso.seek(SeekFrom::Start(da)).expect("il salto");
+            flusso.read_exact(&mut poco).expect("dal buffer");
+            let inizio = usize::try_from(da).unwrap_or(0);
+            assert_eq!(poco[..], finta.byte[inizio..inizio + 1024]);
+        }
+        assert_eq!(
+            finta.quante_richieste(),
+            prima,
+            "quattro salti dentro il buffer hanno chiesto qualcosa alla rete"
+        );
+        assert_eq!(flusso.misure().riassunto().salti, 0);
+    }
+
+    /// Un brano aperto e non ancora suonato — quello in canna — non si tiene
+    /// avanti: scarica quel che gli leggono e basta. Tenergli davanti un minuto
+    /// di musica toglierebbe la banda al brano che suona, per una canzone che
+    /// forse nessuno ascolterà.
+    #[test]
+    fn un_brano_in_canna_non_si_tiene_avanti() {
+        let finta = Arc::new(Finta::nuova(4 * 1024 * 1024, true));
+        let mut flusso = FlussoHttp::da_con(
+            Box::new(Condivisa(Arc::clone(&finta))),
+            ampia(8 * 1024 * 1024),
+        )
+        .expect("si apre");
+        // La testa e qualche pacchetto, come fa il motore con un brano in
+        // canna: centomila byte.
+        let mut testa = vec![0_u8; 100_000];
+        flusso.read_exact(&mut testa).expect("la testa");
+        std::thread::sleep(Duration::from_millis(100));
+        let chiesti: u64 = finta.passi().iter().sum();
+        assert!(
+            chiesti <= 100_000 + 64 * 1024,
+            "letti centomila byte, ne sono stati chiesti {chiesti}: il brano si              sta tenendo avanti senza che nessuno lo suoni"
+        );
+        assert_eq!(flusso.deposito.in_volo(), 0, "niente in volo: sta fermo");
+        assert!(!flusso.misure().comodo(), "e non ha la scorta che vorrebbe");
+
+        // Poi suona: passata la soglia, la scorta comincia ad arrivare.
+        let mut resto = vec![0_u8; 300_000];
+        flusso.read_exact(&mut resto).expect("il seguito");
+        assert!(
+            entro_poco(|| finta.passi().iter().sum::<u64>() >= 1024 * 1024),
+            "adesso che suona doveva tenersi avanti: {:?}",
+            finta.passi()
+        );
+    }
+
+    /// Il tetto di memoria vince sui secondi: un brano più grande del tetto si
+    /// suona lo stesso, e in mano non c'è mai più del tetto.
+    #[test]
+    fn il_tetto_di_memoria_vince_sempre() {
+        let finta = Arc::new(Finta::nuova(6 * 1024 * 1024, true));
+        let tetto = 1024 * 1024;
+        let mut flusso = FlussoHttp::da_con(Box::new(Condivisa(Arc::clone(&finta))), ampia(tetto))
+            .expect("si apre");
+        let mut tutto = Vec::new();
+        flusso.read_to_end(&mut tutto).expect("si legge tutto");
+        assert_eq!(tutto, finta.byte);
+        let (in_mano, in_volo) = flusso.deposito.massimi();
+        assert!(
+            in_mano <= tetto,
+            "in mano fino a {in_mano} byte con un tetto di {tetto}"
+        );
+        assert!(in_volo <= 3);
+    }
+
+    /// Le misure contano quel che è successo: richieste, byte, e i salti di
+    /// chi legge.
+    #[test]
+    fn le_misure_raccontano_il_flusso() {
+        let finta = Arc::new(Finta::nuova(
+            usize::try_from(FINESTRA).unwrap_or(0) * 4,
+            true,
+        ));
+        let mut flusso = FlussoHttp::da(Box::new(Condivisa(Arc::clone(&finta))))
+            .unwrap_or_else(|_| unreachable());
+        let misure = flusso.misure();
+        let mut poco = [0_u8; 16];
+        flusso.read_exact(&mut poco).expect("l'inizio");
+        flusso
+            .seek(SeekFrom::Start(FINESTRA * 3))
+            .expect("il salto");
+        flusso.read_exact(&mut poco).expect("il punto nuovo");
+        drop(flusso);
+        // Le misure restano leggibili a flusso chiuso. Una richiesta si conta
+        // quando il suo portatore ha finito, un istante dopo aver consegnato i
+        // byte: la si aspetta.
+        assert!(
+            entro_poco(|| misure.riassunto().richieste == 2),
+            "{:?}",
+            misure.riassunto()
+        );
+        let riassunto = misure.riassunto();
+        assert_eq!(riassunto.richieste, 2);
+        assert_eq!(riassunto.byte, FINESTRA * 2);
+        assert_eq!(riassunto.salti, 1);
+        assert_eq!(riassunto.in_volo_massimo, 1);
+        assert_eq!(
+            riassunto.apertura.iter().map(|p| p.da).collect::<Vec<_>>(),
+            vec![0, FINESTRA * 3]
+        );
+        assert_eq!(
+            riassunto
+                .ultimo_salto
+                .iter()
+                .map(|p| p.da)
+                .collect::<Vec<_>>(),
+            vec![FINESTRA * 3]
         );
     }
 

@@ -12,8 +12,6 @@
  *   sull'altro schermo (`archivioLink`).
  * - «Accendere "Raggiungibile da internet"?»: collegarsi o mostrare un QR col
  *   collegamento spento; il nucleo non lo accende da sé.
- * - «Usare i dati mobili?»: un brano dell'altro su una rete a consumo, con
- *   «Solo Wi-Fi» su «Chiedi» (`gestoLontano` in `lontano.ts`).
  * - «Come lo chiami?»: appena collegato un computer, che porta il nome del
  *   sistema e con due PC non dice quale sia (`proponiNome`).
  *
@@ -34,7 +32,6 @@ import { MASSIMO_NOME, nomePulito } from "../insieme";
 import {
   ipc,
   type AnteprimaDimentica,
-  type DatiMobili,
   type DispositivoLontano,
   type DispositivoSincronia,
   type FidatoInsieme,
@@ -49,7 +46,6 @@ import {
   accendiPoiCollega,
   annullatoDaQui,
   appenaCollegato,
-  archivioDatiMobili,
   archivioLink,
   archivioLontano,
   archivioScarico,
@@ -75,11 +71,12 @@ import {
 } from "../lontano";
 import { useAscolto } from "../pagine";
 import { MOBILE } from "../piattaforma";
+import { CacheDeiBrani } from "./CacheDeiBrani";
 import { Copia } from "./Copia";
 import { comanda, statoDelFidato, useStatoInsieme } from "./Insieme";
 import { Icona } from "./Icone";
 import { Interruttore } from "./Interruttore";
-import { Segmentato } from "./Segmentato";
+import { QualitaInStreaming } from "./QualitaInStreaming";
 import { SottofondoTelefono } from "./SottofondoTelefono";
 
 // ── in App ──────────────────────────────────────────────────────────────────
@@ -157,7 +154,6 @@ export function LontanoInApp({
   onNotizia: (testo: string) => void;
 }) {
   const stato = useArchivio(archivioLontano);
-  const riprova = useArchivio(archivioDatiMobili);
   const link = useArchivio(archivioLink);
   // Il nucleo sa se il dialogo di un link è aperto (S4-4): un altro link aperto da
   // fuori non lo sostituisce e non alza la finestra. Lo si dice a ogni cambio e una
@@ -304,17 +300,6 @@ export function LontanoInApp({
     archivioLink.scrivi(null);
   };
 
-  const datiMobili = (scelta: DatiMobili) => {
-    const gesto = riprova;
-    archivioDatiMobili.scrivi(null);
-    comandoDelPannello(() => ipc.lontanoDatiMobili(scelta))
-      .then(() => {
-        if (scelta === "si" && gesto !== null) return gesto();
-        return undefined;
-      })
-      .catch(onErrore);
-  };
-
   return (
     <>
       {richiesta !== null && (
@@ -414,32 +399,8 @@ export function LontanoInApp({
         <ConsensoRaggiungibile onAccendi={() => accendiECollega(link)} onAnnulla={lascia} />
       )}
 
-      {riprova !== null && (
-        <Dialogo
-          titolo={t("devices.mobileData.title")}
-          descrizione={t("devices.mobileData.sub")}
-          classe="finestrella stretta glass-modal"
-          consenso
-          onChiudi={() => archivioDatiMobili.scrivi(null)}
-        >
-          <div className="tasti-finestrella">
-            <button
-              type="button"
-              className="bottone primario"
-              data-fuoco-iniziale
-              onClick={() => datiMobili("no")}
-            >
-              {t("devices.mobileData.no")}
-            </button>
-            <button type="button" className="bottone" onClick={() => datiMobili("si")}>
-              {t("devices.mobileData.yes")}
-            </button>
-          </div>
-        </Dialogo>
-      )}
-
       {/* Dopo le domande di consenso: un nome non toglie il passo a un sì. */}
-      {daNominare !== null && richiesta === null && link === null && riprova === null && (
+      {daNominare !== null && richiesta === null && link === null && (
         <Chiedi
           titolo={t("devices.link.rename.title")}
           descrizione={t("devices.link.rename.sub", { nome: daNominare.nome })}
@@ -980,23 +941,21 @@ export function SchedaDispositivi({
 
       {MOBILE && <SottofondoTelefono stato={stato} fai={fai} onErrore={onErrore} />}
 
+      {/* Come Spotify: ascoltare sui dati mobili non chiede niente, e la scelta
+          resta solo per gli scaricamenti. Il nucleo non manda mai «chiedi». */}
       {MOBILE && (
-        <div className="riga-opzione">
-          <div className="che-cosa">
-            <div className="etichetta">{t("settings.devices.mobileData")}</div>
-          </div>
-          <Segmentato<DatiMobili>
-            etichetta={t("settings.devices.mobileData")}
-            scelta={stato.datiMobili}
-            voci={[
-              { chiave: "chiedi", etichetta: t("settings.devices.mobileData.ask") },
-              { chiave: "si", etichetta: t("settings.devices.mobileData.yes") },
-              { chiave: "no", etichetta: t("settings.devices.mobileData.no") },
-            ]}
-            onScegli={(scelta) => fai(() => ipc.lontanoDatiMobili(scelta))}
-          />
-        </div>
+        <Interruttore
+          etichetta={t("settings.devices.mobileData")}
+          spiegazione={t("settings.devices.mobileData.sub")}
+          acceso={stato.datiMobili === "si"}
+          onCambia={(acceso) => fai(() => ipc.lontanoDatiMobili(acceso ? "si" : "no"))}
+        />
       )}
+
+      {/* Su ogni piattaforma: lo decide chi ascolta, e anche il PC ascolta
+          attraverso un relay. */}
+      <QualitaInStreaming qualita={stato.qualita} telefono={MOBILE} occupato={occupato} fai={fai} />
+      {MOBILE && <CacheDeiBrani onErrore={onErrore} />}
 
       <h3 className="titoletto">{t("settings.devices.link")}</h3>
       {stato.invito !== null && scadenza?.scaduto === true ? (

@@ -1063,6 +1063,32 @@
   outline-offset: -2px;
 }
 
+/* Il titolo di una parte della coda — «In riproduzione», «Prossimi in
+   coda», «Prossimi da: …» — dentro la prima riga della parte, su tutta la
+   larghezza: la coda è una lista virtuale con una riga per brano, e una riga
+   in più fra due brani sarebbe una riga che non conta. Vedi `partiCoda.ts`. */
+.riga-coda .sezione-coda {
+  grid-column: 1 / -1;
+  margin: var(--spazio-2) 0 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--color-text-2);
+  overflow-wrap: anywhere;
+  cursor: default;
+}
+/* Quel che è già suonato resta, più quieto: Spotify non lo mostra affatto, e
+   qui serve a tornare indietro con un tocco. */
+.riga-coda[data-parte="ascoltato"] .nome {
+  color: var(--color-text-2);
+}
+/* Un brano proposto da Smart Shuffle: la scintilla accanto alla parola. */
+.riga-coda .consigliato {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .riga-coda .salta {
   display: block;
   min-width: 0;

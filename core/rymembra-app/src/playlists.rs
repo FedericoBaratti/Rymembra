@@ -64,6 +64,13 @@ pub struct PlaylistSummary {
     pub duration_ms: i64,
     /// Quando è stata toccata l'ultima volta.
     pub updated_at: i64,
+    /// Quando è stata creata: l'ordine «Aggiunti di recente» della libreria.
+    pub created_at: i64,
+    /// La copertina scelta per lei, se ne ha una: vince sul mosaico.
+    pub cover_art_hash: Option<String>,
+    /// La chiave della cartella di playlist in cui sta, se ci sta. Una chiave
+    /// che non porta a una cartella viva vale la radice: vedi la 044.
+    pub cartella: Option<String>,
 }
 
 /// Quanto può essere lungo il nome di una playlist.
@@ -124,7 +131,8 @@ macro_rules! riepilogo {
             "SELECT p.id, p.playlist_key, p.name, p.description, p.is_smart,
                     p.updated_at,
                     COUNT(pt.track_id)               AS brani,
-                    COALESCE(SUM(t.duration_ms), 0)  AS durata
+                    COALESCE(SUM(t.duration_ms), 0)  AS durata,
+                    p.created_at, p.cover_art_hash, p.cartella
              FROM playlists p
              LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
              LEFT JOIN tracks t           ON t.id = pt.track_id ",
@@ -150,6 +158,9 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistSummary
         updated_at: row.get(5)?,
         tracks: row.get(6)?,
         duration_ms: row.get(7)?,
+        created_at: row.get(8)?,
+        cover_art_hash: row.get(9)?,
+        cartella: row.get(10)?,
     })
 }
 
@@ -1035,6 +1046,10 @@ fn rinomina_in(
             // Senza, gli altri dispositivi perdono i brani che questo non ha.
             if let Some(chiave_di_prima) = chiave_di_prima {
                 crate::sincronia::sposta_la_sequenza(connection, &chiave_di_prima, key)?;
+                // E la voce fissata, che si riconosce dalla chiave.
+                crate::raccolta::sposta_il_fissato(connection, &chiave_di_prima, key, adesso)?;
+                // E «Scarica»: senza, i suoi file se ne andrebbero al giro dopo.
+                crate::scaricati::sposta(connection, "playlist", &chiave_di_prima, key)?;
             }
         }
         Err(err) if e_conflitto(&err) => {
@@ -1125,6 +1140,10 @@ pub struct Cancellata {
     sequenza_sepolta: Vec<String>,
     /// Quando.
     sepolta_il: i64,
+    /// Era fissata in cima alla libreria: «Annulla» la rifissa.
+    fissata: bool,
+    /// Da quando era scaricata, se lo era: «Annulla» la rimette.
+    scaricata: Option<i64>,
 }
 
 impl Cancellata {
@@ -1178,6 +1197,12 @@ pub fn cancella(connection: &mut Connection, id: i64) -> Result<Cancellata, AppE
     fotografia.sequenza_sepolta =
         crate::sincronia::seppellisci_la_sequenza(&tx, &fotografia.chiave, adesso)?;
     fotografia.sepolta_il = adesso;
+    // Una playlist cancellata non resta fissata: una nuova con lo stesso nome
+    // non deve nascere in cima. Lo «sfissa» viaggia come la lapide.
+    fotografia.fissata =
+        crate::raccolta::sfissa_la_playlist(&tx, &fotografia.chiave, adesso)?.is_some();
+    // E non resta scaricata: una nuova con lo stesso nome non scende da sola.
+    fotografia.scaricata = crate::scaricati::togli(&tx, "playlist", &fotografia.chiave)?;
 
     tx.commit()
         .map_err(|err| db_error("cancellazione di una playlist", &err))?;
@@ -1265,6 +1290,8 @@ fn fotografa(tx: &Transaction<'_>, id: i64) -> Result<Cancellata, AppError> {
         // Le scrive `cancella`, dopo aver sepolto la sequenza.
         sequenza_sepolta: Vec::new(),
         sepolta_il: 0,
+        fissata: false,
+        scaricata: None,
     })
 }
 
@@ -1410,6 +1437,22 @@ pub fn ripristina(
         &cancellata.sequenza_sepolta,
         cancellata.sepolta_il,
     )?;
+    if cancellata.fissata {
+        crate::raccolta::rifissa_la_playlist(&tx, &cancellata.chiave, adesso)?;
+    }
+    if let Some(at) = cancellata.scaricata {
+        crate::scaricati::rimetti(&tx, "playlist", &cancellata.chiave, at)?;
+    }
+    // La cartella in cui stava, se nel frattempo non è stata tolta: altrimenti
+    // la radice, che è dove le sue playlist sono tornate.
+    tx.execute(
+        "UPDATE playlists SET cartella = NULL
+          WHERE id = ?1 AND cartella IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM playlist_cartelle c
+                             WHERE c.chiave = playlists.cartella AND c.tolta = 0)",
+        [id],
+    )
+    .map_err(guasto)?;
 
     tx.commit().map_err(guasto)?;
     read_one(connection, id)
@@ -1683,6 +1726,161 @@ pub fn reorder(
         .map_err(|err| db_error("riordino di una playlist", &err))?;
     tocca(connection, id)?;
     read_one(connection, id)
+}
+
+/// Una playlist sola, per identificativo.
+///
+/// # Errori
+///
+/// `library.playlistNotFound`, `db.queryFailed`.
+pub fn uno(connection: &Connection, id: i64) -> Result<PlaylistSummary, AppError> {
+    read_one(connection, id)
+}
+
+/// Quanto può essere lunga la descrizione di una playlist, in caratteri:
+/// trecento, come Spotify.
+pub const DESCRIZIONE_MASSIMA: usize = 300;
+
+/// Cambia la descrizione di una playlist; vuota la toglie.
+///
+/// Oltre [`DESCRIZIONE_MASSIMA`] si taglia: il campo della finestra non lascia
+/// scrivere di più, e quel che arriva lo stesso è un incollato per sbaglio.
+///
+/// # Errori
+///
+/// `library.playlistNotFound`, `db.queryFailed`.
+pub fn descrivi(
+    connection: &Connection,
+    id: i64,
+    descrizione: Option<&str>,
+) -> Result<PlaylistSummary, AppError> {
+    let descrizione = descrizione
+        .map(str::trim)
+        .filter(|testo| !testo.is_empty())
+        .map(|testo| testo.chars().take(DESCRIZIONE_MASSIMA).collect::<String>());
+    let cambiate = connection
+        .execute(
+            "UPDATE playlists SET description = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, descrizione, now_ms()],
+        )
+        .map_err(|err| db_error("descrizione di una playlist", &err))?;
+    if cambiate == 0 {
+        return Err(AppError::new(ErrorCode::LibraryPlaylistNotFound {
+            playlist_id: Some(id),
+        }));
+    }
+    read_one(connection, id)
+}
+
+/// Registra una copertina scelta a mano, se non c'era già: va fatto prima di
+/// ogni riga che la nomina, o la chiave esterna cade.
+///
+/// # Errori
+///
+/// `db.queryFailed` se la scrittura fallisce.
+pub fn registra_la_copertina(
+    connection: &Connection,
+    copertina: &crate::covers::StoredCover,
+) -> Result<(), AppError> {
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO cover_art
+               (hash, mime_type, width, height, byte_size, source, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'manual', ?6)",
+            rusqlite::params![
+                copertina.hash,
+                copertina.mime_type,
+                copertina.width,
+                copertina.height,
+                i64::try_from(copertina.byte_size).unwrap_or(0),
+                now_ms(),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|err| db_error("registrazione di una copertina scelta", &err))
+}
+
+/// Dà a una playlist la sua copertina, o la toglie con `None`: torna il
+/// mosaico. La data si aggiorna, perché la copertina viaggia con la sincronia.
+///
+/// # Errori
+///
+/// `library.playlistNotFound`, `db.queryFailed`.
+pub fn imposta_copertina(
+    connection: &Connection,
+    id: i64,
+    copertina: Option<&crate::covers::StoredCover>,
+) -> Result<PlaylistSummary, AppError> {
+    if let Some(copertina) = copertina {
+        registra_la_copertina(connection, copertina)?;
+    }
+    let cambiate = connection
+        .execute(
+            "UPDATE playlists SET cover_art_hash = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, copertina.map(|c| c.hash.as_str()), now_ms()],
+        )
+        .map_err(|err| db_error("copertina di una playlist", &err))?;
+    if cambiate == 0 {
+        return Err(AppError::new(ErrorCode::LibraryPlaylistNotFound {
+            playlist_id: Some(id),
+        }));
+    }
+    read_one(connection, id)
+}
+
+/// Toglie un brano da una playlist, ovunque ci sia: è il gesto di «Salvato
+/// in», dove si toglie la spunta a una playlist e non a una riga.
+///
+/// Un brano che non c'è non è un guasto: non si tocca niente.
+///
+/// # Errori
+///
+/// `library.playlistNotFound`, `library.playlistIsSmart`, `db.queryFailed`.
+pub fn togli_il_brano(
+    connection: &mut Connection,
+    id: i64,
+    track_id: i64,
+) -> Result<PlaylistSummary, AppError> {
+    modificabile(connection, id)?;
+    let tx = transazione_di_scrittura(connection)
+        .map_err(|err| db_error("rimozione da una playlist", &err))?;
+    let mut ordine = ordine_attuale(&tx, id)?;
+    let prima = ordine.len();
+    // La stessa strada di `remove_at`: le voci solo specchio si seppelliscono
+    // col gesto, perché la sincronia non le dedurrebbe.
+    let solo_specchio_di_prima = crate::sincronia::voci_solo_specchio(&tx, id)?;
+    ordine.retain(|brano| *brano != track_id);
+    if ordine.len() == prima {
+        drop(tx);
+        return read_one(connection, id);
+    }
+    riscrivi_ordine(&tx, id, &ordine)?;
+    crate::sincronia::seppellisci_le_voci_tolte(&tx, id, &solo_specchio_di_prima, now_ms())?;
+    tx.commit()
+        .map_err(|err| db_error("rimozione da una playlist", &err))?;
+    tocca(connection, id)?;
+    read_one(connection, id)
+}
+
+/// Le playlist fatte a mano che contengono il brano: le spunte di «Salvato in».
+///
+/// # Errori
+///
+/// `db.queryFailed` se la lettura fallisce.
+pub fn con_il_brano(connection: &Connection, track_id: i64) -> Result<Vec<i64>, AppError> {
+    let guasto = |err: rusqlite::Error| db_error("playlist di un brano", &err);
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT pt.playlist_id FROM playlist_tracks pt
+               JOIN playlists p ON p.id = pt.playlist_id
+              WHERE pt.track_id = ?1 AND p.is_smart = 0
+              ORDER BY pt.playlist_id",
+        )
+        .map_err(guasto)?;
+    let righe = statement
+        .query_map([track_id], |row| row.get(0))
+        .map_err(guasto)?;
+    righe.collect::<Result<_, _>>().map_err(guasto)
 }
 
 #[cfg(test)]

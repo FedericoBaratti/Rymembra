@@ -33,12 +33,11 @@
 use rymembra_domain::enrich::{
     Candidate, FonteMeta, RemoteRelease, RemoteTrack, titolo_da_cercare,
 };
-use rymembra_domain::errors::{AppError, ErrorCode};
 use rymembra_net::percento;
 use serde_json::Value;
 
 use crate::deposito::{VIVE_PUBBLICAZIONE_MS, VIVE_RICERCA_MS};
-use crate::{Fornitori, termine_lucene};
+use crate::{Fornitori, Sigla, termine_lucene};
 
 /// Il punto delle API.
 const BASE: &str = "https://musicbrainz.org/ws/2";
@@ -72,19 +71,6 @@ pub struct Stub {
     pub tracce: Option<usize>,
     /// Il punteggio che MusicBrainz dà alla propria risposta.
     pub punteggio: Option<u64>,
-}
-
-/// Il guasto di MusicBrainz, con la causa vera in coda.
-///
-/// Un codice solo per chi lo mostra — «i metadati non si possono cercare
-/// adesso» — e la distinzione fra un timeout e un `503` conservata nella causa,
-/// che è dove serve a chi legge un registro.
-fn indisponibile(err: &AppError) -> AppError {
-    AppError::new(ErrorCode::MetadataMusicbrainzUnavailable).with_cause(format!(
-        "{} {}",
-        err.code().kind().code(),
-        err.cause().unwrap_or("—")
-    ))
 }
 
 /// Il nome che l'artist-credit compone.
@@ -341,14 +327,15 @@ fn scegli_pubblicazione(elenco: Option<&Value>) -> Option<&Value> {
 ///
 /// # Errori
 ///
-/// `metadata.musicbrainzUnavailable` quando il servizio non risponde. Un elenco
-/// vuoto vuol dire invece che ha risposto e non ha quel disco.
+/// La [`Sigla`] del guasto quando il servizio non risponde o rifiuta la
+/// domanda: vedi [`Sigla::portata`]. Un elenco vuoto vuol dire invece che ha
+/// risposto e non ha quel disco.
 pub fn pubblicazioni(
     fornitori: &Fornitori,
     titolo: &str,
     artista: &str,
     tracce: usize,
-) -> Result<Vec<RemoteRelease>, AppError> {
+) -> Result<Vec<RemoteRelease>, Sigla> {
     let titolo_pulito = termine_lucene(&titolo_da_cercare(titolo));
     let artista_pulito = termine_lucene(artista);
     if titolo_pulito.is_empty() {
@@ -378,7 +365,7 @@ pub fn pubblicazioni(
             &url,
             VIVE_RICERCA_MS,
         )
-        .map_err(|err| indisponibile(&err))?;
+        .map_err(|err| Sigla::di(&err))?;
     let Some(corpo) = corpo else {
         return Ok(Vec::new());
     };
@@ -413,11 +400,12 @@ pub fn pubblicazioni(
 ///
 /// # Errori
 ///
-/// `metadata.musicbrainzUnavailable` quando il servizio non risponde.
+/// La [`Sigla`] del guasto quando il servizio non risponde o rifiuta la
+/// domanda.
 pub(crate) fn pubblicazione(
     fornitori: &Fornitori,
     id: &str,
-) -> Result<Option<RemoteRelease>, AppError> {
+) -> Result<Option<RemoteRelease>, Sigla> {
     let url = format!(
         "{BASE}/release/{}?inc=recordings+artist-credits+release-groups&fmt=json",
         percento(id)
@@ -430,7 +418,7 @@ pub(crate) fn pubblicazione(
             &url,
             VIVE_PUBBLICAZIONE_MS,
         )
-        .map_err(|err| indisponibile(&err))?;
+        .map_err(|err| Sigla::di(&err))?;
     Ok(corpo.as_deref().and_then(interpreta_pubblicazione))
 }
 
@@ -441,12 +429,13 @@ pub(crate) fn pubblicazione(
 ///
 /// # Errori
 ///
-/// `metadata.musicbrainzUnavailable` quando il servizio non risponde.
+/// La [`Sigla`] del guasto quando il servizio non risponde o rifiuta la
+/// domanda: vedi [`Sigla::portata`].
 pub fn registrazioni(
     fornitori: &Fornitori,
     titolo: &str,
     artista: &str,
-) -> Result<Vec<Candidate>, AppError> {
+) -> Result<Vec<Candidate>, Sigla> {
     for query in scaglioni(titolo, artista) {
         let url = format!(
             "{BASE}/recording?query={}&limit=25&fmt=json",
@@ -460,7 +449,7 @@ pub fn registrazioni(
                 &url,
                 VIVE_RICERCA_MS,
             )
-            .map_err(|err| indisponibile(&err))?;
+            .map_err(|err| Sigla::di(&err))?;
         let Some(corpo) = corpo else { continue };
         let candidati = interpreta_registrazioni(&corpo);
         if !candidati.is_empty() {

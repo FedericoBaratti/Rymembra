@@ -1165,7 +1165,10 @@ pub fn ids_by_path(
 /// quella di un dispositivo i brani di tutti. Dove non c'è niente da togliere —
 /// «Tutti» senza copie nascoste — resta la colonna com'è, e non si paga una
 /// sottoquery per album.
-fn colonne_album(connection: &Connection, origine: &Origine) -> Result<String, AppError> {
+pub(super) fn colonne_album(
+    connection: &Connection,
+    origine: &Origine,
+) -> Result<String, AppError> {
     Ok(match filtro(connection, origine, "c.")? {
         None => COLONNE_ALBUM.to_owned(),
         Some(visibili) => COLONNE_ALBUM.replace(

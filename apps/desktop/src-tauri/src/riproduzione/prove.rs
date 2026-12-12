@@ -442,7 +442,7 @@ const GESTI: [&str; 20] = [
 /// I comandi che **non** sono gesti della sessione, ognuno col suo perché.
 /// Un comando nuovo che non sta né qui né in [`GESTI`] fa fallire la prova:
 /// è il modo di obbligare chi lo scrive a decidere.
-const NON_GESTI: [&str; 25] = [
+const NON_GESTI: [&str; 28] = [
     // Domande, o preferenze di questo PC: volume, equalizzatore, uscita e
     // latenza sono di ciascuno, e restano locali sempre.
     "riproduzione_stato",
@@ -455,6 +455,7 @@ const NON_GESTI: [&str; 25] = [
     "eq_preset_salva",
     "eq_preset_cancella",
     "normalizzazione",
+    "mono",
     "normalizzazione_modo",
     "normalizzazione_modo_scegli",
     "normalizzazione_avanzamento",
@@ -467,6 +468,10 @@ const NON_GESTI: [&str; 25] = [
     "spettro_qualita_scegli",
     "formato_visibile",
     "formato_visibile_scegli",
+    // Il buffer dei brani in rete: quanta musica tenere davanti dipende dalla
+    // linea di questo PC, e resta di ciascuno.
+    "tampone_rete",
+    "tampone_rete_scegli",
     "dispositivi_audio",
     "scegli_dispositivo_audio",
     "riapri_audio",
@@ -513,7 +518,9 @@ fn i_gesti_che_accorciano_la_coda_dimenticano_le_voci_uscite() {
     for (testo, firma, cambio) in [
         (
             lettore,
-            "pub fn suona_ora(",
+            // `suona_ora` passa a `suona_ora_da` (Connect: da un punto, in
+            // pausa), dove sta il lavoro.
+            "pub fn suona_ora_da(",
             "lettore.coda.play_tracks(brani, indice, seme());",
         ),
         (coda, "pub fn coda_svuota_ora(", "lettore.coda.clear();"),
@@ -553,12 +560,16 @@ fn ogni_comando_di_trasporto_e_di_coda_chiede_la_strada_per_primo() {
         // Vedi `col_lettore_in_disparte`.
         // `riprendi` e `alterna` hanno anche la forma `_ora_con`, che dice quando il
         // gesto si è contato (S7-1): è lì che sta il lavoro, e `_ora` la chiama.
+        // `suona` ha la forma `_ora_da` (Connect: da un punto, in pausa), per
+        // la stessa ragione.
         let con_conteggio = format!("{nome}_ora_con");
+        let da_un_punto = format!("{nome}_ora_da");
         let nucleo = format!("{nome}_ora");
         let trovati: Vec<&str> = SORGENTI
             .iter()
             .filter_map(|(_, testo)| {
                 corpo(testo, &con_conteggio)
+                    .or_else(|| corpo(testo, &da_un_punto))
                     .or_else(|| corpo(testo, &nucleo))
                     .or_else(|| corpo(testo, nome))
             })
@@ -573,6 +584,7 @@ fn ogni_comando_di_trasporto_e_di_coda_chiede_la_strada_per_primo() {
         for presa in [
             "con_lettore(",
             "gesto_di_coda(",
+            "gesto_di_coda_da(",
             "gesto_di_coda_saltando(",
             "sveglia_fuori_dal_lucchetto(",
             "libreria_di(",
@@ -1287,8 +1299,8 @@ fn si_salta_un_brano_che_i_dati_mobili_non_consentono() {
 }
 
 /// S11-4: «Avanti» e «Indietro» che arrivano dal sistema — il controllo media
-/// nella notifica, il tasto delle cuffie, Android Auto — non hanno nessuno che
-/// possa rispondere a «Usare i dati mobili?». Passano dalla stessa decisione della
+/// nella notifica, il tasto delle cuffie, Android Auto — non hanno nessuno a cui
+/// dire che un brano non si apre. Passano dalla stessa decisione della
 /// fine brano (`si_salta`, entro i `SALTI_DI_FILA`): prima il nucleo avviava il
 /// brano e, se non si apriva, si fermava su di lui con l'errore (5 prove su 5 sui
 /// due emulatori: la musica taceva sul brano solo di un altro dispositivo).
@@ -1357,12 +1369,13 @@ fn rete_a_consumo() -> ErrorCode {
     ErrorCode::LontanoReteAConsumo
 }
 
-/// S11-4, il percorso del nucleo: «avanti» dal sistema, con «Chiedi» e nessuno che
-/// possa rispondere, su un brano che esiste solo su un altro dispositivo. La coda è
-/// [brano di qui, brano solo dell'altro, brano di qui] e «avanti» l'ha già portata
-/// sul secondo: la musica deve continuare col terzo, come a fine brano.
+/// S11-4, il percorso del nucleo: «avanti» dal sistema, con nessuno a cui dirlo,
+/// su un brano che non si apre per colpa sua — qui quello di un altro dispositivo
+/// che la rete a consumo non lascia passare. La coda è [brano di qui, brano solo
+/// dell'altro, brano di qui] e «avanti» l'ha già portata sul secondo: la musica
+/// deve continuare col terzo, come a fine brano.
 #[test]
-fn avanti_dal_sistema_salta_il_brano_che_i_dati_mobili_non_consentono() {
+fn avanti_dal_sistema_salta_il_brano_che_non_si_apre() {
     let (fine, su, saltati) = percorri(
         coda_ferma_su(&[1, 2, 3], 1),
         &[2],
@@ -1376,9 +1389,9 @@ fn avanti_dal_sistema_salta_il_brano_che_i_dati_mobili_non_consentono() {
 }
 
 /// …ma dalla pagina no: lì il brano che non si apre torna come errore al comando,
-/// e la finestra chiede «Usare i dati mobili?». Saltarlo le toglierebbe la domanda.
+/// e la finestra lo dice. Saltarlo lo farebbe sparire in silenzio.
 #[test]
-fn avanti_dalla_pagina_non_salta_e_lascia_chiedere() {
+fn avanti_dalla_pagina_non_salta_e_lo_lascia_dire() {
     let (fine, su, saltati) = percorri(
         coda_ferma_su(&[1, 2, 3], 1),
         &[2],
@@ -1599,34 +1612,24 @@ fn comandi_che_chiamano(testo: &str, ago: &str) -> Vec<String> {
     nomi
 }
 
-/// S11-3: «Chiedi» vale «No» dove nessuno può rispondere, e può rispondere solo
-/// la finestra, **dai comandi che `ipc.ts` fa passare da `conIlSiDeiDatiMobili`**.
+/// S11-3: un brano che non si apre torna come errore solo ai comandi del lettore
+/// che partono dalla finestra, che lo dice; ogni altro filo lo salta.
 /// L'etichetta sul filo ([`crate::lontano::ConLaPagina`]) la mette
-/// `col_lettore_chiedendo`: i due elenchi devono essere lo stesso, altrimenti un
-/// comando che la finestra sa chiedere finisce con un errore e basta, o uno che
-/// non lo sa chiedere ottiene una domanda senza nessuno che risponda.
+/// `col_lettore_chiedendo`, e la devono portare i sette comandi che `ipc.ts`
+/// chiama dai tasti della finestra: se uno cambiasse strada, un brano rotto
+/// scelto nella finestra si salterebbe in silenzio, o uno da un tasto delle
+/// cuffie fermerebbe la musica senza nessuno che lo dica.
 #[test]
-fn i_comandi_che_la_pagina_sa_chiedere_sono_quelli_che_il_nucleo_marca() {
-    let ipc = include_str!("../../../src/ipc.ts");
-    let mut dalla_pagina: Vec<String> = Vec::new();
-    for (dove, _) in ipc.match_indices("conIlSiDeiDatiMobili(") {
-        let resto = &ipc[dove..];
-        let Some(invoke) = resto.find("invoke<void>(\"") else {
-            continue;
-        };
-        let nome: String = resto[invoke + "invoke<void>(\"".len()..]
-            .chars()
-            .take_while(|c| *c == '_' || c.is_alphanumeric())
-            .collect();
-        dalla_pagina.push(nome);
-    }
-    dalla_pagina.sort();
-    dalla_pagina.dedup();
-    assert!(
-        dalla_pagina.len() >= 7,
-        "ipc.ts non ha più i comandi con la domanda: {dalla_pagina:?}"
-    );
-
+fn i_comandi_della_finestra_sono_quelli_che_il_nucleo_marca() {
+    const DALLA_FINESTRA: [&str; 7] = [
+        "alterna",
+        "coda_vai",
+        "precedente",
+        "prossimo",
+        "radio",
+        "riprendi",
+        "suona",
+    ];
     let mut dal_nucleo: Vec<String> = Vec::new();
     for (_, testo) in SORGENTI {
         dal_nucleo.extend(comandi_che_chiamano(testo, "col_lettore_chiedendo("));
@@ -1634,10 +1637,16 @@ fn i_comandi_che_la_pagina_sa_chiedere_sono_quelli_che_il_nucleo_marca() {
     dal_nucleo.sort();
     dal_nucleo.dedup();
     assert_eq!(
-        dal_nucleo, dalla_pagina,
-        "i comandi che il nucleo marca come «la finestra può rispondere» non sono quelli che \
-         `ipc.ts` fa passare da `conIlSiDeiDatiMobili`"
+        dal_nucleo, DALLA_FINESTRA,
+        "i comandi che il nucleo marca come «dalla finestra» non sono quelli del lettore"
     );
+    let ipc = include_str!("../../../src/ipc.ts");
+    for nome in DALLA_FINESTRA {
+        assert!(
+            ipc.contains(&format!("invoke<void>(\"{nome}\"")),
+            "ipc.ts non chiama più `{nome}`"
+        );
+    }
 }
 
 /// S11-6: un brano di un altro dispositivo che si interrompe a metà arriva dalla
@@ -1765,6 +1774,8 @@ fn stato_di_prova(coda: Vec<i64>) -> StatoRiproduzione {
         posizione_ms: 61_000,
         durata_ms: 183_000,
         shuffle: false,
+        mono: false,
+        smart: false,
         ripeti: nome_ripetizione(RepeatMode::Off).to_owned(),
         volume: Volume::default().volume,
         muto: false,
@@ -1772,11 +1783,14 @@ fn stato_di_prova(coda: Vec<i64>) -> StatoRiproduzione {
         coda_in_pagina: None,
         versione_coda: 1,
         posizione_coda: Some(0),
+        parti: PartiDellaCoda::default(),
+        in_attesa_della_rete: false,
         eq_attivo: false,
         eq_guadagni: vec![0.0; 10],
         replaygain: nome_normalizzazione(Normalizzazione::default()).to_owned(),
         spegnimento_ms: None,
         autoplay: false,
+        continua_da_solo: false,
         dissolvenza_s: 0,
         latenza_ms: 0,
         anticipo_ms: rymembra_domain::testo::ANTICIPO_MS,

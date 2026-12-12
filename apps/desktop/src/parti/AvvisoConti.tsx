@@ -1,5 +1,5 @@
 /**
- * L'avviso dei conti cloud da ricollegare, in cima alla pagina.
+ * L'avviso dei conti cloud da ricollegare, nella riga degli avvisi.
  *
  * # Perché
  *
@@ -12,13 +12,14 @@
  * da ricollegare si nomina: a differenza di un errore del nucleo, che non porta
  * parametri, qui si sa quale.
  *
- * # Uno alla volta, e si può tacere
+ * # Uno stato per conto
  *
- * Il primo dei conti da ricollegare, con «Ricollega…» che apre la stessa
- * finestrella della scheda (`RicollegaConto`). Ricollegato quello, compare il
- * prossimo. La × lo tace fino al prossimo avvio: un conto che non si vuole
- * ricollegare adesso non deve restare rosso sopra ogni pagina, e la scheda
- * dei conti continua a dirlo.
+ * Ogni conto da ricollegare è uno stato della riga degli avvisi
+ * (`RigaAvviso`), con «Ricollega…» che apre la stessa finestrella della scheda
+ * (`RicollegaConto`). La riga ne mostra uno alla volta; scorso via, un conto
+ * tace nella riga fino al prossimo avvio e resta in Attività — un conto che
+ * non si vuole ricollegare adesso non deve restare rosso sopra ogni pagina, e
+ * la scheda dei conti continua a dirlo.
  */
 import { useState } from "react";
 
@@ -27,44 +28,38 @@ import { NOMI_SERVIZI } from "../cartelleNuvola";
 import { useContiNuvolaDellaFinestra } from "../contiNuvola";
 import type { ContoNuvola } from "../ipc";
 import { t } from "../lingue";
-import { Icona } from "./Icone";
+import { RigaAvviso } from "./RigaAvviso";
 
 export function AvvisoConti({ onNotizia }: { onNotizia: (testo: string) => void }) {
   const { conti } = useContiNuvolaDellaFinestra();
-  const [taciuti, setTaciuti] = useState<ReadonlySet<string>>(() => new Set());
   const [ricollega, setRicollega] = useState<ContoNuvola | null>(null);
-
-  const primo = (conti ?? []).find(
-    (conto) => conto.stato === "daRicollegare" && !taciuti.has(conto.conto),
-  );
 
   return (
     <>
-      {primo !== undefined && (
-        <div className="errore toast-card" role="alert" data-avviso="conti">
-          <Icona nome="i-nuvola" dim={16} />
-          <span>
-            {t("cloudAccounts.banner", {
-              conto: `${NOMI_SERVIZI[primo.servizio]} · ${primo.nome}`,
+      {(conti ?? [])
+        .filter((conto) => conto.stato === "daRicollegare")
+        .map((conto) => (
+          <RigaAvviso
+            key={conto.conto}
+            chiave={`conto:${conto.conto}`}
+            tono="errore"
+            icona="i-nuvola"
+            testo={t("cloudAccounts.banner", {
+              conto: `${NOMI_SERVIZI[conto.servizio]} · ${conto.nome}`,
             })}
-          </span>
-          <button
-            type="button"
-            className="bottone minuto btn-ghost"
-            onClick={() => setRicollega(primo)}
-          >
-            {t("settings.cloudAccounts.reconnect")}
-          </button>
-          <button
-            type="button"
-            className="tasto icon-btn"
-            aria-label={t("toast.dismiss")}
-            onClick={() => setTaciuti((prima) => new Set(prima).add(primo.conto))}
-          >
-            <Icona nome="i-x" dim={14} />
-          </button>
-        </div>
-      )}
+            durata={null}
+            dati={{ "data-avviso": "conti" }}
+            azioni={
+              <button
+                type="button"
+                className="bottone minuto btn-ghost"
+                onClick={() => setRicollega(conto)}
+              >
+                {t("settings.cloudAccounts.reconnect")}
+              </button>
+            }
+          />
+        ))}
       {ricollega !== null && (
         <RicollegaConto
           conto={ricollega}

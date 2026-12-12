@@ -275,6 +275,11 @@ export interface CambiamentiSincronia {
   playlist_tolte: number;
   cartelle: number;
   dispositivi: number;
+  /**
+   * Cartelle di playlist e voci fissate arrivate da fuori. Facoltativo: un
+   * resoconto scritto prima della 3.3.1 non lo porta.
+   */
+  raccolta?: number;
 }
 
 /** Com'è andata una passata di sincronia. */

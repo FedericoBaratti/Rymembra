@@ -334,6 +334,14 @@
     animation: none;
   }
 
+  /* L'anellino di Attività, l'altra che ripete all'infinito: fermo, e chiuso
+     — un quarto di cerchio parcheggiato sembrerebbe un disegno rotto. Dice
+     «c'è un lavoro» anche senza girare. */
+  .anello-attivita {
+    animation: none;
+    border-color: var(--accent);
+  }
+
   /* La transizione di rotta la salta `cambiandoVista` in `transizione.ts`,
      prima ancora di chiamare il motore. Questa riga diceva che era **l'unico**
      rimedio possibile, perché le due regole che il compilatore emette per
@@ -382,7 +390,7 @@
   --motion-scale: 0 !important;
 }
 
-/* Le cinque che ripetono all'infinito, una per una. I motivi per cui si
+/* Le sei che ripetono all'infinito, una per una. I motivi per cui si
    spengono così — e non ferme a metà, che sarebbe una bugia invece di una
    quiete — stanno accanto ai loro gemelli qui sopra. */
 :root[data-motion-utente='ridotto'] .avanzamento-scansione .riflesso {
@@ -390,6 +398,10 @@
 }
 :root[data-motion-utente='ridotto'] .skeleton {
   animation: none;
+}
+:root[data-motion-utente='ridotto'] .anello-attivita {
+  animation: none;
+  border-color: var(--accent);
 }
 :root[data-motion-utente='ridotto']
   .aggiornamento

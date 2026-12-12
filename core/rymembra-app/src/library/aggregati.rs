@@ -43,7 +43,7 @@ const COLONNA_DA_PARI: &str = "COALESCE(t.path >= 'lontano://' AND t.path < 'lon
 /// diverso — richiede sapere quali «feat.», «&» e virgole separano davvero due
 /// nomi e quali fanno parte di uno solo — e appartiene all'arricchimento, non a
 /// una scansione del disco.
-pub(super) const ARTISTA_EFFETTIVO: &str = "TRIM(COALESCE(NULLIF(TRIM(album_artist), ''), artist))";
+pub(crate) const ARTISTA_EFFETTIVO: &str = "TRIM(COALESCE(NULLIF(TRIM(album_artist), ''), artist))";
 
 /// Ricostruisce `albums` e `artists` dai brani, **tutti**.
 ///

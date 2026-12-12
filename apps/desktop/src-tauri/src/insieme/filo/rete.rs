@@ -82,6 +82,12 @@ impl Filo {
         // Fuori casa: i dispositivi associati col QR si raggiungono dal
         // collegamento via internet (`lontano::insieme`).
         rete.strada(Some(crate::lontano::insieme::strada(&self.app)));
+        // Chi segue via internet chiede la copia leggera dei file: la fa la
+        // cache della libreria remota (`crate::lontano::copia_per_insieme`).
+        let app = self.app.clone();
+        rete.fornisci_copie(std::sync::Arc::new(move |file, da, quanti| {
+            crate::lontano::copia_per_insieme(&app, file, da, quanti)
+        }));
         self.rete = Some(Accesa { rete, mia });
         // Su Android i pacchetti mandati a tutta la Wi-Fi — quelli della
         // scoperta — arrivano solo con il lucchetto del multicast preso: senza,

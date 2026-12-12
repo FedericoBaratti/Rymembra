@@ -285,6 +285,11 @@ const CATALOGO: &[(&str, Genere)] = &[
     // numeri descrivono catene che di là non esistono, e i nomi sono quelli di
     // `player.output`, che non nominano niente. Tutto `audio.` è fatto di
     // questa macchina, e la prova in fondo al file lo tiene vero per prefisso.
+    // `player.tampone_rete` **non** c'è, ed è un'altra omissione deliberata:
+    // quanta musica tenere davanti al cursore per i brani in rete dipende
+    // dalla linea di questa macchina — il telefono sui dati mobili, il
+    // computer sulla fibra — e non dal gusto di chi ascolta. Portarla altrove
+    // vorrebbe dire correggere una rete con i numeri di un'altra.
     // ── la tastiera ──
     (crate::preferenze::CHIAVE_SCORCIATOIE, Genere::Preferenza),
     // ── gli automatismi ──

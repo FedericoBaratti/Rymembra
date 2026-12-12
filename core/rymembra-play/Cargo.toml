@@ -141,6 +141,15 @@ ebur128 = "0.1.10"
 # viene sospeso, l'audio si interrompe.
 rtrb = "0.3"
 
+[features]
+# Il banco di prova dello streaming: un motore che gira senza scheda audio
+# (`Motore::avvia_senza_scheda`), con la callback vera chiamata da un filo al
+# posto del dispositivo. La accendono solo le prove di chi misura il motore
+# intero da fuori — l'applicazione, dalle sue `dev-dependencies` — e nessuna
+# build che arriva a qualcuno: un'uscita che non suona non deve essere una
+# strada che il programma può prendere per sbaglio.
+banco = []
+
 [dev-dependencies]
 tempfile = "3"
 # L'impronta del PCM in `examples/ape_md5.rs`, da confrontare con quella di

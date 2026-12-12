@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- L'anteprima del widget del lettore per i launcher di Android 8–11, che non
+     sanno disegnare `previewLayout` (da Android 12): senza, il widget compariva
+     nell'elenco come un riquadro vuoto. Fatta con i pezzi del widget — il fondo,
+     l'icona al posto della copertina, i tre tasti — alle loro misure di
+     `layout/widget_lettore.xml`, così non c'è un'immagine da tenere in pari. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:width="250dp"
+        android:height="64dp"
+        android:drawable="@drawable/widget_fondo" />
+    <item
+        android:width="48dp"
+        android:height="48dp"
+        android:left="8dp"
+        android:drawable="@mipmap/ic_launcher"
+        android:gravity="start|center_vertical" />
+    <item
+        android:width="24dp"
+        android:height="24dp"
+        android:right="106dp"
+        android:drawable="@drawable/widget_indietro"
+        android:gravity="end|center_vertical" />
+    <item
+        android:width="24dp"
+        android:height="24dp"
+        android:right="62dp"
+        android:drawable="@drawable/widget_play"
+        android:gravity="end|center_vertical" />
+    <item
+        android:width="24dp"
+        android:height="24dp"
+        android:right="18dp"
+        android:drawable="@drawable/widget_avanti"
+        android:gravity="end|center_vertical" />
+</layer-list>

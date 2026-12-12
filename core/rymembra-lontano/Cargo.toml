@@ -36,7 +36,20 @@ flate2.workspace = true
 # dell'app; i certificati dei relay su Windows li verifica l'archivio di
 # sistema (`platform-verifier`, qui sotto), su Android le radici di Mozilla
 # compilate dentro, come per ogni altra richiesta del telefono.
-iroh = { version = "1.4", default-features = false, features = ["tls-ring", "portmapper"] }
+#
+# **Fissato alla 1.4.1**, con `unstable-custom-transports`: è la feature che
+# lascia dare a iroh un selettore di strada (`nodo::strade`, prima la rete di
+# casa e poi l'indirizzo pubblico del router). Aggiunge solo interfacce, ma
+# iroh le dichiara instabili, e possono cambiare forma a ogni versione. Un
+# aggiornamento di iroh si fa a mano, guardando se `PathSelector` è ancora
+# quello.
+#
+# E con `unstable-net-report`, per leggere il rapporto di rete: il relay di
+# casa e i tempi verso gli altri, nel diario (`nodo::relay`). Nessuna
+# dipendenza in più, e anche questa interfaccia è instabile: a un
+# aggiornamento si guarda se `Endpoint::net_report` e `Report` sono ancora
+# quelli.
+iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring", "portmapper", "unstable-custom-transports", "unstable-net-report"] }
 # Trovare l'indirizzo di un dispositivo dalla sua chiave senza nessun server:
 # la DHT di BitTorrent. Accanto al DNS di n0 (dns.iroh.link), che iroh usa di
 # serie: se uno dei due manca, l'altro basta.
@@ -51,7 +64,7 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-iroh = { version = "1.4", default-features = false, features = ["platform-verifier"] }
+iroh = { version = "=1.4.1", default-features = false, features = ["platform-verifier"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }

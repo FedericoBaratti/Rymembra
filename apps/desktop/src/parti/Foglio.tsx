@@ -60,6 +60,7 @@ export function Foglio({
   etichetta,
   testata,
   classe,
+  trascinabile = true,
   onChiudi,
   children,
 }: {
@@ -69,6 +70,12 @@ export function Foglio({
   testata?: ReactNode;
   /** Una classe in più sul pannello, per le varianti. */
   classe?: string | undefined;
+  /**
+   * Il foglio si trascina giù dalla testata. Il pannello laterale no: entra di
+   * lato, e una testata che tirata in giù lo chiudesse sarebbe un gesto che
+   * non si vede.
+   */
+  trascinabile?: boolean | undefined;
   /** Il foglio è sceso: lo si smonta. */
   onChiudi: () => void;
   children: ReactNode;
@@ -136,6 +143,7 @@ export function Foglio({
   const oltre = useRef(false);
   const dito = useDito({
     assi: "y",
+    spento: !trascinabile,
     onParte: () => {
       oltre.current = false;
       setTrascinando(true);
