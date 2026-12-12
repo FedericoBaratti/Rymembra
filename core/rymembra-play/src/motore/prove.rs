@@ -4592,16 +4592,19 @@ fn i_comandi_si_eseguono_mentre_la_rete_tace() {
         (guadagno - volume_uscita(0.25, false)).abs() < 1e-6,
         "il volume è arrivato alla callback: {guadagno}"
     );
-    // Il salto è stato preso: la posizione promessa è quella chiesta, e il
-    // brano sta atterrando.
+    // Il salto è stato preso: o sta ancora atterrando, o è già atterrato e il
+    // brano aspetta i byte del posto nuovo. Quale dei due lo decide il filo
+    // che legge, non la prova: il salto in un WAV è un conto, e la sorgente di
+    // prova si sposta senza aspettare il rubinetto, quindi `Atterrato` può
+    // arrivare prima dell'ultimo giro.
     banco.ctx.aggiorna();
     assert!(
         banco
             .ctx
             .corrente
             .as_ref()
-            .is_some_and(Decodificatore::in_atterraggio),
-        "il salto è in volo"
+            .is_some_and(|d| d.in_atterraggio() || d.affamato()),
+        "il salto è in volo, o atterrato e in attesa dei byte"
     );
 }
 

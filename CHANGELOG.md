@@ -242,6 +242,14 @@ understands them says so with the capability `raccolta-1`; a playlist that a
   member names one of its tracks. Anyone else gets an empty answer, one
   request is read at a time, and the host takes the answer only from the
   member it asked, for the rows it asked, within 8 seconds.
+- **Libraries updated for advisories published after the release was
+  prepared.** `snow` 0.10.0 → 0.10.3, the Noise library of «Listen together»:
+  a tampered, unauthenticated handshake message could leave a handshake that
+  no longer completed (RUSTSEC-2026-0626). With it `curve25519-dalek` goes to
+  5.1.0 (RUSTSEC-2026-0620, which only touches the AVX-512 backend that
+  Rymembra does not build), and `serde_json` to 1.0.157 (RUSTSEC-2026-0649,
+  0650, 0659). `serde` and `pin-project-lite` leave versions their authors
+  withdrew. Only `Cargo.lock` changes; THIRD-PARTY-NOTICES.md follows.
 
 ### New — the phone works like the streaming apps
 
